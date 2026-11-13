@@ -89,7 +89,7 @@ public final class AzureEndpointTest {
         var store = new AzureBlobStore(
                 Suppliers.ofInstance(new Credentials("account1", KEY)),
                 /*endpointUrl=*/ "", /*eTagMode=*/ "opaque", /*auth=*/ null,
-                /*versioning=*/ false, request -> {
+                /*versioning=*/ false, /*perBucket=*/ false, request -> {
                     urls.add(request.getUrl().toString());
                     return Mono.error(new IllegalStateException("seen"));
                 });

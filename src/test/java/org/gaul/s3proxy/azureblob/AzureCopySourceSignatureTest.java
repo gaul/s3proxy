@@ -175,7 +175,8 @@ public final class AzureCopySourceSignatureTest {
                 /*identity=*/ "", /*credential=*/ "",
                 "sv=2026-02-06&sig=secret")),
                 "http://127.0.0.1/devstoreaccount1", /*eTagMode=*/ "opaque",
-                /*auth=*/ null, /*versioning=*/ false, this::answer);
+                /*auth=*/ null, /*versioning=*/ false, /*perBucket=*/ false,
+                this::answer);
     }
 
     /** Stands in for the service: refuses a copy as Azure would. */

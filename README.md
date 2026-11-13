@@ -167,6 +167,7 @@ A few settings change how a backend answers:
 | --- | --- |
 | `s3proxy.aws-s3.conditional-writes=emulated` | emulate conditional writes for an S3-compatible endpoint that does not implement them |
 | `s3proxy.azureblob.versioning=true` | turn on S3 versioning, for a storage account whose blob versioning is enabled out of band |
+| `s3proxy.azureblob.versioning.per-bucket=true` | with versioning on, start each container unversioned and version it only once PutBucketVersioning enables it, as S3 does; an unversioned container deletes the versions Azure keeps of its overwrites and deletes |
 | `s3proxy.azureblob.etag=native` | report Azure's bare ETag, as releases before 4.0.0 did, instead of one that S3 clients accept |
 | `s3proxy.google-cloud-storage.etag=native` | report GCS's bare ETag, as releases before 4.3.0 did, instead of the object's MD5 |
 
