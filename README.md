@@ -385,7 +385,7 @@ Some limitations depend on the storage backend:
 | no object metadata kept: Content-Type, the other content headers, user metadata, and storage class read back as defaults, and the ETag is derived from the file rather than the MD5 | `sftp` |
 | `UploadPartCopy` streams the data through S3Proxy instead of copying it on the backend | `filesystem`, `transient`, `openstack-swift`, `sftp` |
 | conditional PUT refuses `If-Match`, honoring only `If-None-Match: *` | `openstack-swift`, `sftp` |
-| object versioning is opt-in and needs the account versioned out of band; delete markers and the Suspended state are emulated with tagged blobs and container metadata; a bucket never reports unversioned, see [#1137](https://github.com/gaul/s3proxy/issues/1137) | `azureblob` |
+| object versioning is opt-in and needs the account versioned out of band; delete markers and the Suspended state are emulated with tagged blobs and container metadata; a bucket reports unversioned only with `s3proxy.azureblob.versioning.per-bucket=true`, see [#1137](https://github.com/gaul/s3proxy/issues/1137) | `azureblob` |
 | no object ownership controls or public access block, which `aws-s3` passes through to the service | `azureblob`, `filesystem`, `google-cloud-storage`, `openstack-swift`, `sftp`, `transient` |
 | no object lock, legal hold or retention; `aws-s3` passes them through to the service, which enforces them, except on a browser `POST` upload | `azureblob`, `filesystem`, `google-cloud-storage`, `openstack-swift`, `sftp`, `transient` |
 | no object versioning, see [#1138](https://github.com/gaul/s3proxy/issues/1138) | `filesystem` |
