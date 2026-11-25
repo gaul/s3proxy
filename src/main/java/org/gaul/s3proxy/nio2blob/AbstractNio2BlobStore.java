@@ -4821,6 +4821,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     // no current object looks for that key's versions, before the caller is
     // even authorized, and must not enumerate every other key's to do so.
     //
+    // Whatever changes a key's versions holds the key's lock: the empty
+    // file LOCKS_DIR/"<hash of key>".  On the filesystem store this is a
+    // layout on a disk, which a later release goes on reading: the current
+    // version at the natural path, the rest by hash and UUIDv7, the key and
+    // id in xattrs on each.
+    //
     // The invariant the rest of this relies on: when the natural path holds
     // the key's object that is the newest version, and when it does not,
     // either the key has no versions at all or the newest one is a delete

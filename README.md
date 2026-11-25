@@ -370,7 +370,7 @@ Some limitations depend on the storage backend:
 | object versioning is opt-in and needs the account versioned out of band; delete markers are emulated as tagged blobs; no per-bucket suspend, see [#1137](https://github.com/gaul/s3proxy/issues/1137) | `azureblob` |
 | no object ownership controls or public access block, which `aws-s3` passes through to the service | `azureblob`, `filesystem`, `google-cloud-storage`, `openstack-swift`, `sftp`, `transient` |
 | no object lock, legal hold or retention; `aws-s3` passes them through to the service, which enforces them, except on a browser `POST` upload | `azureblob`, `filesystem`, `google-cloud-storage`, `openstack-swift`, `sftp`, `transient` |
-| no object versioning, see [#1138](https://github.com/gaul/s3proxy/issues/1138) | `filesystem` |
+| object versioning needs user extended attributes and working file locks under the base directory; a write through the filesystem replaces the current version without keeping it, and a delete through it leaves the key absent while its older versions stay listed | `filesystem` |
 | no object versioning, for want of a service analog | `openstack-swift`, `sftp` |
 | no server-side encryption, see [#1134](https://github.com/gaul/s3proxy/issues/1134) | `google-cloud-storage` |
 | no server-side encryption, by design or for want of a service analog | `filesystem`, `openstack-swift`, `sftp` |
