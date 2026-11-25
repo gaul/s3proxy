@@ -63,11 +63,8 @@ public final class TransientNio2BlobStore extends AbstractNio2BlobStore {
     }
 
     /**
-     * Versioning is answered here and refused by the filesystem store, whose
-     * versions would have to survive a restart: where this one keeps them is
-     * a detail of a filesystem that lives and dies with the process, while
-     * anything written to a real disk is a format S3Proxy would owe its users
-     * from then on.  See issue #74.
+     * Its versions live in a filesystem that keeps user attributes, so it
+     * versions always.
      */
     @Override
     public boolean supportsVersioning() {

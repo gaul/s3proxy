@@ -18,10 +18,15 @@ package org.gaul.s3proxy.nio2blob;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+
+import com.google.common.collect.Lists;
 
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,6 +39,7 @@ import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
+import software.amazon.awssdk.services.s3.model.ObjectVersion;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 /**
@@ -161,22 +167,30 @@ public final class Nio2VersioningSupportTest {
                         .NoSuchBucketException.class);
     }
 
+    /**
+     * The filesystem store versions where its base directory keeps user
+     * attributes, and a store opened again on the directory -- a restart --
+     * finds every version and goes on numbering after them.
+     */
     @Test
-    public void testFilesystemRefusesVersioning() {
-        assertThat(filesystemStore.supportsVersioning()).isFalse();
+    public void testFilesystemVersionsSurviveRestart() {
+        assumeTrue(AbstractNio2BlobStore.supportsUserAttributes(root));
+        assertThat(filesystemStore.supportsVersioning()).isTrue();
+        filesystemStore.putBucketVersioning(CONTAINER,
+                BucketVersioningStatus.ENABLED);
+        var written = new ArrayList<String>();
+        written.add(putVersion(filesystemStore, "first"));
+        written.add(putVersion(filesystemStore, "second"));
 
-        assertThatThrownBy(() -> filesystemStore.getBucketVersioning(
-                CONTAINER))
-                .isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> filesystemStore.putBucketVersioning(
-                CONTAINER, BucketVersioningStatus.ENABLED))
-                .isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> filesystemStore.listVersions(
-                ListObjectVersionsRequest.builder().bucket(CONTAINER).build()))
-                .isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> filesystemStore.removeBlob(CONTAINER, "blob",
-                /*versionId=*/ "v1"))
-                .isInstanceOf(UnsupportedOperationException.class);
+        var restarted = new FilesystemNio2BlobStore(root.toString());
+        assertThat(restarted.getBucketVersioning(CONTAINER))
+                .isEqualTo(BucketVersioningStatus.ENABLED);
+        written.add(putVersion(restarted, "third"));
+
+        assertThat(restarted.listVersions(ListObjectVersionsRequest.builder()
+                        .bucket(CONTAINER).build()).versions())
+                .extracting(ObjectVersion::versionId)
+                .containsExactlyElementsOf(Lists.reverse(written));
     }
 
     /**
@@ -251,18 +265,27 @@ public final class Nio2VersioningSupportTest {
                         e -> assertThat(e.awsErrorDetails().errorCode())
                                 .isEqualTo("NoSuchVersion"));
 
-        // The filesystem store does not version, and still says so.
+        // The filesystem store mints ids of the same form, and refuses the
+        // same ones.
         put(filesystemStore, "key");
-        assertThatThrownBy(() -> filesystemStore.removeBlob(
+        assertInvalidVersion("filesystem", () -> filesystemStore.removeBlob(
                 DeleteObjectRequest.builder().bucket(CONTAINER).key("key")
-                        .versionId("bogus").build()))
-                .isInstanceOf(UnsupportedOperationException.class);
+                        .versionId("bogus").build()));
     }
 
     private static void put(AbstractNio2BlobStore store, String key) {
         store.putBlob(PutObjectRequest.builder()
                 .bucket(CONTAINER).key(key).contentLength(0L).build(),
                 new ByteArrayInputStream(new byte[0]));
+    }
+
+    private static String putVersion(AbstractNio2BlobStore store,
+            String content) {
+        return store.putBlob(PutObjectRequest.builder()
+                        .bucket(CONTAINER).key("blob")
+                        .contentLength((long) content.length()).build(),
+                new ByteArrayInputStream(content.getBytes(
+                        StandardCharsets.UTF_8))).versionId();
     }
 
     private static void assertInvalidVersion(String as,

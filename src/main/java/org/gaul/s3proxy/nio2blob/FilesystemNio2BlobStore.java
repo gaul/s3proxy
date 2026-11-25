@@ -21,6 +21,8 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 
 public final class FilesystemNio2BlobStore extends AbstractNio2BlobStore {
+    /** Whether the base directory keeps what a version is told apart by. */
+    private final boolean versions;
 
     public FilesystemNio2BlobStore(String baseDir) {
         // cannot be closed
@@ -29,5 +31,19 @@ public final class FilesystemNio2BlobStore extends AbstractNio2BlobStore {
             throw new RuntimeException(
                     new NoSuchFileException(getRoot().toString()));
         }
+        versions = supportsUserAttributes(getRoot());
+    }
+
+    /**
+     * A version is told apart from the object of a key, and from every other
+     * version of it, by the user extended attributes on its file alone, so
+     * a base directory that keeps none answers no and every versioning
+     * request is a 501.  There is no other place for them: a file beside
+     * each version would be one more name for POSIX clients to see, and to
+     * leave behind when they move or delete the object.
+     */
+    @Override
+    public boolean supportsVersioning() {
+        return versions;
     }
 }
