@@ -2321,6 +2321,10 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         try {
             var held = lockVersions(containerPath, key);
             try {
+                // Left in place, the current version's second name is
+                // promoted once the current version is deleted: deleted, it
+                // would be back.
+                removeLeftoverLink(containerPath, path, key);
                 if (hasCurrentVersion(path, key) &&
                         currentVersionId(path).equals(versionId)) {
                     // Removing an object at its natural path is what the
@@ -2771,8 +2775,16 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             if (!versionPage.wants(key, version.lastModified())) {
                 continue;
             }
-            boolean latest = !hasCurrentVersion(
-                    resolveBlobPath(containerPath, key), key) &&
+            var keyPath = resolveBlobPath(containerPath, key);
+            boolean hasCurrent = hasCurrentVersion(keyPath, key);
+            // nor is the current version listed again under the second
+            // name a write that died gave it: no other version of the key
+            // carries its id
+            if (hasCurrent && version.versionId().equals(
+                    currentVersionId(keyPath))) {
+                continue;
+            }
+            boolean latest = !hasCurrent &&
                     version.versionId().equals(latestArchived.get(key));
             Long size = null;
             String eTag = null;
@@ -5464,6 +5476,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     private Path archiveCurrentVersion(Path containerPath, Path path,
             String key, String newVersionId, boolean replacing)
             throws IOException {
+        removeLeftoverLink(containerPath, path, key);
         boolean mintingNull = NULL_VERSION_ID.equals(newVersionId);
         if (mintingNull) {
             for (var version : archivedVersions(containerPath, key)) {
@@ -5495,6 +5508,14 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 currentId, Files.getLastModifiedTime(path).toInstant(),
                 newestArchivedName(containerPath, key)));
         Files.createDirectories(requireNonNull(archived.getParent()));
+        // A version written before its container was enabled carries no id
+        // or key of its own, and could not be found again without them.
+        // They go on before the file takes its archived name, and go with
+        // it: written after, a crash in between left a version that no
+        // listing found and no request could delete, and that kept its
+        // bucket from being deleted.  On the current file they change
+        // nothing a read reports.
+        writeVersionAttributes(path, key, currentId, /*deleteMarker=*/ false);
         Path linked = null;
         if (replacing) {
             try {
@@ -5507,11 +5528,29 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         if (linked == null) {
             Files.move(path, archived, StandardCopyOption.ATOMIC_MOVE);
         }
-        // A version written before its container was enabled carries no id
-        // or key of its own, and could not be found again without them.
-        writeVersionAttributes(archived, key, currentId,
-                /*deleteMarker=*/ false);
         return linked;
+    }
+
+    /**
+     * Removes the second name a write gave the current version of
+     * {@code key} and did not live to replace it under: a write links the
+     * current file into the versions directory before renaming its own over
+     * the key, and a crash in between leaves one version under two names.
+     * The second is the newest archived version and carries the current
+     * one's id, which no other version of the key can.  Callers hold the
+     * key's lock.
+     */
+    private void removeLeftoverLink(Path containerPath, Path path,
+            String key) throws IOException {
+        if (!Files.isRegularFile(path)) {
+            return;
+        }
+        var newest = newestArchivedVersion(containerPath, key);
+        if (newest != null && !newest.deleteMarker() &&
+                newest.versionId().equals(currentVersionId(path)) &&
+                Files.isSameFile(newest.path(), path)) {
+            Files.delete(newest.path());
+        }
     }
 
     /**
