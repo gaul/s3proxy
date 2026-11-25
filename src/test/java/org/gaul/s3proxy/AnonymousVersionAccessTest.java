@@ -133,7 +133,7 @@ public final class AnonymousVersionAccessTest {
         String marker = deleteMarker();
 
         for (String method : METHODS) {
-            assertThat(send(method, "v9999999999999999").statusCode())
+            assertThat(send(method, "01900000-0000-7000-8000-000000000000").statusCode())
                     .as(method).isEqualTo(403);
             HttpResponse<String> response = send(method, marker);
             assertThat(response.statusCode()).as(method).isEqualTo(403);
@@ -167,7 +167,7 @@ public final class AnonymousVersionAccessTest {
         String marker = deleteMarker();
 
         assertThat(send("GET", draft).statusCode()).isEqualTo(403);
-        HttpResponse<String> response = send("GET", "v9999999999999999");
+        HttpResponse<String> response = send("GET", "01900000-0000-7000-8000-000000000000");
         assertThat(response.statusCode()).isEqualTo(404);
         assertThat(response.body()).contains("<Code>NoSuchVersion</Code>");
         assertThat(send("GET", marker).statusCode()).isEqualTo(405);

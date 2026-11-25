@@ -166,7 +166,7 @@ public final class VersioningTest {
 
         try {
             client.getObject(b -> b.bucket(containerName).key(key)
-                    .versionId("v9999999999999999"));
+                    .versionId("01900000-0000-7000-8000-000000000000"));
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
         } catch (S3Exception e) {
             assertThat(e.statusCode()).isEqualTo(404);

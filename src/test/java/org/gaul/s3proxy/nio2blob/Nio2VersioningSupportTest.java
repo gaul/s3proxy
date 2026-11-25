@@ -218,7 +218,8 @@ public final class Nio2VersioningSupportTest {
                 transientStore.putBucketVersioning(CONTAINER, status);
             }
             for (String versionId : java.util.List.of("bogus", "a\u007fb",
-                    "v123", "v0000000000000001x")) {
+                    "v123", "v0000000000000001",
+                    "01900000-0000-4000-8000-000000000000")) {
                 String as = status + " " + versionId;
                 assertInvalidVersion(as, () -> transientStore.removeBlob(
                         DeleteObjectRequest.builder().bucket(CONTAINER)
@@ -239,7 +240,7 @@ public final class Nio2VersioningSupportTest {
 
         // A well-formed id that names nothing is, as before, a version
         // already deleted: S3 answers 204 and echoes it.
-        String absent = "v9999999999999999";
+        String absent = "01900000-0000-7000-8000-000000000000";
         assertThat(transientStore.removeBlob(DeleteObjectRequest.builder()
                 .bucket(CONTAINER).key("key").versionId(absent).build())
                 .versionId()).isEqualTo(absent);

@@ -304,23 +304,16 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                     .build();
     /** The version id every write to an unversioned container carries. */
     private static final String NULL_VERSION_ID = "null";
-    /** Every other version id this store mints: see mintVersionId. */
-    private static final Pattern MINTED_VERSION_ID =
-            Pattern.compile("v[0-9]{16,19}");
+    /** Every other version id this store mints, a UUIDv7: see uuidV7. */
+    private static final Pattern MINTED_VERSION_ID = Pattern.compile(
+            "[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-" +
+            "[0-9a-f]{12}");
     private static final int UUID_STRING_LENGTH =
             UUID.randomUUID().toString().length();
     private static final byte[] DIRECTORY_MD5 = MD5.hash(new byte[0]);
     /** Where the ETag of an object under a customer key comes from. */
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
-    /**
-     * Orders the versions of one key.  A file name carries it rather than the
-     * version id, because the id of every write to a suspended container is
-     * "null" and orders nothing; and rather than the modification time,
-     * because that is the version's own timestamp, which two writes in one
-     * millisecond share.
-     */
-    private static final AtomicLong VERSION_SEQUENCE = new AtomicLong();
     /**
      * A strictly increasing timestamp.  The frontend interleaves versions and
      * delete markers by (key, lastModified desc), so two of them stamped in
@@ -1646,24 +1639,27 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
             setBlobAccessHelper(tmpPath, access);
 
-            // The id this write carries, minted before publishing so that the
-            // file is never briefly current without one.  A store that does
-            // not version, or a container never enabled, mints nothing and
-            // leaves every path below exactly as it was.  Nor is this store's
-            // own multipart bookkeeping versioned: a re-uploaded part would
-            // leave its predecessor archived behind a name no client can see
-            // to delete, and completing the upload removes the parts outright
-            // rather than through anything that understands versions.
+            // Whether this write makes a version, decided before publishing
+            // so that the file is never briefly current without its id.  A
+            // store that does not version, or a container never enabled,
+            // mints nothing and leaves every path below exactly as it was.
+            // Nor is this store's own multipart bookkeeping versioned: a
+            // re-uploaded part would leave its predecessor archived behind a
+            // name no client can see to delete, and completing the upload
+            // removes the parts outright rather than through anything that
+            // understands versions.  The time and id themselves are minted
+            // under the key's lock: see stampVersion.
+            BucketVersioningStatus status = null;
             String versionId = null;
             if (supportsVersioning() &&
                     !isMultipartName(blob.getMetadata().name())) {
-                var status = readContainerStatus(containerPath);
-                if (status != null) {
-                    versionId = mintVersionId(status);
-                    writeVersionAttributes(tmpPath, blob.getMetadata().name(),
-                            versionId, /*deleteMarker=*/ false);
-                    Files.setLastModifiedTime(tmpPath,
-                            FileTime.from(mintTime()));
+                status = readContainerStatus(containerPath);
+                // Its time stays its own, but a later versioned write must
+                // come after it (VersionsLock.nextTime), so mintTime goes
+                // past it: this process never refuses its own write.
+                if (status == null) {
+                    observeTime(Files.getLastModifiedTime(tmpPath)
+                            .toInstant());
                 }
             }
 
@@ -1693,6 +1689,10 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 var held = lockVersions(containerPath,
                         blob.getMetadata().name());
                 try {
+                    if (status != null) {
+                        versionId = stampVersion(tmpPath,
+                                blob.getMetadata().name(), status, held);
+                    }
                     publishLock.writeLock().lock();
                     try {
                         intoParent(tmpPath, path,
@@ -1749,10 +1749,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 }
             }
 
-            if (versionId != null) {
+            if (status != null) {
                 var held = lockVersions(containerPath,
                         blob.getMetadata().name());
                 try {
+                    versionId = stampVersion(tmpPath,
+                            blob.getMetadata().name(), status, held);
                     Path linked = archiveCurrentVersion(containerPath, path,
                             blob.getMetadata().name(), versionId,
                             /*replacing=*/ true);
@@ -2269,7 +2271,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         }
 
         // Versioned: the data stays and a marker goes on top of it.
-        var markerId = mintVersionId(status);
+        String markerId;
         try {
             var held = lockVersions(containerPath, key);
             try {
@@ -2280,11 +2282,15 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                     // version published there since.
                     return DeleteObjectResponse.builder().build();
                 }
+                var time = held.nextTime();
+                markerId = mintVersionId(status, time);
                 archiveCurrentVersion(containerPath, path, key, markerId,
                         /*replacing=*/ false);
                 Files.deleteIfExists(path);
                 removeEmptyParentDirectories(containerPath, path.getParent());
-                var marker = newVersionPath(containerPath, key);
+                var marker = newVersionPath(containerPath, key,
+                        archivedName(markerId, time,
+                                newestArchivedName(containerPath, key)));
                 Files.createDirectories(requireNonNull(marker.getParent()));
                 Files.createFile(marker);
                 // It is the store's own file, not an object with an ACL,
@@ -2293,8 +2299,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 setBlobAccessHelper(marker, ObjectCannedACL.PRIVATE);
                 writeVersionAttributes(marker, key, markerId,
                         /*deleteMarker=*/ true);
-                Files.setLastModifiedTime(marker,
-                        FileTime.from(mintTime()));
+                Files.setLastModifiedTime(marker, FileTime.from(time));
             } finally {
                 held.unlock();
             }
@@ -2891,10 +2896,17 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     private record VersionRow(String key, String versionId, boolean latest,
             boolean deleteMarker, @Nullable String eTag, Instant lastModified,
             @Nullable Long size, long sequence) {
+        /**
+         * Keys ascending, and a key's versions in the order they were found:
+         * the current version first and the rest newest first, by the number
+         * each is archived under.  Not by time: two writes in one millisecond
+         * share it, and two hosts keep it by clocks of their own.  A common
+         * prefix comes after a key of the same name.
+         */
         static final Comparator<VersionRow> ORDER =
                 Comparator.comparing(VersionRow::key)
-                        .thenComparing(VersionRow::lastModified,
-                                Comparator.reverseOrder())
+                        .thenComparing(row ->
+                                row.versionId().equals(COMMON_PREFIX_ROW))
                         .thenComparingLong(VersionRow::sequence);
 
         /**
@@ -4840,13 +4852,58 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
     /**
      * A fresh version id on an enabled container, or the "null" id every
-     * write mints while versioning is off or suspended.
+     * write mints while versioning is off or suspended.  The id is a UUIDv7
+     * of the version's own time, so that ids are unique with nothing kept
+     * to count them, and sort as their versions were written.
      */
-    private static String mintVersionId(
-            @Nullable BucketVersioningStatus status) {
+    private static String mintVersionId(BucketVersioningStatus status,
+            Instant time) {
         return status == BucketVersioningStatus.ENABLED ?
-                "v%016d".formatted(VERSION_SEQUENCE.incrementAndGet()) :
-                NULL_VERSION_ID;
+                uuidV7(time) : NULL_VERSION_ID;
+    }
+
+    /**
+     * Mints the time and id a write to a versioned container carries and
+     * writes them onto the file still waiting to be published.
+     */
+    private static String stampVersion(Path tmpPath, String key,
+            BucketVersioningStatus status, VersionsLock held)
+            throws IOException {
+        var time = held.nextTime();
+        Files.setLastModifiedTime(tmpPath, FileTime.from(time));
+        var versionId = mintVersionId(status, time);
+        writeVersionAttributes(tmpPath, key, versionId,
+                /*deleteMarker=*/ false);
+        return versionId;
+    }
+
+    /**
+     * A UUIDv7 (RFC 9562): the millisecond of {@code time} in its first 48
+     * bits, then random ones.  Its lowercase text sorts by that time.
+     */
+    private static String uuidV7(Instant time) {
+        long millis = time.toEpochMilli();
+        long high = (millis << 16) | 0x7000L |
+                (SECURE_RANDOM.nextInt() & 0x0FFFL);
+        long low = (SECURE_RANDOM.nextLong() & 0x3FFFFFFFFFFFFFFFL) |
+                0x8000000000000000L;
+        return new UUID(high, low).toString();
+    }
+
+    /** The millisecond a UUIDv7 carries. */
+    private static Instant uuidV7Time(String uuid) {
+        return Instant.ofEpochMilli(
+                UUID.fromString(uuid).getMostSignificantBits() >>> 16);
+    }
+
+    /**
+     * The time a version was stored at: the one its id carries, or, for a
+     * null version, its file's.
+     */
+    private static Instant versionTime(String versionId,
+            Instant lastModified) {
+        return MINTED_VERSION_ID.matcher(versionId).matches() ?
+                uuidV7Time(versionId) : lastModified;
     }
 
     /**
@@ -4864,6 +4921,11 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 !MINTED_VERSION_ID.matcher(versionId).matches()) {
             throw S3Exceptions.invalidArgument("Invalid version id specified");
         }
+    }
+
+    /** Makes every later mintTime come after {@code time}. */
+    private static void observeTime(Instant time) {
+        LAST_MILLIS.accumulateAndGet(time.toEpochMilli(), Math::max);
     }
 
     private static Instant mintTime() {
@@ -4902,7 +4964,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 channel.lock();
             }
             versionLock.lock();
-            return new VersionsLock(processLock, channel);
+            return new VersionsLock(containerPath, key, processLock,
+                    channel);
         } catch (IOException | RuntimeException e) {
             if (channel != null) {
                 try {
@@ -4943,15 +5006,72 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
     /** What {@link #lockVersions} holds, let go in the reverse order. */
     final class VersionsLock {
+        private final Path containerPath;
+        private final String key;
         @Nullable
         private final Lock processLock;
         @Nullable
         private final FileChannel channel;
 
-        VersionsLock(@Nullable Lock processLock,
-                @Nullable FileChannel channel) {
+        VersionsLock(Path containerPath, String key,
+                @Nullable Lock processLock, @Nullable FileChannel channel) {
+            this.containerPath = containerPath;
+            this.key = key;
             this.processLock = processLock;
             this.channel = channel;
+        }
+
+        /**
+         * The time the next version of the key is stored at, later than
+         * every version it has: the frontend lists versions and delete
+         * markers newest first by it, and a tie lists out of order.
+         * mintTime never repeats within one process, so only another
+         * process, or another host's clock, can leave a version at or past
+         * it.  That write is refused as 503 SlowDown, which the AWS SDKs
+         * retry, rather than given a time it was not written at.
+         */
+        Instant nextTime() {
+            var time = mintTime();
+            var newest = newestTime();
+            if (newest != null && !time.isAfter(newest)) {
+                throw S3Exceptions.slowDown(/*cause=*/ null);
+            }
+            return time;
+        }
+
+        /**
+         * The latest time among the key's versions, or null if it has none:
+         * the current version's, and the one the newest archived name
+         * carries, which for a null version named after the newest can be
+         * later than its own time.  A new version's id then sorts after
+         * every name the key has.
+         */
+        @Nullable
+        private Instant newestTime() {
+            Instant newest = null;
+            var path = resolveBlobPath(containerPath, key);
+            try {
+                if (hasCurrentVersion(path, key)) {
+                    newest = versionTime(currentVersionId(path),
+                            Files.getLastModifiedTime(path).toInstant());
+                }
+            } catch (NoSuchFileException nsfe) {
+                // the current version went since; what is archived stands
+            } catch (IOException ioe) {
+                throw new RuntimeException(ioe);
+            }
+            try {
+                var name = newestArchivedName(containerPath, key);
+                if (name != null) {
+                    var named = uuidV7Time(name);
+                    if (newest == null || named.isAfter(newest)) {
+                        newest = named;
+                    }
+                }
+            } catch (IOException ioe) {
+                throw new RuntimeException(ioe);
+            }
+            return newest;
         }
 
         void unlock() {
@@ -5246,9 +5366,71 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * since deleteBucket takes anything VERSIONS_DIR still holds for a
      * version that keeps the bucket.
      */
-    private static Path newVersionPath(Path containerPath, String key) {
-        return versionsDir(containerPath).resolve(keyHash(key)).resolve(
-                "%016d".formatted(VERSION_SEQUENCE.incrementAndGet()));
+    private static Path newVersionPath(Path containerPath, String key,
+            String name) {
+        return versionsDir(containerPath).resolve(keyHash(key)).resolve(name);
+    }
+
+    /**
+     * The name a version is archived under: its id, a UUIDv7 that sorts by
+     * the time it was stored and is unique, or for a null version one
+     * minted from its time.  The names of a key's versions sort as they
+     * were stored, and none can land on another's.
+     */
+    private static String archivedName(String versionId, Instant time,
+            @Nullable String newestName) {
+        if (MINTED_VERSION_ID.matcher(versionId).matches()) {
+            return versionId;
+        }
+        // A null version's time is its file's, which cp -p and rsync -t
+        // keep from the file copied.  Named by an old one, it would sort
+        // below versions stored before it, and promoting the newest would
+        // bring back the wrong one; so it is named just after the newest
+        // instead.  No client reads the name.
+        var name = uuidV7(time);
+        return newestName == null || name.compareTo(newestName) > 0 ?
+                name : uuidAfter(newestName);
+    }
+
+    /**
+     * The UUID one above {@code uuid} in its random bits: it sorts after
+     * that one and before every UUIDv7 of a later millisecond.
+     */
+    private static String uuidAfter(String uuid) {
+        var parsed = UUID.fromString(uuid);
+        long low = parsed.getLeastSignificantBits();
+        // the low 62 bits are random; the top two are the variant, 10
+        if ((low & 0x3FFFFFFFFFFFFFFFL) != 0x3FFFFFFFFFFFFFFFL) {
+            return new UUID(parsed.getMostSignificantBits(), low + 1)
+                    .toString();
+        }
+        return new UUID(parsed.getMostSignificantBits() + 1,
+                0x8000000000000000L).toString();
+    }
+
+    /**
+     * The newest name among the archived versions of {@code key}, or null
+     * if it has none.  Names sort as their versions were stored.
+     */
+    @Nullable
+    private static String newestArchivedName(Path containerPath, String key)
+            throws IOException {
+        String newest = null;
+        var dir = versionsDir(containerPath).resolve(keyHash(key));
+        try (var stream = openDirectoryStreamIfPresent(dir)) {
+            if (stream != null) {
+                for (var path : stream) {
+                    var name = requireNonNull(path.getFileName()).toString();
+                    if (MINTED_VERSION_ID.matcher(name).matches() &&
+                            (newest == null || name.compareTo(newest) > 0)) {
+                        newest = name;
+                    }
+                }
+            }
+        } catch (DirectoryIteratorException die) {
+            throw requireNonNull(die.getCause());
+        }
+        return newest;
     }
 
     private static void writeVersionAttributes(Path path, String key,
@@ -5309,7 +5491,9 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             // The write that follows replaces it where it lies.
             return null;
         }
-        var archived = newVersionPath(containerPath, key);
+        var archived = newVersionPath(containerPath, key, archivedName(
+                currentId, Files.getLastModifiedTime(path).toInstant(),
+                newestArchivedName(containerPath, key)));
         Files.createDirectories(requireNonNull(archived.getParent()));
         Path linked = null;
         if (replacing) {
