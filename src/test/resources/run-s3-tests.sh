@@ -197,16 +197,12 @@ elif [ "${S3PROXY_CONF}" = "s3proxy-filesystem.conf" ] ||
         [ "${S3PROXY_CONF}" = "s3proxy.conf" ]; then
     # s3proxy.conf defaults to the transient backend.
     # Both nio2 stores, named apart as well so that a test can record a
-    # limitation of one: they share almost everything and part company over
-    # versioning.
+    # limitation of one: they share almost everything, versioning included.
+    # The filesystem store versions where its directory keeps user
+    # attributes, as the runner's does.
+    tags="${tags/ and not versioning/}"
     if [ "${S3PROXY_CONF}" = "s3proxy.conf" ]; then
         backend="nio2,transient"
-        # The transient store implements object versioning, so run the tests
-        # for it rather than deselecting them.  The filesystem store shares
-        # the code but reports supportsVersioning() == false, since its
-        # versions would outlive the process and settle a layout S3Proxy
-        # would owe its users; there the requests are still 501.
-        tags="${tags/ and not versioning/}"
         # Server-side encryption parts the two stores on the same line: the
         # transient store answers the header families, since what it holds
         # never rests anywhere a caller could read it, while the filesystem
