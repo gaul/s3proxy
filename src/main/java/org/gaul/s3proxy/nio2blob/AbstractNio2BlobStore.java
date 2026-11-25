@@ -245,6 +245,14 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     // off the longest key segment the filesystem could hold.  Hidden from
     // list() and reserved from client keys, like the names above.
     private static final String TEMPORARY_DIR = ".s3proxy-tmp";
+    // Reserved container-level directory holding one empty file for each
+    // key a versioned write or delete has touched, named by the key's hash
+    // as its versions directory is.  Locking that file is what keeps two
+    // processes on one directory from changing the key's versions at once.
+    // A file stays after its key's last version goes, and leaves with the
+    // bucket.  Hidden from list() and reserved from client keys, like the
+    // names above.
+    private static final String LOCKS_DIR = ".s3proxy-locks";
     /**
      * The granularity at which a write looks for zeros to leave as a hole:
      * the block size of the filesystems that keep sparse files.
@@ -319,6 +327,15 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * the same millisecond would list in an arbitrary order.
      */
     private static final AtomicLong LAST_MILLIS = new AtomicLong();
+    /**
+     * One lock per key lock file, for every store in this JVM.  A file lock
+     * belongs to the whole process, and a second lock of the same file from
+     * the process throws OverlappingFileLockException instead of waiting.
+     * versionLock keeps one store's threads apart, and this keeps apart two
+     * stores on the same directory.
+     */
+    private static final ConcurrentMap<Path, Lock> KEY_FILE_LOCKS =
+            new MapMaker().weakValues().makeMap();
 
     private final Path root;
     /**
@@ -326,8 +343,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * aside and publishes its successor.  Two writers racing there both find
      * the same current version, and the second one's rename replaces the
      * first's -- losing a version the caller was told had been stored.
-     * Within one process this closes it; across processes nothing here
-     * could, which is why only the transient store offers versioning.
+     * Within one process this closes it; across processes the file lock
+     * that {@link #lockVersions} takes before it does.
      *
      * <p>An ACL request that names a version holds it as well, from finding
      * the version's file to reading or changing it: the current version's
@@ -806,8 +823,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         if (name.equals(VERSIONS_DIR)) {
             return true;
         }
-        // nor is a write still being assembled an object
-        return name.equals(TEMPORARY_DIR);
+        // nor is a write still being assembled an object, nor a key's lock
+        return name.equals(TEMPORARY_DIR) || name.equals(LOCKS_DIR);
     }
 
     private void listEntry(ListSink builder,
@@ -1671,8 +1688,10 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 // already written to tmpPath carry over.
                 //
                 // versionLock before publishLock, the order publish() takes
-                // them in.
-                versionLock.lock();
+                // them in.  The key's versions stay held until its null
+                // version is gone.
+                var held = lockVersions(containerPath,
+                        blob.getMetadata().name());
                 try {
                     publishLock.writeLock().lock();
                     try {
@@ -1692,17 +1711,13 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                     } finally {
                         publishLock.writeLock().unlock();
                     }
-                } finally {
-                    versionLock.unlock();
-                }
-                // Nothing current was displaced: the condition held only
-                // because the key had none.  It may still have a null
-                // version set aside -- the marker a delete leaves while
-                // versioning is suspended -- and a write minting the null
-                // id replaces that one, as every other write here does.
-                if (NULL_VERSION_ID.equals(versionId)) {
-                    versionLock.lock();
-                    try {
+                    // Nothing current was displaced: the condition held
+                    // only because the key had none.  It may still have a
+                    // null version set aside -- the marker a delete leaves
+                    // while versioning is suspended -- and a write minting
+                    // the null id replaces that one, as every other write
+                    // here does.
+                    if (NULL_VERSION_ID.equals(versionId)) {
                         for (var version : archivedVersions(containerPath,
                                 blob.getMetadata().name())) {
                             if (NULL_VERSION_ID.equals(version.versionId())) {
@@ -1714,9 +1729,9 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                                         version.path().getParent());
                             }
                         }
-                    } finally {
-                        versionLock.unlock();
                     }
+                } finally {
+                    held.unlock();
                 }
                 published = true;
                 return new PutResult(storedETag, versionId);
@@ -1735,7 +1750,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             }
 
             if (versionId != null) {
-                versionLock.lock();
+                var held = lockVersions(containerPath,
+                        blob.getMetadata().name());
                 try {
                     Path linked = archiveCurrentVersion(containerPath, path,
                             blob.getMetadata().name(), versionId,
@@ -1755,7 +1771,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                         throw e;
                     }
                 } finally {
-                    versionLock.unlock();
+                    held.unlock();
                 }
                 published = true;
                 return new PutResult(storedETag, versionId);
@@ -2255,7 +2271,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // Versioned: the data stays and a marker goes on top of it.
         var markerId = mintVersionId(status);
         try {
-            versionLock.lock();
+            var held = lockVersions(containerPath, key);
             try {
                 if (Files.isDirectory(path)) {
                     // Without the slash the directory is no object, and
@@ -2280,7 +2296,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 Files.setLastModifiedTime(marker,
                         FileTime.from(mintTime()));
             } finally {
-                versionLock.unlock();
+                held.unlock();
             }
         } catch (IOException ioe) {
             throw new RuntimeException(ioe);
@@ -2298,7 +2314,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     private DeleteObjectResponse removeVersion(String container,
             Path containerPath, Path path, String key, String versionId) {
         try {
-            versionLock.lock();
+            var held = lockVersions(containerPath, key);
             try {
                 if (hasCurrentVersion(path, key) &&
                         currentVersionId(path).equals(versionId)) {
@@ -2359,7 +2375,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                             .build();
                 }
             } finally {
-                versionLock.unlock();
+                held.unlock();
             }
         } catch (IOException ioe) {
             throw new RuntimeException(ioe);
@@ -3022,18 +3038,21 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             // a write that never finished, which nothing can list or
             // delete.  It goes with the bucket, but only once nothing else
             // is keeping the bucket, so that a refused delete leaves a
-            // write in flight alone.
+            // write in flight alone.  The key locks are bookkeeping too.
             var temporaryDir = containerPath.resolve(TEMPORARY_DIR);
+            var locksDir = locksDir(containerPath);
             try (var stream = openDirectoryStreamIfPresent(containerPath)) {
                 if (stream != null) {
                     for (var child : stream) {
-                        if (!child.equals(temporaryDir)) {
+                        if (!child.equals(temporaryDir) &&
+                                !child.equals(locksDir)) {
                             throw S3Exceptions.bucketNotEmpty(container);
                         }
                     }
                 }
             }
             deleteRecursively(temporaryDir);
+            deleteRecursively(locksDir);
             Files.deleteIfExists(containerPath);
         } catch (DirectoryNotEmptyException dnee) {
             throw S3Exceptions.bucketNotEmpty(container);
@@ -3158,12 +3177,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         }
         // As setBlobAccess: the answer is for the version that was asked
         // after, not for one published over it since.
-        versionLock.lock();
+        var held = lockVersions(containerPath, key);
         try {
             return currentBlobAccess(container, containerPath, key,
                     versionId);
         } finally {
-            versionLock.unlock();
+            held.unlock();
         }
     }
 
@@ -3231,12 +3250,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // file, versionLock keeps the two the same file; without it the
         // access asked for one version lands on the next, and public-read on
         // a version stored private.
-        versionLock.lock();
+        var held = lockVersions(containerPath, key);
         try {
             setBlobAccessHelper(
                     aclPath(container, containerPath, key, versionId), access);
         } finally {
-            versionLock.unlock();
+            held.unlock();
         }
     }
 
@@ -4754,6 +4773,13 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                         TEMPORARY_DIR + " is reserved for writes in" +
                         " progress.");
             }
+            if (path.startsWith(containerPath.resolve(LOCKS_DIR)) ||
+                    name.equals(LOCKS_DIR) ||
+                    name.startsWith(LOCKS_DIR + "/")) {
+                throw S3Exceptions.invalidArgument("The key " +
+                        LOCKS_DIR + " is reserved for locks on object" +
+                        " versions.");
+            }
         }
         checkValidPath(containerPath, path);
         return path;
@@ -4847,6 +4873,102 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
     private static Path versionsDir(Path containerPath) {
         return containerPath.resolve(VERSIONS_DIR);
+    }
+
+    private static Path locksDir(Path containerPath) {
+        return containerPath.resolve(LOCKS_DIR);
+    }
+
+    /**
+     * Holds the versions of {@code key} still, against this store's other
+     * threads and every process sharing the directory, until unlocked.  The
+     * key's locks come before versionLock, which every write takes: waiting
+     * on another process can last a lease on NFS, and must not stop writes
+     * to other keys.  So nothing may call this holding versionLock.  A
+     * container that keeps no versions takes versionLock alone.
+     */
+    VersionsLock lockVersions(Path containerPath, String key) {
+        Lock processLock = null;
+        FileChannel channel = null;
+        try {
+            if (supportsVersioning() &&
+                    readContainerStatus(containerPath) != null) {
+                var file = locksDir(containerPath).resolve(keyHash(key));
+                processLock = KEY_FILE_LOCKS.computeIfAbsent(
+                        file.toAbsolutePath().normalize(),
+                        path -> new ReentrantLock());
+                processLock.lock();
+                channel = openLockFile(file);
+                channel.lock();
+            }
+            versionLock.lock();
+            return new VersionsLock(processLock, channel);
+        } catch (IOException | RuntimeException e) {
+            if (channel != null) {
+                try {
+                    channel.close();
+                } catch (IOException ioe) {
+                    e.addSuppressed(ioe);
+                }
+            }
+            if (processLock != null) {
+                processLock.unlock();
+            }
+            if (e instanceof IOException ioe) {
+                throw new RuntimeException(ioe);
+            }
+            throw (RuntimeException) e;
+        }
+    }
+
+    /**
+     * Opens a key's lock file, made private if this makes it, as the store's
+     * other own files are.  The directory is made only inside a container
+     * that still exists: a write does not bring a deleted one back.
+     */
+    private static FileChannel openLockFile(Path file) throws IOException {
+        try {
+            Files.createDirectory(requireNonNull(file.getParent()));
+        } catch (FileAlreadyExistsException faee) {
+            // another key's lock is there already
+        }
+        try {
+            Files.createFile(file);
+            setBlobAccessHelper(file, ObjectCannedACL.PRIVATE);
+        } catch (FileAlreadyExistsException faee) {
+            // the key was locked before
+        }
+        return FileChannel.open(file, StandardOpenOption.WRITE);
+    }
+
+    /** What {@link #lockVersions} holds, let go in the reverse order. */
+    final class VersionsLock {
+        @Nullable
+        private final Lock processLock;
+        @Nullable
+        private final FileChannel channel;
+
+        VersionsLock(@Nullable Lock processLock,
+                @Nullable FileChannel channel) {
+            this.processLock = processLock;
+            this.channel = channel;
+        }
+
+        void unlock() {
+            versionLock.unlock();
+            try {
+                if (channel != null) {
+                    // closing the channel releases its file lock
+                    channel.close();
+                }
+            } catch (IOException ioe) {
+                logger.debug("unable to close a key lock file", ioe);
+            } finally {
+                if (processLock != null) {
+                    processLock.unlock();
+                }
+            }
+        }
     }
 
     /**
@@ -5331,6 +5453,10 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 name.startsWith(TEMPORARY_DIR + "/")) {
             throw S3Exceptions.invalidArgument("The key " + TEMPORARY_DIR +
                     " is reserved for writes in progress.");
+        }
+        if (name.equals(LOCKS_DIR) || name.startsWith(LOCKS_DIR + "/")) {
+            throw S3Exceptions.invalidArgument("The key " + LOCKS_DIR +
+                    " is reserved for locks on object versions.");
         }
     }
 

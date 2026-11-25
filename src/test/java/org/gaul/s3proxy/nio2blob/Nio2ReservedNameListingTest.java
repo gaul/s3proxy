@@ -68,7 +68,8 @@ public final class Nio2ReservedNameListingTest {
                 .partNumber(1).contentLength((long) CONTENT.length).build(),
                 new ByteArrayInputStream(CONTENT));
         var container = root.resolve(CONTAINER);
-        for (String reserved : List.of(".s3proxy-tmp", ".s3proxy-versions")) {
+        for (String reserved : List.of(".s3proxy-tmp", ".s3proxy-versions",
+                ".s3proxy-locks")) {
             Files.createDirectory(container.resolve(reserved));
             Files.createFile(container.resolve(reserved).resolve("file"));
         }
@@ -81,7 +82,8 @@ public final class Nio2ReservedNameListingTest {
                 ".s3proxy-mpus/" + mpu.id() + "-dir/",
                 ".s3proxy-mpus/" + mpu.id() + "-dir/upload-",
                 ".mpus-" + mpu.id() + "-dir/",
-                ".s3proxy-tmp/", ".s3proxy-versions/", ".s3proxy-slash/")) {
+                ".s3proxy-tmp/", ".s3proxy-versions/", ".s3proxy-slash/",
+                ".s3proxy-locks/")) {
             assertThat(keys(prefix, null)).as(prefix).isEmpty();
             assertThat(keys(prefix, "/")).as(prefix).isEmpty();
         }
