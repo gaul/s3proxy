@@ -2309,10 +2309,8 @@ public final class GCloudBlobStore implements BlobStore {
         // which is the same write putBlob refuses.
         checkNotReserved(request.key());
         String container = request.bucket();
-        if (!containerExists(container)) {
-            throw S3Exceptions.noSuchBucket(container, "");
-        }
-
+        // A missing bucket is reported by the stub's write rather than
+        // asked after first, which would cost a request of its own.
         String uploadId = UploadNames.newUploadId(request.key());
         String targetBlobName = request.key();
 
@@ -2363,8 +2361,12 @@ public final class GCloudBlobStore implements BlobStore {
                 BlobId.of(container, stubName(targetBlobName, uploadId)))
                 .setMetadata(stubMetadata)
                 .build();
-        storage.create(stubInfo, new byte[0],
-                bookkeepingTargetOptions(container));
+        try {
+            storage.create(stubInfo, new byte[0],
+                    bookkeepingTargetOptions(container));
+        } catch (StorageException se) {
+            throw translate(se, container, /*key=*/ null);
+        }
 
         return new MultipartUpload(uploadId, request);
     }

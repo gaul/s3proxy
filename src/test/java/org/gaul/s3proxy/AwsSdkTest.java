@@ -3070,6 +3070,18 @@ public final class AwsSdkTest {
     }
 
     @Test
+    public void testCreateMultipartUploadNoSuchBucket() throws Exception {
+        String missing = createRandomContainerName();
+        assertThatThrownBy(() -> client.createMultipartUpload(
+                b -> b.bucket(missing).key("key")))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(404);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("NoSuchBucket");
+                });
+    }
+
+    @Test
     public void testListBucketsPaginated() throws Exception {
         // a shared prefix isolates this from containerName and from whatever
         // else the backend already holds

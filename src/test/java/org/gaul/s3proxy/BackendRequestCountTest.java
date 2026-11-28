@@ -161,9 +161,8 @@ public final class BackendRequestCountTest {
                     Map.entry("DeleteObject", 2),
                     // Reads the bucket, then deletes in one batch.
                     Map.entry("DeleteObjects", 2),
-                    // Asks whether the bucket exists, reads it, then writes
-                    // the upload's stub.
-                    Map.entry("CreateMultipartUpload", 3),
+                    // Reads the bucket, then writes the upload's stub.
+                    Map.entry("CreateMultipartUpload", 2),
                     // Reads the stub and the bucket, then opens a resumable
                     // upload and sends the part in it.
                     Map.entry("UploadPart", 4),
