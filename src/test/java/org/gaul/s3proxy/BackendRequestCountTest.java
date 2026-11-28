@@ -325,7 +325,7 @@ public final class BackendRequestCountTest {
         var detail = new StringBuilder();
         for (var entry : measured.entrySet()) {
             counts.put(entry.getKey(), entry.getValue().size());
-            detail.append(String.format("            Map.entry(\"%s\", %d),%n",
+            detail.append("            Map.entry(\"%s\", %d),%n".formatted(
                     entry.getKey(), entry.getValue().size()));
             for (var request : entry.getValue()) {
                 detail.append("                // ")
