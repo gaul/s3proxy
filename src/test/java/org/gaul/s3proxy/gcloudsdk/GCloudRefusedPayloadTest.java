@@ -304,7 +304,18 @@ public final class GCloudRefusedPayloadTest {
         try (var in = exchange.getRequestBody()) {
             request = in.readAllBytes();
         }
-        if (path.startsWith("/upload/")) {
+        int status = 200;
+        String response;
+        if (FakeGcsDirectUpload.isDirectUpload(exchange)) {
+            // The whole payload in one request, answered as the chunk
+            // that states a session's total size is.
+            var upload = FakeGcsDirectUpload.parse(exchange, request);
+            status = commitStatus;
+            if (status == 200) {
+                objects.put(upload.name(), upload.media());
+            }
+            response = OBJECT.formatted(upload.name(), upload.media().length);
+        } else if (path.startsWith("/upload/")) {
             // Opens a resumable session, whose chunks are PUT to Location.
             String query = exchange.getRequestURI().getQuery();
             String name = query.substring(query.indexOf("name=") + 5)
@@ -317,10 +328,7 @@ public final class GCloudRefusedPayloadTest {
             exchange.sendResponseHeaders(200, -1);
             exchange.close();
             return;
-        }
-        int status = 200;
-        String response;
-        if (path.startsWith("/session/")) {
+        } else if (path.startsWith("/session/")) {
             String name = sessions.get(path).getKey();
             var received = sessions.get(path).getValue();
             received.write(request);

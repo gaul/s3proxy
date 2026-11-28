@@ -64,8 +64,12 @@ public final class GCloudRefusedUploadTest {
     // more than the 256 KiB chunk a small Content-Length is given, so that
     // the refused request is not the one that states the total size
     private static final int SEVERAL_CHUNKS = 600 * 1024;
+    // A length to declare, whatever is sent: one that goes through a
+    // session, where a few bytes declared go in a single request instead.
+    private static final long LARGE = 16_000_000;
 
     private final AtomicInteger sessions = new AtomicInteger();
+    private final AtomicInteger directUploads = new AtomicInteger();
     /** The status that answers a request to a session. */
     private volatile int refusal;
 
@@ -84,12 +88,29 @@ public final class GCloudRefusedUploadTest {
         server.stop(0);
     }
 
+    /** A small payload is refused in the one request that carries it. */
+    @Test
+    public void testPutBlobRefusedInOneRequest() {
+        refusal = 429;
+        try (BlobStore blobStore = store()) {
+            assertThatThrownBy(() -> blobStore.putBlob(put(5L),
+                    stream("hello")))
+                    // GCS's 429 is S3's SlowDown
+                    .isInstanceOfSatisfying(S3Exception.class,
+                            s3e -> assertThat(s3e.statusCode()).isEqualTo(503));
+        }
+
+        assertThat(directUploads).hasValue(1);
+        assertThat(sessions).hasValue(0);
+    }
+
     /** An error that is not translated keeps its status and no more. */
     @Test
     public void testPutBlobRefusalDoesNotNameTheSession() {
         refusal = 429;
         try (BlobStore blobStore = store()) {
-            assertThatThrownBy(() -> blobStore.putBlob(put(), stream("hello")))
+            assertThatThrownBy(() -> blobStore.putBlob(put(LARGE),
+                    stream("hello")))
                     // GCS's 429 is S3's SlowDown
                     .isInstanceOfSatisfying(S3Exception.class,
                             s3e -> assertThat(s3e.statusCode()).isEqualTo(503))
@@ -107,7 +128,7 @@ public final class GCloudRefusedUploadTest {
     public void testPutBlobRefusedChunkDoesNotNameTheSession() {
         refusal = 503;
         try (BlobStore blobStore = store()) {
-            assertThatThrownBy(() -> blobStore.putBlob(put(),
+            assertThatThrownBy(() -> blobStore.putBlob(put(5L),
                     new ByteArrayInputStream(new byte[SEVERAL_CHUNKS])))
                     .hasRootCauseInstanceOf(StorageException.class)
                     .satisfies(GCloudRefusedUploadTest::assertNamesNoSession)
@@ -122,7 +143,8 @@ public final class GCloudRefusedUploadTest {
     public void testPutBlobTranslatedRefusalDoesNotNameTheSession() {
         refusal = 412;
         try (BlobStore blobStore = store()) {
-            assertThatThrownBy(() -> blobStore.putBlob(put(), stream("hello")))
+            assertThatThrownBy(() -> blobStore.putBlob(put(LARGE),
+                    stream("hello")))
                     .isInstanceOfSatisfying(S3Exception.class,
                             s3e -> assertThat(s3e.statusCode()).isEqualTo(412))
                     .satisfies(GCloudRefusedUploadTest::assertNamesNoSession);
@@ -138,7 +160,7 @@ public final class GCloudRefusedUploadTest {
                         .bucket("bucket").key("key").build());
         var request = UploadPartRequest.builder()
                 .bucket("bucket").key("key").uploadId(UPLOAD_ID)
-                .partNumber(1).contentLength(5L).build();
+                .partNumber(1).contentLength(LARGE).build();
         refusal = 429;
         try (BlobStore blobStore = store()) {
             assertThatThrownBy(() -> blobStore.uploadMultipartPart(
@@ -148,7 +170,7 @@ public final class GCloudRefusedUploadTest {
                             s3e -> assertThat(s3e.statusCode()).isEqualTo(503))
                     .satisfies(GCloudRefusedUploadTest::assertNamesNoSession);
             assertThatThrownBy(() -> blobStore.uploadMultipartPart(
-                    mpu, request,
+                    mpu, request.toBuilder().contentLength(5L).build(),
                     new ByteArrayInputStream(new byte[SEVERAL_CHUNKS])))
                     .hasRootCauseInstanceOf(StorageException.class)
                     .satisfies(GCloudRefusedUploadTest::assertNamesNoSession);
@@ -169,9 +191,10 @@ public final class GCloudRefusedUploadTest {
                 "http://127.0.0.1:" + server.getAddress().getPort());
     }
 
-    private static PutObjectRequest put() {
+    private static PutObjectRequest put(long contentLength) {
         return PutObjectRequest.builder()
-                .bucket("bucket").key("key").contentLength(5L).build();
+                .bucket("bucket").key("key").contentLength(contentLength)
+                .build();
     }
 
     private static InputStream stream(String body) {
@@ -187,7 +210,12 @@ public final class GCloudRefusedUploadTest {
         }
         int status = 200;
         String response = "";
-        if (path.startsWith("/upload/") &&
+        if (FakeGcsDirectUpload.isDirectUpload(exchange)) {
+            directUploads.incrementAndGet();
+            status = refusal;
+            response = "{\"error\":{\"code\":%d,\"message\":\"Refused\"}}"
+                    .formatted(refusal);
+        } else if (path.startsWith("/upload/") &&
                 exchange.getRequestMethod().equals("POST")) {
             // the start of a resumable upload
             exchange.getResponseHeaders().set("Location",

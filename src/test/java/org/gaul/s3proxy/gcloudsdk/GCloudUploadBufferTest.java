@@ -106,8 +106,9 @@ public final class GCloudUploadBufferTest {
     public void testPutBlobBuffersNothingForALengthOnlyDeclared() {
         var body = new StalledInputStream();
         try (BlobStore blobStore = store()) {
-            // loads the classes of an upload, which allocates too
-            blobStore.putBlob(put(5), stream("hello"));
+            // loads the classes of a session, which allocates too: a
+            // body declared that long goes through one however short
+            blobStore.putBlob(put(DECLARED_SIZE), stream("hello"));
 
             long before = THREADS.getCurrentThreadAllocatedBytes();
             blobStore.putBlob(put(DECLARED_SIZE), body);
@@ -124,7 +125,8 @@ public final class GCloudUploadBufferTest {
     public void testUploadPartBuffersNothingForALengthOnlyDeclared() {
         var body = new StalledInputStream();
         try (BlobStore blobStore = store()) {
-            blobStore.uploadMultipartPart(UPLOAD, part(5), stream("hello"));
+            blobStore.uploadMultipartPart(UPLOAD, part(DECLARED_SIZE),
+                    stream("hello"));
 
             long before = THREADS.getCurrentThreadAllocatedBytes();
             blobStore.uploadMultipartPart(UPLOAD, part(DECLARED_SIZE), body);
@@ -145,7 +147,9 @@ public final class GCloudUploadBufferTest {
         }
 
         assertThat(objects.get("key")).isEqualTo(body);
+        // in the one request that carries it whole, without a session
         assertThat(chunks).containsExactly(body.length);
+        assertThat(sessions).isEmpty();
     }
 
     /**
@@ -251,7 +255,12 @@ public final class GCloudUploadBufferTest {
         }
         int status = 200;
         String response;
-        if (path.startsWith("/upload/") &&
+        if (FakeGcsDirectUpload.isDirectUpload(exchange)) {
+            var upload = FakeGcsDirectUpload.parse(exchange, request);
+            objects.put(upload.name(), upload.media());
+            chunks.add(upload.media().length);
+            response = object(upload.name(), upload.media().length);
+        } else if (path.startsWith("/upload/") &&
                 exchange.getRequestMethod().equals("POST")) {
             // the start of a resumable upload
             String session = Integer.toString(sessions.size());

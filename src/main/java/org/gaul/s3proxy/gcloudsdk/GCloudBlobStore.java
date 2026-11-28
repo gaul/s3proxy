@@ -1404,12 +1404,14 @@ public final class GCloudBlobStore implements BlobStore {
      * payload therefore streams through a write session, whose channel
      * commits nothing when left unclosed; GCS expires the session.  The
      * session's chunk is the client's whatever the object weighs, though,
-     * so a small payload is instead read to its end first and only then
-     * handed to createFrom, with the chunk sized to it.  Small means that
-     * the copy made here and the two createFrom makes fit in one full chunk.
+     * and a session costs a request to open it besides the one that sends
+     * the bytes.  So a small payload is instead read to its end first and
+     * only then written, in the one request that carries it whole.  Small
+     * means a third of a full chunk, as when the payload went through
+     * createFrom, which held it three times over.
      */
     private BlobInfo upload(BlobInfo blobInfo, InputStream payload,
-            @Nullable Long contentLength, BlobWriteOption... options)
+            @Nullable Long contentLength, UploadOptions options)
             throws IOException {
         // A failure leaves without the SDK's account of the request (see
         // withoutRequest), however the SDK reports it: the request that
@@ -1435,7 +1437,7 @@ public final class GCloudBlobStore implements BlobStore {
     }
 
     private BlobInfo uploadOrThrow(BlobInfo blobInfo, InputStream payload,
-            @Nullable Long contentLength, BlobWriteOption... options)
+            @Nullable Long contentLength, UploadOptions options)
             throws IOException {
         int chunkSize = uploadChunkSize(contentLength);
         if (chunkSize <= MAX_UPLOAD_CHUNK_SIZE / 3) {
@@ -1443,8 +1445,14 @@ public final class GCloudBlobStore implements BlobStore {
             // goes on past that length fills it.
             byte[] head = payload.readNBytes(chunkSize);
             if (head.length < chunkSize) {
-                return storage.createFrom(blobInfo,
-                        new ByteArrayInputStream(head), chunkSize, options);
+                // A single-request create sends a CRC32C of the bytes it
+                // computes itself and takes no md5Match, so the client's
+                // Content-MD5 is judged here, before anything is written.
+                if (options.checkMd5 && !Base64.getEncoder().encodeToString(
+                        MD5.hash(head)).equals(blobInfo.getMd5())) {
+                    throw S3Exceptions.badDigest(/*cause=*/ null);
+                }
+                return storage.create(blobInfo, head, options.forCreate());
             }
             payload = new SequenceInputStream(
                     new ByteArrayInputStream(head), payload);
@@ -1453,11 +1461,65 @@ public final class GCloudBlobStore implements BlobStore {
             // is opened, whose buffers it would otherwise fill from nothing.
             payload = receiveFirstChunk(payload, chunkSize);
         }
-        var session = storage.blobWriteSession(blobInfo, options);
+        var session = storage.blobWriteSession(blobInfo,
+                options.forSession());
         var channel = session.open();
         payload.transferTo(Channels.newOutputStream(channel));
         channel.close();
         return Futures.getUnchecked(session.getResult());
+    }
+
+    /**
+     * The options of one upload, in both of the forms the SDK takes them:
+     * BlobWriteOption for a write session, BlobTargetOption for a create
+     * from bytes in hand.  The second has no md5Match, which the upload
+     * makes up for itself.
+     */
+    private static final class UploadOptions {
+        private final List<BlobWriteOption> write = new ArrayList<>();
+        private final List<BlobTargetOption> target = new ArrayList<>();
+        private boolean checkMd5;
+
+        /** Have the Content-MD5 the blob info carries judged. */
+        void md5Match() {
+            checkMd5 = true;
+            write.add(MD5_MATCH);
+        }
+
+        void generationMatch(long generation) {
+            write.add(BlobWriteOption.generationMatch(generation));
+            target.add(BlobTargetOption.generationMatch(generation));
+        }
+
+        void generationNotMatch(long generation) {
+            write.add(BlobWriteOption.generationNotMatch(generation));
+            target.add(BlobTargetOption.generationNotMatch(generation));
+        }
+
+        void doesNotExist() {
+            write.add(BlobWriteOption.doesNotExist());
+            target.add(BlobTargetOption.doesNotExist());
+        }
+
+        void predefinedAcl(Storage.PredefinedAcl acl) {
+            write.add(BlobWriteOption.predefinedAcl(acl));
+            target.add(BlobTargetOption.predefinedAcl(acl));
+        }
+
+        BlobWriteOption[] forSession() {
+            return write.toArray(new BlobWriteOption[0]);
+        }
+
+        /**
+         * The create's request is otherwise gzipped on the way out, which
+         * spends CPU on bytes that are mostly already compressed and that
+         * GCS only inflates again.
+         */
+        BlobTargetOption[] forCreate() {
+            var options = new ArrayList<BlobTargetOption>(target);
+            options.add(BlobTargetOption.disableGzipContent());
+            return options.toArray(new BlobTargetOption[0]);
+        }
     }
 
     /**
@@ -1515,13 +1577,13 @@ public final class GCloudBlobStore implements BlobStore {
                     toGcsStorageClass(request.storageClass()));
         }
 
-        var writeOptions = new java.util.ArrayList<BlobWriteOption>();
+        var writeOptions = new UploadOptions();
         if (hash != null) {
             // The Java SDK strips blobInfo's md5 from resumable upload
             // metadata unless md5Match is requested, so without this GCS
             // never validates the client-supplied Content-MD5.  md5Match
             // re-sends the md5 and requests server-side validation.
-            writeOptions.add(MD5_MATCH);
+            writeOptions.md5Match();
         }
         String ifMatch = request.ifMatch();
         String ifNoneMatch = request.ifNoneMatch();
@@ -1534,13 +1596,12 @@ public final class GCloudBlobStore implements BlobStore {
                 if (existing == null || isDeleteMarker(existing)) {
                     throw preconditionFailed(null);
                 }
-                writeOptions.add(BlobWriteOption.generationMatch(
-                        existing.getGeneration()));
+                writeOptions.generationMatch(existing.getGeneration());
             } else {
                 // If-Match: <etag> — gate the write on the matching
                 // generation; mismatch or absence fails the precondition.
-                writeOptions.add(BlobWriteOption.generationMatch(
-                        getGeneration(container, name, ifMatch)));
+                writeOptions.generationMatch(
+                        getGeneration(container, name, ifMatch));
             }
         }
         if (ifNoneMatch != null) {
@@ -1550,10 +1611,9 @@ public final class GCloudBlobStore implements BlobStore {
                     // A delete marker counts as no current object, so the
                     // write proceeds -- atomically, by requiring the marker
                     // to still be what it replaces.
-                    writeOptions.add(BlobWriteOption.generationMatch(
-                            existing.getGeneration()));
+                    writeOptions.generationMatch(existing.getGeneration());
                 } else {
-                    writeOptions.add(BlobWriteOption.doesNotExist());
+                    writeOptions.doesNotExist();
                 }
             } else {
                 // If-None-Match: <etag> — fail if an object with that ETag
@@ -1566,21 +1626,20 @@ public final class GCloudBlobStore implements BlobStore {
                 if (existing != null && !isDeleteMarker(existing) &&
                         maybeQuoteETag(ifNoneMatch).equals(
                                 maybeQuoteETag(reportETag(existing)))) {
-                    writeOptions.add(BlobWriteOption.generationNotMatch(
-                            existing.getGeneration()));
+                    writeOptions.generationNotMatch(existing.getGeneration());
                 }
             }
         }
         var acl = predefinedAcl(container,
                 request.acl() == ObjectCannedACL.PUBLIC_READ);
         if (acl != null) {
-            writeOptions.add(BlobWriteOption.predefinedAcl(acl));
+            writeOptions.predefinedAcl(acl);
         }
 
         try (var is = payload) {
             BlobInfo gcsBlob = upload(blobInfo.build(), is,
                     request.contentLength(),
-                    writeOptions.toArray(new BlobWriteOption[0]));
+                    writeOptions);
             return SdkResponses.putResponse(reportETag(gcsBlob),
                     isVersioned(container) ?
                             Long.toString(gcsBlob.getGeneration()) : null);
@@ -2604,19 +2663,19 @@ public final class GCloudBlobStore implements BlobStore {
             // was written refused it too late: the part's name is its
             // number, so the bad bytes had already replaced the part they
             // were a retry of, and deleting them took that part too.
-            var partOptions = new ArrayList<BlobWriteOption>();
+            var partOptions = new UploadOptions();
             var acl = predefinedAcl(mpu.containerName(),
                     /*publicRead=*/ false);
             if (acl != null) {
-                partOptions.add(BlobWriteOption.predefinedAcl(acl));
+                partOptions.predefinedAcl(acl);
             }
             if (contentMD5 != null) {
                 partInfo.setMd5(Base64.getEncoder().encodeToString(
                         contentMD5.asBytes()));
-                partOptions.add(MD5_MATCH);
+                partOptions.md5Match();
             }
             upload(partInfo.build(), dis, contentLength,
-                    partOptions.toArray(new BlobWriteOption[0]));
+                    partOptions);
 
             md5Hash = digest.digest();
         } catch (StorageException se) {
