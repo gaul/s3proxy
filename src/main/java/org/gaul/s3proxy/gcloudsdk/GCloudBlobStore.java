@@ -1212,6 +1212,12 @@ public final class GCloudBlobStore implements BlobStore {
             GetObjectRequest request) {
         String container = request.bucket();
         String key = request.key();
+        // A read costs two requests, the object's metadata and then its
+        // bytes, because the download cannot answer for the object alone.
+        // Its headers carry no custom metadata -- the user's, and the
+        // delete marker's -- serve a Cache-Control and a Content-Disposition
+        // of GCS's own in place of the object's, and drop the MD5 from a
+        // ranged read.
         Blob gcsBlob = resolveVersion(container, key, request.versionId());
         if (gcsBlob == null) {
             throw S3Exceptions.noSuchKey(container, key, "no such object");
