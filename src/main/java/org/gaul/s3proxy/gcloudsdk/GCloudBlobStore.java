@@ -189,6 +189,10 @@ public final class GCloudBlobStore implements BlobStore {
             BlobWriteOption.md5Match();
     // GCS compose supports up to 32 source objects
     private static final int MAX_COMPOSE_PARTS = 32;
+    /** The bucket fields a container's traits come from. */
+    private static final BucketGetOption TRAITS_FIELDS =
+            BucketGetOption.fields(BucketField.VERSIONING,
+                    BucketField.IAMCONFIGURATION);
     /** How many deletes GCS accepts in one batch request. */
     private static final int MAX_BATCH_DELETES = 100;
     /** How many entries GCS answers one listing request with at most. */
@@ -211,28 +215,33 @@ public final class GCloudBlobStore implements BlobStore {
      */
     private final boolean md5ETags;
     /**
-     * Whether a container versions objects, which decides if writes report
-     * version ids and deletes leave markers.  S3 asks this on every
-     * operation while GCS answers only through bucket metadata, so the
-     * answer is cached briefly; putBucketVersioning through this store
-     * updates it immediately, and a change made behind its back is seen
-     * within the expiry.
+     * What an operation needs to know of its container: whether it versions
+     * objects, which decides if writes report version ids and deletes leave
+     * markers, and whether it has uniform bucket-level access, which decides
+     * if a write can name its object's ACL.  S3 asks these on every
+     * operation while GCS answers only through bucket metadata, so both are
+     * read in one request and cached briefly; putBucketVersioning through
+     * this store updates the cache immediately, and a change made behind its
+     * back is seen within the expiry.
      */
-    private final Cache<String, Boolean> versionedContainers =
+    private final Cache<String, ContainerTraits> containerTraits =
             CacheBuilder.newBuilder()
                     .expireAfterWrite(java.time.Duration.ofSeconds(5))
                     .maximumSize(1000)
                     .build();
-    /**
-     * Whether a container has uniform bucket-level access, which decides if
-     * a write can name its object's ACL.  Asked on every write and answered
-     * only through bucket metadata, so cached as briefly as versioning is.
-     */
-    private final Cache<String, Boolean> uniformAccessContainers =
-            CacheBuilder.newBuilder()
-                    .expireAfterWrite(java.time.Duration.ofSeconds(5))
-                    .maximumSize(1000)
-                    .build();
+
+    private record ContainerTraits(boolean versioned, boolean uniformAccess) {
+        static ContainerTraits of(@Nullable Bucket bucket) {
+            if (bucket == null) {
+                return new ContainerTraits(false, false);
+            }
+            var iam = bucket.getIamConfiguration();
+            return new ContainerTraits(
+                    Boolean.TRUE.equals(bucket.versioningEnabled()),
+                    iam != null && Boolean.TRUE.equals(
+                            iam.isUniformBucketLevelAccessEnabled()));
+        }
+    }
 
     public GCloudBlobStore(
             Supplier<Credentials> creds,
@@ -734,16 +743,16 @@ public final class GCloudBlobStore implements BlobStore {
         String container = request.bucket();
         Bucket bucket;
         try {
-            bucket = storage.get(container,
-                    BucketGetOption.fields(BucketField.VERSIONING));
+            bucket = storage.get(container, TRAITS_FIELDS);
         } catch (StorageException se) {
             throw translate(se, container, /*key=*/ null);
         }
         if (bucket == null) {
             throw S3Exceptions.noSuchBucket(container, "");
         }
-        boolean enabled = Boolean.TRUE.equals(bucket.versioningEnabled());
-        versionedContainers.put(container, enabled);
+        var traits = ContainerTraits.of(bucket);
+        containerTraits.put(container, traits);
+        boolean enabled = traits.versioned();
         // GCS versioning is on or off with no marking of ever having been
         // on, so off answers as never versioned rather than Suspended.
         return GetBucketVersioningResponse.builder()
@@ -771,27 +780,19 @@ public final class GCloudBlobStore implements BlobStore {
         } catch (StorageException se) {
             throw translate(se, container, /*key=*/ null);
         }
-        versionedContainers.put(container, true);
+        var cached = containerTraits.getIfPresent(container);
+        if (cached != null) {
+            containerTraits.put(container,
+                    new ContainerTraits(true, cached.uniformAccess()));
+        } else {
+            containerTraits.invalidate(container);
+        }
         return PutBucketVersioningResponse.builder().build();
     }
 
     /** Whether writes to the container version rather than replace. */
     private boolean isVersioned(String container) {
-        Boolean cached = versionedContainers.getIfPresent(container);
-        if (cached != null) {
-            return cached;
-        }
-        Bucket bucket;
-        try {
-            bucket = storage.get(container,
-                    BucketGetOption.fields(BucketField.VERSIONING));
-        } catch (StorageException se) {
-            throw translate(se, container, /*key=*/ null);
-        }
-        boolean enabled = bucket != null &&
-                Boolean.TRUE.equals(bucket.versioningEnabled());
-        versionedContainers.put(container, enabled);
-        return enabled;
+        return containerTraits(container).versioned();
     }
 
     /**
@@ -800,22 +801,38 @@ public final class GCloudBlobStore implements BlobStore {
      * with 400 any request that names one.
      */
     private boolean hasUniformAccess(String container) {
-        Boolean cached = uniformAccessContainers.getIfPresent(container);
+        return containerTraits(container).uniformAccess();
+    }
+
+    /**
+     * The container's traits, read from GCS when none are cached.  A
+     * missing container has neither; the operation that needs it reports
+     * it missing.
+     */
+    private ContainerTraits containerTraits(String container) {
+        var cached = containerTraits.getIfPresent(container);
         if (cached != null) {
             return cached;
         }
         Bucket bucket;
         try {
-            bucket = storage.get(container,
-                    BucketGetOption.fields(BucketField.IAMCONFIGURATION));
+            bucket = storage.get(container, TRAITS_FIELDS);
         } catch (StorageException se) {
             throw translate(se, container, /*key=*/ null);
         }
-        var iam = bucket == null ? null : bucket.getIamConfiguration();
-        boolean uniform = iam != null && Boolean.TRUE.equals(
-                iam.isUniformBucketLevelAccessEnabled());
-        uniformAccessContainers.put(container, uniform);
-        return uniform;
+        var traits = ContainerTraits.of(bucket);
+        containerTraits.put(container, traits);
+        return traits;
+    }
+
+    /**
+     * Forgets the traits of every container, so that the next operation on
+     * each reads them again.  For a test that counts the requests an
+     * operation sends, and so must not depend on how long ago another
+     * operation read them.
+     */
+    public void forgetContainerTraits() {
+        containerTraits.invalidateAll();
     }
 
     /**

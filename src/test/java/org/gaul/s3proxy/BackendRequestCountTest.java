@@ -28,6 +28,7 @@ import java.util.Set;
 
 import org.gaul.s3proxy.backendrequests.BackendRequests;
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.gcloudsdk.GCloudBlobStore;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -135,35 +136,44 @@ public final class BackendRequestCountTest {
                     // and deletes them.
                     Map.entry("CompleteMultipartUpload", 8),
                     Map.entry("AbortMultipartUpload", 4)),
+            // An operation that must know whether the bucket versions or
+            // has uniform access reads both, which GCS caches for a few
+            // seconds; the test forgets them before each operation, so the
+            // counts are those of a bucket not touched in that time.
             "s3proxy-fake-gcs-server", Map.ofEntries(
                     Map.entry("HeadBucket", 1),
-                    // Reads the bucket before the upload and again after it.
-                    Map.entry("PutObject", 3),
-                    // Reads the object's generation, then writes on it.
-                    Map.entry("PutObjectIfMatch", 2),
-                    Map.entry("HeadObject", 1),
-                    // Reads the object, then its bytes; see
-                    // GCloudBlobStore.getBlob for why a download alone
+                    // Reads the bucket, then uploads.
+                    Map.entry("PutObject", 2),
+                    // Reads the object's generation and the bucket, then
+                    // writes on the generation.
+                    Map.entry("PutObjectIfMatch", 3),
+                    // Reads the object and the bucket.
+                    Map.entry("HeadObject", 2),
+                    // Reads the object, the bucket and the object's bytes;
+                    // see GCloudBlobStore.getBlob for why a download alone
                     // cannot answer for the object.
-                    Map.entry("GetObject", 2),
-                    Map.entry("GetObjectRange", 2),
-                    // Reads the source, then rewrites it.
-                    Map.entry("CopyObject", 2),
+                    Map.entry("GetObject", 3),
+                    Map.entry("GetObjectRange", 3),
+                    // Reads the source and the bucket, then rewrites.
+                    Map.entry("CopyObject", 3),
                     Map.entry("ListObjectsV2", 1),
-                    Map.entry("DeleteObject", 1),
-                    // One batch.
-                    Map.entry("DeleteObjects", 1),
-                    // Reads the bucket, then writes the upload's stub.
-                    Map.entry("CreateMultipartUpload", 2),
-                    // Reads the stub, then opens a resumable upload and
-                    // sends the part in it.
-                    Map.entry("UploadPart", 3),
+                    // Reads the bucket, then deletes.
+                    Map.entry("DeleteObject", 2),
+                    // Reads the bucket, then deletes in one batch.
+                    Map.entry("DeleteObjects", 2),
+                    // Asks whether the bucket exists, reads it, then writes
+                    // the upload's stub.
+                    Map.entry("CreateMultipartUpload", 3),
+                    // Reads the stub and the bucket, then opens a resumable
+                    // upload and sends the part in it.
+                    Map.entry("UploadPart", 4),
                     // Reads the stub, then lists the parts.
                     Map.entry("ListParts", 2),
                     // Reads the stub, lists the parts, reads the stub again,
-                    // composes, drops a public-read grant, lists the parts'
-                    // versions twice and deletes them in a batch.
-                    Map.entry("CompleteMultipartUpload", 8),
+                    // reads the bucket, composes, drops a public-read grant,
+                    // lists the parts' versions twice and deletes them in a
+                    // batch.
+                    Map.entry("CompleteMultipartUpload", 9),
                     // Reads the stub, lists its versions twice and deletes
                     // them in a batch.
                     Map.entry("AbortMultipartUpload", 4)),
@@ -335,6 +345,11 @@ public final class BackendRequestCountTest {
      */
     private <T> @Nullable T measure(String operation,
             ThrowingSupplier<T> action) throws Exception {
+        if (blobStore instanceof GCloudBlobStore gcs) {
+            // GCS caches what it knows of a bucket for a few seconds, so
+            // each operation is counted as though none came before it.
+            gcs.forgetContainerTraits();
+        }
         BackendRequests.drain();
         T result = null;
         try {
