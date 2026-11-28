@@ -1048,6 +1048,12 @@ public final class AwsS3SdkBlobStore implements BlobStore {
         return true;
     }
 
+    // getPublicRead and headPublicRead judge the object they pin.
+    @Override
+    public boolean judgesPublicRead() {
+        return true;
+    }
+
     @Override
     public CompleteMultipartUploadResponse completeMultipartUpload(
             MultipartUpload mpu, CompleteMultipartUploadRequest request) {

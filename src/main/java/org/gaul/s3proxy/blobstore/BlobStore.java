@@ -1081,6 +1081,20 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * Whether {@link #getBlob} and {@link #blobMetadata}, given a request
+     * marked {@link SdkRequests#ONLY_IF_PUBLIC_READ}, refuse with a 403
+     * every object whose own ACL is not public-read -- the one they open,
+     * not merely the one the key held a moment before -- and fail on a
+     * missing key, bucket or version as they otherwise would.  The frontend
+     * then asks for no ACL of its own before an anonymous read.  A store
+     * that ignores the mark, or a wrapper that might not hand it on, must
+     * report false, or an anonymous caller is served private objects.
+     */
+    default boolean judgesPublicRead() {
+        return false;
+    }
+
+    /**
      * Keeps the parts of an upload as they are until the returned hold is
      * closed, by the thread that took it: an {@link #uploadMultipartPart}
      * that would replace one waits.  A completion judges the parts before

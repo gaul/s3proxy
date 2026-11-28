@@ -2093,9 +2093,69 @@ public class S3ProxyHandler {
             // bucket holds.
             var unused = checkPublicListAccess(blobStore, containerName);
             return false;
-        } catch (NoSuchBucketException e) {
+        } catch (S3Exception | UnsupportedOperationException e) {
+            refuseAnonymousRead(e, blobStore, containerName, versionId);
+            return false;
+        }
+    }
+
+    /**
+     * Whether the store is left to judge an unsigned GET or HEAD of an
+     * object by itself, which it does as it reads, instead of being asked
+     * for the object's ACL first -- the request the store makes again to
+     * judge the object it then opens.  Not for a subresource, which an ACL
+     * grant never reaches and is refused whatever the object's ACL.
+     */
+    private static boolean judgesPublicReadOf(HttpServletRequest request,
+            BlobStore blobStore) {
+        return blobStore.judgesPublicRead() &&
+                request.getParameter("acl") == null &&
+                request.getParameter("attributes") == null &&
+                request.getParameter("uploadId") == null;
+    }
+
+    /** An anonymous read, which may fail as a store fails one. */
+    @FunctionalInterface
+    private interface AnonymousRead {
+        void run() throws IOException;
+    }
+
+    /**
+     * Runs an anonymous read that the store judges, and answers its
+     * failures as checkPublicAccess answers them.  A private object costs
+     * the store a request to find it and one for its ACL, as a missing one
+     * costs it the first and this the bucket's ACL, so the two refusals
+     * take the same time.
+     */
+    private static void readAnonymously(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, AnonymousRead read) throws IOException {
+        String versionId = blobStore.supportsVersioning() ?
+                request.getParameter("versionId") : null;
+        try {
+            read.run();
+        } catch (S3Exception | UnsupportedOperationException e) {
+            if (response.isCommitted()) {
+                // too late to answer otherwise: what was sent stands
+                throw e;
+            }
+            refuseAnonymousRead(e, blobStore, containerName, versionId);
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, e);
+        }
+    }
+
+    /**
+     * Rethrows a failure to read the object an anonymous GET or HEAD names
+     * the way S3 answers such a caller, or returns where it says no more
+     * than that the object is not public to read.
+     */
+    private static void refuseAnonymousRead(RuntimeException e,
+            BlobStore blobStore, String containerName,
+            @Nullable String versionId) {
+        if (e instanceof NoSuchBucketException) {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET, e);
-        } catch (NoSuchKeyException e) {
+        }
+        if (e instanceof NoSuchKeyException) {
             // S3 answers a missing key NoSuchKey only to a caller who may
             // list the bucket, and AccessDenied to anyone else, so that
             // asking for a key does not tell such a caller what listing would
@@ -2106,31 +2166,29 @@ public class S3ProxyHandler {
                 throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY, e);
             }
             throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, e);
-        } catch (S3Exception | UnsupportedOperationException e) {
-            // The backend holds the store's own credentials to the same
-            // rule: where they may not list the bucket, S3 refuses them the
-            // ACL of a missing key and shows them that of a present one.  The
-            // refusal is addressed to the store, naming its identity and its
-            // bucket, and relaying it told the missing key from the private
-            // one.  An ACL the store is not shown makes nothing public.
-            if (e instanceof S3Exception se &&
-                    se.statusCode() == HttpServletResponse.SC_FORBIDDEN) {
-                return false;
-            }
-            // Likewise for a version that cannot be read: one the key does
-            // not have (404), one that is a delete marker (405), or any at
-            // all in a bucket that keeps none (unsupported).  The read would
-            // say which, and does to a caller who may list the versions.
-            boolean noSuchVersion = !(e instanceof S3Exception se) ||
-                    se.statusCode() == HttpServletResponse.SC_NOT_FOUND ||
-                    se.statusCode() ==
-                            HttpServletResponse.SC_METHOD_NOT_ALLOWED;
-            if (versionId == null || !noSuchVersion ||
-                    checkPublicListAccess(blobStore, containerName)) {
-                throw e;
-            }
-            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, e);
         }
+        // The backend holds the store's own credentials to the same rule:
+        // where they may not list the bucket, S3 refuses them the ACL of a
+        // missing key and shows them that of a present one.  The refusal is
+        // addressed to the store, naming its identity and its bucket, and
+        // relaying it told the missing key from the private one.  An ACL the
+        // store is not shown makes nothing public.
+        if (e instanceof S3Exception se &&
+                se.statusCode() == HttpServletResponse.SC_FORBIDDEN) {
+            return;
+        }
+        // Likewise for a version that cannot be read: one the key does not
+        // have (404), one that is a delete marker (405), or any at all in a
+        // bucket that keeps none (unsupported).  The read would say which,
+        // and does to a caller who may list the versions.
+        boolean noSuchVersion = !(e instanceof S3Exception se) ||
+                se.statusCode() == HttpServletResponse.SC_NOT_FOUND ||
+                se.statusCode() == HttpServletResponse.SC_METHOD_NOT_ALLOWED;
+        if (versionId == null || !noSuchVersion ||
+                checkPublicListAccess(blobStore, containerName)) {
+            throw e;
+        }
+        throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, e);
     }
 
     /** Whether the bucket's ACL grants AllUsers READ, which is to list it. */
@@ -2437,6 +2495,14 @@ public class S3ProxyHandler {
             } else {
                 String containerName = path[1];
                 String blobName = path[2];
+                if (judgesPublicReadOf(request, blobStore)) {
+                    setOperation(ctx, S3Operation.GET_OBJECT);
+                    readAnonymously(request, response, blobStore,
+                            containerName, () -> handleGetBlob(request,
+                                    response, blobStore, containerName,
+                                    blobName, /*onlyIfPublicRead=*/ true));
+                    return;
+                }
                 if (!checkPublicAccess(request, blobStore, containerName,
                         blobName)) {
                     setOperation(ctx, S3Operation.GET_OBJECT);
@@ -2491,6 +2557,14 @@ public class S3ProxyHandler {
             } else {
                 String containerName = path[1];
                 String blobName = path[2];
+                if (judgesPublicReadOf(request, blobStore)) {
+                    setOperation(ctx, S3Operation.HEAD_OBJECT);
+                    readAnonymously(request, response, blobStore,
+                            containerName, () -> handleBlobMetadata(request,
+                                    response, blobStore, containerName,
+                                    blobName, /*onlyIfPublicRead=*/ true));
+                    return;
+                }
                 if (!checkPublicAccess(request, blobStore, containerName,
                         blobName)) {
                     setOperation(ctx, S3Operation.HEAD_OBJECT);

@@ -447,6 +447,16 @@ public abstract class ForwardingBlobStore extends ForwardingObject
         return false;
     }
 
+    /**
+     * Not forwarded: a wrapper that rebuilds a read can drop the mark that
+     * asks the store beneath to judge it, and the frontend, told the store
+     * judges, would then ask nothing before serving a private object.
+     */
+    @Override
+    public boolean judgesPublicRead() {
+        return false;
+    }
+
     @Override
     public Closeable holdMultipartParts(String uploadId) {
         return delegate().holdMultipartParts(uploadId);

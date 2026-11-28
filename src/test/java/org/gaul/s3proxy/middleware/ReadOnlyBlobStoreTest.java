@@ -156,6 +156,7 @@ public final class ReadOnlyBlobStoreTest {
                 "getPublicAccessBlock",
                 "headBucket", "holdMultipartParts",
                 "judgesCompletionChecksum", "judgesCompletionParts",
+                "judgesPublicRead",
                 "keepsMultipartPartContent", "keepsVersions", "list",
                 "listMultipartUpload",
                 "listMultipartUploads", "listV1", "listVersions",
