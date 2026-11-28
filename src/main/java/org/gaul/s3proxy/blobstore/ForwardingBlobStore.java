@@ -436,6 +436,17 @@ public abstract class ForwardingBlobStore extends ForwardingObject
         return delegate().judgesCompletionChecksum();
     }
 
+    /**
+     * Not forwarded: the store beneath would judge the parts by what it
+     * holds, and a wrapper that encrypts, pads or stands in for their
+     * content holds parts whose ETags and sizes are not the ones its client
+     * names.  A wrapper that leaves the parts as they are may say so.
+     */
+    @Override
+    public boolean judgesCompletionParts() {
+        return false;
+    }
+
     @Override
     public Closeable holdMultipartParts(String uploadId) {
         return delegate().holdMultipartParts(uploadId);

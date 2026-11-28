@@ -1067,6 +1067,20 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * Whether {@link #completeMultipartUpload} judges the parts a completion
+     * names as S3 does -- each one there with that ETag, each but the last
+     * large enough, x-amz-mp-object-size their total, the part checksums
+     * the ones recorded -- and answers the finished object's checksum, an
+     * upload it does not know and the retry of one it already completed.
+     * The frontend then hands the completion on as the client wrote it,
+     * rather than first listing the parts to judge it by.  A wrapper that
+     * changes what a part's ETag, size or checksum is must report false.
+     */
+    default boolean judgesCompletionParts() {
+        return false;
+    }
+
+    /**
      * Keeps the parts of an upload as they are until the returned hold is
      * closed, by the thread that took it: an {@link #uploadMultipartPart}
      * that would replace one waits.  A completion judges the parts before

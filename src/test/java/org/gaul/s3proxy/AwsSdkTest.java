@@ -2395,9 +2395,13 @@ public final class AwsSdkTest {
         long size = partSize + 1;
         ByteSource byteSource = TestUtils.randomByteSource().slice(0, size);
 
+        // Named at creation: S3 records no part checksum for an upload begun
+        // without an algorithm, and refuses a completion that names one as
+        // InvalidPart.
         CreateMultipartUploadResponse initResponse =
                 client.createMultipartUpload(
-                        b -> b.bucket(containerName).key(key));
+                        b -> b.bucket(containerName).key(key)
+                                .checksumAlgorithm(ChecksumAlgorithm.SHA256));
         String uploadId = initResponse.uploadId();
 
         ByteSource byteSource1 = byteSource.slice(0, partSize);

@@ -7314,7 +7314,30 @@ public class S3ProxyHandler {
             @Nullable String stubName) throws IOException {
         final List<CompletedPart> parts = new ArrayList<>();
         var listedPartSizes = new HashMap<Integer, Long>();
-        if (blobStoreType.equals("azureblob") ||
+        boolean storeJudgesParts = blobStore.judgesCompletionParts();
+        if (storeJudgesParts) {
+            // The store lists the parts itself to complete the upload, and
+            // judges them against the request as it does: listing them here
+            // first would cost a request per thousand parts to reach the
+            // verdict the store reaches anyway.  So the parts go on as the
+            // client named them, checksums and all, after only the checks
+            // that need nothing but the request.
+            if (cmu.parts() != null) {
+                for (CompleteMultipartUploadRequest.Part part :
+                        partsInOrder(uploadId, cmu.parts()).values()) {
+                    var completed = CompletedPart.builder()
+                            .partNumber(part.partNumber())
+                            .eTag(part.eTag());
+                    for (FlexChecksum algorithm : FlexChecksum.values()) {
+                        String value = algorithm.value(part);
+                        if (value != null) {
+                            algorithm.setOn(completed, value);
+                        }
+                    }
+                    parts.add(completed.build());
+                }
+            }
+        } else if (blobStoreType.equals("azureblob") ||
                 blobStoreType.equals("google-cloud-storage")) {
             Map<Integer, Part> partsByListing;
             try {
@@ -7495,7 +7518,9 @@ public class S3ProxyHandler {
 
         MpuChecksums.Result mpuChecksum = null;
         FlexChecksum mpuAlgorithm = MpuChecksums.algorithm(request, cmu);
-        if (mpuAlgorithm != null) {
+        // A store that judges the parts answers with the checksum it made of
+        // them, taken from its response below.
+        if (mpuAlgorithm != null && !storeJudgesParts) {
             // S3 computes the checksum from the values recorded when the
             // parts were uploaded, and holds the ones the completion request
             // asserts to them.  Stub backends store parts as hidden blobs, so
@@ -7576,15 +7601,21 @@ public class S3ProxyHandler {
         // less than answering 412 where S3 answers 412.  A versioning store
         // completes synchronously for the same reason: the version it mints
         // is a response header, unsendable once the prolog is out.
+        // So does a store that judges the parts, since that is where a
+        // completion naming the wrong ones is refused, and the checksum it
+        // answers with is a response header.
         final String completedStubName = stubName;
         CompleteMultipartUploadResponse syncResult = null;
         if (completeIfMatch != null || completeIfNoneMatch != null ||
-                blobStore.supportsVersioning()) {
+                blobStore.supportsVersioning() || storeJudgesParts) {
             syncResult = blobStore.completeMultipartUpload(completeMpu,
                     sdkComplete);
             if (Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType)) {
                 removeMultipartStub(blobStore, containerName,
                         requireNonNull(completedStubName));
+            }
+            if (storeJudgesParts) {
+                mpuChecksum = completionChecksum(syncResult);
             }
         }
         final CompleteMultipartUploadResponse completedResult =
@@ -7883,6 +7914,22 @@ public class S3ProxyHandler {
         }
         return HexFormat.of().formatHex(hasher.digest()) + "-" +
                 digests.size();
+    }
+
+    /**
+     * The finished object's checksum a store that judged the completion
+     * answered with, or null where it gave none -- an upload begun without
+     * an algorithm.
+     */
+    private static MpuChecksums.@Nullable Result completionChecksum(
+            CompleteMultipartUploadResponse response) {
+        for (FlexChecksum algorithm : FlexChecksum.values()) {
+            String value = algorithm.value(response);
+            if (value != null) {
+                return new MpuChecksums.Result(algorithm, value);
+            }
+        }
+        return null;
     }
 
     /**

@@ -1042,6 +1042,12 @@ public final class AwsS3SdkBlobStore implements BlobStore {
         return true;
     }
 
+    // S3 lists the upload's parts itself to complete it.
+    @Override
+    public boolean judgesCompletionParts() {
+        return true;
+    }
+
     @Override
     public CompleteMultipartUploadResponse completeMultipartUpload(
             MultipartUpload mpu, CompleteMultipartUploadRequest request) {

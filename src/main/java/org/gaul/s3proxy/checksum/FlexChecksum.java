@@ -35,6 +35,7 @@ import org.jspecify.annotations.Nullable;
 import software.amazon.awssdk.checksums.DefaultChecksumAlgorithm;
 import software.amazon.awssdk.checksums.SdkChecksum;
 import software.amazon.awssdk.checksums.spi.ChecksumAlgorithm;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.Part;
@@ -179,6 +180,23 @@ public enum FlexChecksum {
      */
     @Nullable
     public String value(HeadObjectResponse response) {
+        return switch (this) {
+        case CRC32 -> response.checksumCRC32();
+        case CRC32C -> response.checksumCRC32C();
+        case CRC64NVME -> response.checksumCRC64NVME();
+        case SHA1 -> response.checksumSHA1();
+        case SHA256 -> response.checksumSHA256();
+        case SHA512 -> response.checksumSHA512();
+        case MD5 -> response.checksumMD5();
+        };
+    }
+
+    /**
+     * The finished object's checksum a store that judges the completion
+     * answered with, or null where it gave none for this algorithm.
+     */
+    @Nullable
+    public String value(CompleteMultipartUploadResponse response) {
         return switch (this) {
         case CRC32 -> response.checksumCRC32();
         case CRC32C -> response.checksumCRC32C();
