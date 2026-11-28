@@ -97,12 +97,18 @@ public final class Quirks {
      * than a condition that failed, and a member says the same.  The others
      * are asked whether the object exists before the write, which costs a
      * round trip and leaves a window between the looking and the writing.
+     * S3 answers NoSuchKey itself on PutObject, CopyObject and
+     * CompleteMultipartUpload, a current delete marker included; GCS has no
+     * ETag condition, but its store reads the object to emulate one and
+     * answers the same.
      * If-Match: * belongs to none of them -- Azure documents the wildcard
-     * for If-None-Match alone and LocalStack refuses it -- so S3Proxy
-     * settles that form itself whoever is underneath.
+     * for If-None-Match alone and S3 refuses it as NotImplemented -- so
+     * S3Proxy settles that form itself whoever is underneath.
      */
     public static final Set<String> NATIVE_IF_MATCH = Set.of(
-            "azureblob"
+            "aws-s3",
+            "azureblob",
+            "google-cloud-storage"
     );
 
     /**

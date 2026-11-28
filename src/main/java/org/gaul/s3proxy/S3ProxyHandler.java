@@ -9267,9 +9267,10 @@ public class S3ProxyHandler {
      * S3 reports an If-Match naming a key that does not exist as 404, since
      * there was nothing there to have matched.  A store that says the same
      * keeps the whole condition, which is then judged in the one operation
-     * that writes.  The rest are asked whether the key exists first -- Azure
-     * and GCS would report a condition that failed, LocalStack 501 -- at the
-     * cost of a round trip and a window between the looking and the writing.
+     * that writes.  The rest -- which leaves the filesystem and transient
+     * stores completing a multipart upload -- are asked whether the key
+     * exists first, at the cost of a round trip and a window between the
+     * looking and the writing.
      * Once existence is settled If-Match: * has asked all it asks, so it does
      * not travel on: no backend takes the wildcard on a write.
      *

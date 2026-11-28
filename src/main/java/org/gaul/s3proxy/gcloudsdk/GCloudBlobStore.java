@@ -2965,13 +2965,11 @@ public final class GCloudBlobStore implements BlobStore {
     private long getGeneration(String container, String name,
             String eTag) {
         Blob blob = storage.get(BlobId.of(container, name));
-        if (blob == null) {
+        // A delete marker is no object to have matched.  S3 refuses that
+        // write with a bare NoSuchKey, without the x-amz-delete-marker a
+        // read of the key carries.
+        if (blob == null || isDeleteMarker(blob)) {
             throw S3Exceptions.noSuchKey(container, name, "");
-        }
-        if (isDeleteMarker(blob)) {
-            throw S3Exceptions.noSuchKeyDeleteMarker(container, name,
-                    Long.toString(blob.getGeneration()),
-                    "current version is a delete marker");
         }
         // If the ETag doesn't match, the precondition fails.
         if (!eTag.equals("*") && !maybeQuoteETag(eTag).equals(
