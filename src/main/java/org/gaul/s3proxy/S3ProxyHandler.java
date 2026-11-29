@@ -3780,7 +3780,8 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET);
         }
 
-        blobStore.deleteBucket(containerName);
+        var unused = blobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(containerName));
 
         addCorsResponseHeader(request, response);
         response.setStatus(HttpServletResponse.SC_NO_CONTENT);

@@ -67,6 +67,7 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
@@ -358,16 +359,16 @@ public final class AwsS3SdkBlobStore implements BlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
         try {
-            s3Client.deleteBucket(DeleteBucketRequest.builder()
-                    .bucket(container)
-                    .build());
+            return s3Client.deleteBucket(request);
         } catch (S3Exception e) {
             if (e instanceof NoSuchBucketException) {
                 // Already gone; the frontend asks containerExists
                 // separately.
-                return;
+                return SdkResponses.deletedBucket();
             }
             // A 409 relays the service's own BucketNotEmpty verbatim.
             throw propagate(e, container, null);

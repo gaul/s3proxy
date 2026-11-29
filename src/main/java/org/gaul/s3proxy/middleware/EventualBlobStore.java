@@ -47,6 +47,8 @@ import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -127,9 +129,11 @@ final class EventualBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
-        delegate().deleteBucket(container);
-        writeStore.deleteBucket(container);
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        var response = delegate().deleteBucket(request);
+        var unused = writeStore.deleteBucket(request);
+        return response;
     }
 
     @Override

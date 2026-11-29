@@ -52,6 +52,8 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
@@ -370,7 +372,7 @@ public interface BlobStore extends AutoCloseable {
             }
             throw se;
         }
-        deleteBucket(container);
+        var unused = deleteBucket(SdkRequests.deleteBucketRequest(container));
     }
 
     /**
@@ -407,7 +409,7 @@ public interface BlobStore extends AutoCloseable {
      * absent succeeds quietly; the frontend asks containerExists
      * separately to tell NoSuchBucket apart.
      */
-    void deleteBucket(String container);
+    DeleteBucketResponse deleteBucket(DeleteBucketRequest request);
 
     /**
      * Whether the object exists.  A key whose current version is a delete

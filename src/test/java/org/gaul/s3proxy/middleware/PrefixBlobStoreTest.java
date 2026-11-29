@@ -237,7 +237,8 @@ public final class PrefixBlobStoreTest {
         assertThat(blobStore.containerExists(containerName)).isTrue();
         assertThat(blobStore.blobExists(containerName, prefix + "inside"))
                 .isFalse();
-        assertThatThrownBy(() -> prefixBlobStore.deleteBucket(containerName))
+        assertThatThrownBy(() -> prefixBlobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(containerName)))
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThat(blobStore.containerExists(containerName)).isTrue();
     }

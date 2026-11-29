@@ -46,6 +46,8 @@ import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
@@ -191,9 +193,10 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
         simulateLatency(OP_DELETE_CONTAINER);
-        super.deleteBucket(container);
+        return super.deleteBucket(request);
     }
 
     @Override

@@ -26,6 +26,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -114,7 +115,8 @@ public final class Nio2DirectoryInUseTest {
             throws Exception {
         assertThatThrownBy(() -> put("dir/blob", during(() -> {
             putFails("dir/other");
-            blobStore.deleteBucket(CONTAINER);
+            blobStore.deleteBucket(
+                    SdkRequests.deleteBucketRequest(CONTAINER));
         }), null)).isInstanceOf(RuntimeException.class);
 
         assertThat(root.resolve(CONTAINER)).doesNotExist();

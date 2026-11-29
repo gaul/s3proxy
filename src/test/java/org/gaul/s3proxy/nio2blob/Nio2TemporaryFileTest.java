@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -101,7 +102,8 @@ public final class Nio2TemporaryFileTest {
         Files.createFile(temporary.resolve("abandoned"));
 
         assertThat(keys()).containsExactly("blob");
-        assertThatThrownBy(() -> blobStore.deleteBucket(CONTAINER))
+        assertThatThrownBy(() -> blobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(CONTAINER)))
                 .isInstanceOf(S3Exception.class);
         // refused for the object, which left the write alone
         assertThat(temporary.resolve("abandoned")).exists();
@@ -112,7 +114,8 @@ public final class Nio2TemporaryFileTest {
 
         blobStore.removeBlob(CONTAINER, "blob");
         blobStore.removeBlob(CONTAINER, "other");
-        blobStore.deleteBucket(CONTAINER);
+        blobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(CONTAINER));
         assertThat(root.resolve(CONTAINER)).doesNotExist();
     }
 

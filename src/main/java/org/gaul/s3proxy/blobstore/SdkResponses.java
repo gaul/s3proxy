@@ -35,6 +35,7 @@ import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectResult;
 import software.amazon.awssdk.services.s3.model.CopyPartResult;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -252,6 +253,11 @@ public final class SdkResponses {
                 .eTag(eTag)
                 .versionId(versionId)
                 .build();
+    }
+
+    /** The answer to a bucket delete, which says nothing beyond its status. */
+    public static DeleteBucketResponse deletedBucket() {
+        return DeleteBucketResponse.builder().build();
     }
 
     /** The answer to an abort, which says nothing beyond its status. */

@@ -30,6 +30,7 @@ import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.TestUtils;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -171,7 +172,8 @@ public final class ShardedBlobStoreTest {
     public void testDeleteContainer() {
         this.createContainer(containerName);
         assertThat(this.countShards()).isEqualTo(this.shards);
-        shardedBlobStore.deleteBucket(containerName);
+        shardedBlobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(containerName));
         assertThat(this.countShards()).isZero();
     }
 
@@ -186,7 +188,8 @@ public final class ShardedBlobStoreTest {
         TestUtils.putBlob(blobStore, nonZeroShard, "object", content);
 
         assertThatThrownBy(() ->
-                shardedBlobStore.deleteBucket(containerName))
+                shardedBlobStore.deleteBucket(
+                        SdkRequests.deleteBucketRequest(containerName)))
                 .isInstanceOf(S3Exception.class)
                 .satisfies(thrown -> assertThat(
                         S3Exceptions.errorCode((S3Exception) thrown))
@@ -207,7 +210,8 @@ public final class ShardedBlobStoreTest {
         blobStore.removeBlob("%s-0".formatted(prefix),
                 ".s3proxy-sharded-superblock");
 
-        shardedBlobStore.deleteBucket(containerName);
+        shardedBlobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(containerName));
         assertThat(this.countShards()).isZero();
     }
 

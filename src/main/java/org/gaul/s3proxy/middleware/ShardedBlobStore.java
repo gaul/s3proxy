@@ -47,6 +47,8 @@ import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.blobstore.SdkRequests;
+import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 
@@ -67,6 +69,8 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
@@ -522,7 +526,8 @@ final class ShardedBlobStore extends ForwardingBlobStore {
         for (int n = 0; n < bucket.shards; ++n) {
             String shard = ShardedBlobStore.getShardContainer(bucket, n);
             futuresBuilder.add(executor.submit(() -> {
-                this.delegate().deleteBucket(shard);
+                var unused = this.delegate().deleteBucket(
+                        SdkRequests.deleteBucketRequest(shard));
                 return null;
             }));
         }
@@ -563,11 +568,12 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
         ShardedBucket bucket = this.buckets.get(container);
         if (bucket == null) {
-            this.delegate().deleteBucket(container);
-            return;
+            return this.delegate().deleteBucket(request);
         }
 
         // A sharded bucket is empty only when shard 0 holds nothing but the
@@ -595,6 +601,7 @@ final class ShardedBlobStore extends ForwardingBlobStore {
                     SUPERBLOCK_BLOB_NAME);
         }
         this.deleteShards(bucket);
+        return SdkResponses.deletedBucket();
     }
 
     @Override

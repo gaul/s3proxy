@@ -31,6 +31,7 @@ import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 
@@ -115,6 +116,11 @@ public final class SdkRequests {
         String contentMD5 = request.contentMD5();
         return contentMD5 == null ? null : HashCode.fromBytes(
                 Base64.getDecoder().decode(contentMD5));
+    }
+
+    /** A request to delete {@code bucket} that asks nothing more. */
+    public static DeleteBucketRequest deleteBucketRequest(String bucket) {
+        return DeleteBucketRequest.builder().bucket(bucket).build();
     }
 
     /** A request to abort {@code mpu} that asks nothing more. */

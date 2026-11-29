@@ -113,6 +113,8 @@ import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -875,11 +877,13 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
         var response = deleteContainerResponse(container);
         int code = response.getCode();
         if (response.isSuccess() || code == STATUS_NOT_FOUND) {
-            return;
+            return SdkResponses.deletedBucket();
         }
         if (code != STATUS_CONFLICT) {
             throw translate(response, container, /*key=*/ null);
@@ -899,7 +903,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         response = deleteContainerResponse(container);
         code = response.getCode();
         if (response.isSuccess() || code == STATUS_NOT_FOUND) {
-            return;
+            return SdkResponses.deletedBucket();
         }
         if (code == STATUS_CONFLICT) {
             throw S3Exceptions.bucketNotEmpty(container);

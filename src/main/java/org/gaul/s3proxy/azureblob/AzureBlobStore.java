@@ -143,6 +143,8 @@ import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.Delete;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
@@ -1015,7 +1017,9 @@ public final class AzureBlobStore implements BlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
         var client = blobServiceClient.getBlobContainerClient(container);
         try {
             // Every page is followed: an empty one can carry a continuation
@@ -1052,6 +1056,7 @@ public final class AzureBlobStore implements BlobStore {
                 throw translate(bse, container, /*key=*/ null);
             }
         }
+        return SdkResponses.deletedBucket();
     }
 
     @Override

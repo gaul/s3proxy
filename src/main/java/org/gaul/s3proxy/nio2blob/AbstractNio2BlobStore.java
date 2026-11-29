@@ -122,6 +122,8 @@ import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
@@ -2934,7 +2936,9 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     }
 
     @Override
-    public final void deleteBucket(String container) {
+    public final DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
         var containerPath = resolveContainer(container);
         try {
             // Versions and delete markers keep a bucket alive, as on S3 --
@@ -2968,6 +2972,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         } catch (IOException ioe) {
             throw new RuntimeException(ioe);
         }
+        return SdkResponses.deletedBucket();
     }
 
     /**

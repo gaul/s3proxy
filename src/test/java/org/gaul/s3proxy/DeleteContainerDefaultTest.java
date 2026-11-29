@@ -34,6 +34,8 @@ import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
@@ -351,11 +353,14 @@ public final class DeleteContainerDefaultTest {
         }
 
         @Override
-        public void deleteBucket(String container) {
+        public DeleteBucketResponse deleteBucket(
+                DeleteBucketRequest request) {
+            String container = request.bucket();
             if (refuseFinalDelete) {
                 throw S3Exceptions.bucketNotEmpty(container);
             }
             containerDeleted = true;
+            return SdkResponses.deletedBucket();
         }
     }
 }

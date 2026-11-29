@@ -109,6 +109,8 @@ import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.Delete;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
@@ -695,7 +697,9 @@ public final class GCloudBlobStore implements BlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
         try {
             // What an upload in progress keeps here is no object -- a
             // listing does not show it -- and does not hold the bucket: S3
@@ -725,6 +729,7 @@ public final class GCloudBlobStore implements BlobStore {
                 throw translate(se, container, /*key=*/ null);
             }
         }
+        return SdkResponses.deletedBucket();
     }
 
     @Override
