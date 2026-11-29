@@ -264,12 +264,26 @@ public final class GCloudObjectAclTest {
         String path = exchange.getRequestURI().getPath();
         String query = exchange.getRequestURI().getQuery();
         requests.add(method + " " + path + "?" + query);
+        String request;
         try (var in = exchange.getRequestBody()) {
-            in.readAllBytes();
+            request = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
         int status = 200;
         String response = "";
-        if (path.startsWith("/upload/") && method.equals("POST") &&
+        String contentType = "application/json; charset=UTF-8";
+        if (path.startsWith("/batch/")) {
+            // the deletes that remove an upload's bookkeeping, each done
+            long deletes = request.lines()
+                    .filter(line -> line.startsWith("DELETE ")).count();
+            response = """
+                    --batch\r
+                    Content-Type: application/http\r
+                    \r
+                    HTTP/1.1 204 No Content\r
+                    \r
+                    """.repeat((int) deletes) + "--batch--\r\n";
+            contentType = "multipart/mixed; boundary=batch";
+        } else if (path.startsWith("/upload/") && method.equals("POST") &&
                 query.contains("uploadType=multipart")) {
             // a small object sent whole, as a stub is
             response = object(STUB);
@@ -305,8 +319,7 @@ public final class GCloudObjectAclTest {
             response = object(path.substring(path.lastIndexOf('/') + 1));
         }
         byte[] body = response.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type",
-                "application/json; charset=UTF-8");
+        exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.sendResponseHeaders(status, body.length == 0 ? -1 :
                 body.length);
         try (var out = exchange.getResponseBody()) {

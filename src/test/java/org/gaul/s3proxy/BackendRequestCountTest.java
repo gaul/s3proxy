@@ -170,9 +170,9 @@ public final class BackendRequestCountTest {
                     Map.entry("ListParts", 2),
                     // Reads the stub and lists the parts, which the
                     // completion reuses, reads the bucket, composes, drops a
-                    // public-read grant, lists the parts' versions twice and
-                    // deletes them in a batch.
-                    Map.entry("CompleteMultipartUpload", 8),
+                    // public-read grant, lists the parts' versions and
+                    // deletes them and the stub's one generation in a batch.
+                    Map.entry("CompleteMultipartUpload", 7),
                     // Reads the stub, lists the parts' versions and deletes
                     // them and the stub's one generation in a batch.
                     Map.entry("AbortMultipartUpload", 3)),

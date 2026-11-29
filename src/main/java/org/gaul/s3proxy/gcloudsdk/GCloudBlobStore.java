@@ -2457,30 +2457,22 @@ public final class GCloudBlobStore implements BlobStore {
                 Streams.stream(parts), Streams.stream(stub)).iterator());
     }
 
-    /** Every generation of the upload's stub, listed. */
-    private Iterable<Blob> listStubGenerations(MultipartUpload mpu) {
-        return storage.list(mpu.containerName(),
-                BlobListOption.prefix(stubName(mpu.blobName(), mpu.id())),
-                BlobListOption.versions(true)).iterateAll();
-    }
-
     @Override
     public CompleteMultipartUploadResponse completeMultipartUpload(MultipartUpload mpu,
             CompleteMultipartUploadRequest request) {
         // an upload of another key, which this request does not name, has
         // a stub of another name
-        Blob stubBlob = findStub(mpu);
-        if (stubBlob == null) {
+        Blob stub = findStub(mpu);
+        if (stub == null) {
             throw S3Exceptions.noSuchUpload(mpu.id());
         }
-        return complete(mpu, request,
-                requireNonNull(stubBlob.getMetadata()));
+        return complete(mpu, request, stub);
     }
 
     /**
-     * Completes from the stub metadata the frontend's listing read for this
-     * upload, which is all completing reads of the stub: reading it again
-     * cost a request.
+     * Completes from the stub the frontend's listing read for this upload,
+     * which is all completing needs of the stub: its metadata, and the
+     * generation to remove.  Reading it again cost a request.
      */
     @Override
     public CompleteMultipartUploadResponse completeListedMultipartUpload(
@@ -2489,13 +2481,18 @@ public final class GCloudBlobStore implements BlobStore {
         if (!(listing instanceof ListedUpload listed) || !listed.isOf(mpu)) {
             return completeMultipartUpload(mpu, request);
         }
-        return complete(mpu, request,
-                requireNonNull(listed.stubMetadata()));
+        return complete(mpu, request, requireNonNull(listed.stub()));
     }
 
+    /**
+     * Completes the upload whose stub is given, as read with its one
+     * generation by {@link #findStub}, which goes with the parts once the
+     * object is in place.
+     */
     private CompleteMultipartUploadResponse complete(MultipartUpload mpu,
-            CompleteMultipartUploadRequest request,
-            Map<String, @Nullable String> stubMetadata) {
+            CompleteMultipartUploadRequest request, Blob stub) {
+        Map<String, @Nullable String> stubMetadata =
+                requireNonNull(stub.getMetadata());
         List<CompletedPart> parts = request.multipartUpload() == null ?
                 List.of() : request.multipartUpload().parts();
         String uploadId = mpu.id();
@@ -2590,7 +2587,7 @@ public final class GCloudBlobStore implements BlobStore {
                 throw translate(se, mpu.containerName(), targetBlobName);
             }
             var result = copyWriter.getResult();
-            removeUpload(mpu, listStubGenerations(mpu));
+            removeUpload(mpu, List.of(stub));
             return SdkResponses.completeResponse(reportETag(result),
                     isVersioned(mpu.containerName()) ?
                             Long.toString(result.getGeneration()) : null);
@@ -2645,7 +2642,7 @@ public final class GCloudBlobStore implements BlobStore {
             }
         }
 
-        removeUpload(mpu, listStubGenerations(mpu));
+        removeUpload(mpu, List.of(stub));
 
         return SdkResponses.completeResponse(reportETag(composed),
                 isVersioned(mpu.containerName()) ?
@@ -2886,16 +2883,16 @@ public final class GCloudBlobStore implements BlobStore {
     }
 
     /**
-     * An upload as listing it reads it: the metadata of its stub, which
-     * the finished object takes, or null where the stub is gone, and its
-     * parts.  Completing needs both, and {@link
-     * #completeListedMultipartUpload} completes from them.
+     * An upload as listing it reads it: its stub, whose metadata the
+     * finished object takes, or null where the stub is gone, and its parts.
+     * Completing needs both, and {@link #completeListedMultipartUpload}
+     * completes from them.
      */
     private record ListedUpload(String uploadId, String container,
-            String key, @Nullable Map<String, @Nullable String> stubMetadata,
+            String key, @Nullable Blob stub,
             List<Part> parts) implements MultipartListing {
         boolean isOf(MultipartUpload mpu) {
-            return stubMetadata != null && uploadId.equals(mpu.id()) &&
+            return stub != null && uploadId.equals(mpu.id()) &&
                     container.equals(mpu.containerName()) &&
                     key.equals(mpu.blobName());
         }
@@ -2942,7 +2939,7 @@ public final class GCloudBlobStore implements BlobStore {
         // the listing above is ordered by name, which puts part_10 ahead of
         // part_2
         return new ListedUpload(uploadId, mpu.containerName(),
-                mpu.blobName(), stub == null ? null : stub.getMetadata(),
+                mpu.blobName(), stub,
                 ImmutableList.sortedCopyOf(
                         Comparator.comparingInt(Part::partNumber),
                         parts.build()));
