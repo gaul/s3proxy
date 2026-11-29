@@ -117,6 +117,7 @@ import software.amazon.awssdk.services.s3.model.ObjectLockMode;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
 import software.amazon.awssdk.services.s3.model.ObjectOwnership;
 import software.amazon.awssdk.services.s3.model.OwnershipControlsRule;
+import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -1973,11 +1974,9 @@ public final class AwsSdkTest {
                 .sourceBucket(containerName).sourceKey(source)
                 .destinationBucket(containerName).destinationKey(key)
                 .uploadId("does-not-exist").partNumber(1)));
-        // Swift and aws-s3 list no parts for an upload that is not open:
-        // that is how the frontend tells a completion retried from a
-        // first one.
-        if (!blobStoreType.equals("openstack-swift") &&
-                !blobStoreType.equals("aws-s3")) {
+        // Swift lists no parts for an upload that is not open: that is how
+        // the frontend tells a completion retried from a first one.
+        if (!blobStoreType.equals("openstack-swift")) {
             calls.add(() -> client.listParts(b -> b.bucket(containerName)
                     .key(key).uploadId("does-not-exist")));
         }
@@ -3026,21 +3025,57 @@ public final class AwsSdkTest {
     }
 
     @Test
-    public void testPartNumberMarker() throws Exception {
-        String blobName = "test-part-number-marker";
+    public void testListPartsPaging() throws Exception {
+        // As S3 pages ListParts: the next marker is the page's last part
+        // whether or not more follow, and 0 for a page of none.
+        String blobName = "test-list-parts-paging";
+        ByteSource byteSource = TestUtils.randomByteSource().slice(0, 1);
         CreateMultipartUploadResponse result = client.createMultipartUpload(
                 b -> b.bucket(containerName).key(blobName));
-
-        client.listParts(b -> b.bucket(containerName).key(blobName)
-                .uploadId(result.uploadId()).partNumberMarker(0));
-
         try {
-            client.listParts(b -> b.bucket(containerName).key(blobName)
-                    .uploadId(result.uploadId()).partNumberMarker(1));
-            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
-        } catch (S3Exception e) {
-            assertThat(e.awsErrorDetails().errorCode())
-                    .isEqualTo("NotImplemented");
+            for (int i = 1; i <= 3; ++i) {
+                int partNumber = i;
+                client.uploadPart(b -> b.bucket(containerName).key(blobName)
+                                .uploadId(result.uploadId())
+                                .partNumber(partNumber),
+                        RequestBody.fromInputStream(byteSource.openStream(),
+                                byteSource.size()));
+            }
+
+            var first = client.listParts(b -> b.bucket(containerName)
+                    .key(blobName).uploadId(result.uploadId()).maxParts(2));
+            assertThat(first.parts()).extracting(Part::partNumber)
+                    .containsExactly(1, 2);
+            assertThat(first.isTruncated()).isTrue();
+            assertThat(first.maxParts()).isEqualTo(2);
+            assertThat(first.partNumberMarker()).isEqualTo(0);
+            assertThat(first.nextPartNumberMarker()).isEqualTo(2);
+
+            var second = client.listParts(b -> b.bucket(containerName)
+                    .key(blobName).uploadId(result.uploadId()).maxParts(2)
+                    .partNumberMarker(first.nextPartNumberMarker()));
+            assertThat(second.parts()).extracting(Part::partNumber)
+                    .containsExactly(3);
+            assertThat(second.isTruncated()).isFalse();
+            assertThat(second.partNumberMarker()).isEqualTo(2);
+            assertThat(second.nextPartNumberMarker()).isEqualTo(3);
+
+            var past = client.listParts(b -> b.bucket(containerName)
+                    .key(blobName).uploadId(result.uploadId())
+                    .partNumberMarker(10));
+            assertThat(past.parts()).isEmpty();
+            assertThat(past.isTruncated()).isFalse();
+            assertThat(past.partNumberMarker()).isEqualTo(10);
+            assertThat(past.nextPartNumberMarker()).isEqualTo(0);
+
+            assertThatThrownBy(() -> client.listParts(b -> b
+                    .bucket(containerName).key(blobName)
+                    .uploadId(result.uploadId()).maxParts(-1)))
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(400);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("InvalidArgument");
+                    });
         } finally {
             client.abortMultipartUpload(b -> b.bucket(containerName)
                     .key(blobName).uploadId(result.uploadId()));

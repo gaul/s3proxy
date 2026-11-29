@@ -93,6 +93,8 @@ import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -1144,6 +1146,26 @@ public interface BlobStore extends AutoCloseable {
      * name, so such a store sorts before answering.
      */
     List<Part> listMultipartUpload(MultipartUpload mpu);
+
+    /**
+     * One page of an upload's parts, as S3's ListParts answers it: those
+     * numbered after the request's part-number marker, at most its
+     * max-parts of them, with the marker to resume from and whether more
+     * follow.  {@code mpu} names the upload, as for {@link
+     * #listMultipartUpload}, and the request's own bucket, key and upload ID
+     * are not consulted.  The default cuts the page from {@link
+     * #listMultipartUpload}; a store whose backend pages its parts asks it
+     * for the page.
+     *
+     * <p>Not forwarded by {@link ForwardingBlobStore}: a wrapper that
+     * renames the upload or changes what its parts are lists them through
+     * its own {@link #listMultipartUpload}, which a page asked of the store
+     * beneath would bypass.
+     */
+    default ListPartsResponse listParts(MultipartUpload mpu,
+            ListPartsRequest request) {
+        return UploadListings.partsPage(listMultipartUpload(mpu), request);
+    }
 
     /**
      * Lists the parts of an upload about to be completed, as {@link

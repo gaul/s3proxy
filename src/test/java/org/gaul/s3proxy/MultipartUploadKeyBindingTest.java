@@ -25,7 +25,6 @@ import java.util.HexFormat;
 
 import org.assertj.core.api.Assertions;
 import org.gaul.s3proxy.blobstore.BlobStore;
-import org.gaul.s3proxy.blobstore.Constants;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -54,7 +53,6 @@ public final class MultipartUploadKeyBindingTest {
     private BlobStore blobStore;
     private S3Client client;
     private String bucket;
-    private boolean awsS3;
 
     @BeforeEach
     public void setUp() throws Exception {
@@ -62,8 +60,6 @@ public final class MultipartUploadKeyBindingTest {
                 System.getProperty("s3proxy.test.conf", "s3proxy.conf"));
         s3Proxy = info.getS3Proxy();
         blobStore = info.getBlobStore();
-        awsS3 = "aws-s3".equals(info.getProperties().getProperty(
-                Constants.PROPERTY_PROVIDER));
         bucket = TestUtils.createRandomContainerName();
         blobStore.createContainer(bucket);
         client = S3Client.builder()
@@ -107,16 +103,8 @@ public final class MultipartUploadKeyBindingTest {
                 .sourceBucket(bucket).sourceKey("source")
                 .destinationBucket(bucket).destinationKey("b")
                 .uploadId(uploadId).partNumber(1)));
-        // aws-s3 lists no parts for an upload that is not open, which is
-        // how the frontend tells a completion retried from a first one; see
-        // AwsSdkTest.testPartOperationsWithoutCreate
-        if (awsS3) {
-            assertThat(client.listParts(b -> b.bucket(bucket).key("b")
-                    .uploadId(uploadId)).parts()).isEmpty();
-        } else {
-            assertNoSuchUpload(() -> client.listParts(b -> b.bucket(bucket)
-                    .key("b").uploadId(uploadId)));
-        }
+        assertNoSuchUpload(() -> client.listParts(b -> b.bucket(bucket)
+                .key("b").uploadId(uploadId)));
         assertNoSuchUpload(() -> client.completeMultipartUpload(b -> b
                 .bucket(bucket).key("b").uploadId(uploadId)
                 .multipartUpload(m -> m.parts(CompletedPart.builder()

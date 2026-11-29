@@ -112,6 +112,7 @@ import org.gaul.s3proxy.blobstore.ReservedNames;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
+import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.gaul.s3proxy.checksum.BodyLimitInputStream;
@@ -185,6 +186,8 @@ import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.MFADelete;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
@@ -8154,22 +8157,53 @@ public class S3ProxyHandler {
         response.setStatus(HttpServletResponse.SC_NO_CONTENT);
     }
 
+    /**
+     * A ListParts count, which is an integer no less than zero, or {@code
+     * defaultValue} when the request leaves it out or empty.
+     */
+    private static int listPartsParameter(HttpServletRequest request,
+            String name, int defaultValue) {
+        String value = Strings.emptyToNull(request.getParameter(name));
+        if (value == null) {
+            return defaultValue;
+        }
+        int parsed;
+        try {
+            parsed = Integer.parseInt(value);
+        } catch (NumberFormatException nfe) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, nfe);
+        }
+        if (parsed < 0) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT);
+        }
+        return parsed;
+    }
+
     private void handleListParts(HttpServletRequest request,
             HttpServletResponse response, BlobStore blobStore,
             String containerName, String blobName, String uploadId)
             throws IOException {
-        // support only the no-op zero case
-        String partNumberMarker = request.getParameter("part-number-marker");
-        if (partNumberMarker != null && !partNumberMarker.equals("0")) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
-        }
+        // S3 takes an empty value for its default (measured on S3 for
+        // LocalStack's snapshots, 2026-02-21), and more parts than it
+        // answers as the most it does, as for the other listings.
+        int maxParts = Math.min(listPartsParameter(request, "max-parts",
+                UploadListings.MAX_PARTS), UploadListings.MAX_PARTS);
+        int partNumberMarker = listPartsParameter(request,
+                "part-number-marker", 0);
 
         requireMultipartUpload(blobStore, containerName, blobName,
                 uploadId);
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
 
-        List<Part> parts = blobStore.listMultipartUpload(mpu);
+        ListPartsResponse page = blobStore.listParts(mpu,
+                ListPartsRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .uploadId(uploadId)
+                        .maxParts(maxParts)
+                        .partNumberMarker(partNumberMarker)
+                        .build());
 
         String encodingType = request.getParameter("encoding-type");
 
@@ -8196,17 +8230,29 @@ public class S3ProxyHandler {
             // TODO: bogus value
             writeSimpleElement(xml, "StorageClass", "STANDARD");
 
-            // s3proxy returns every part in a single response; marker-based
-            // pagination is not implemented (a non-zero part-number-marker is
-            // rejected above), so the listing is never truncated.  The S3 API
-            // requires these elements -- in particular IsTruncated, whose
-            // absence makes strict clients (e.g. the AWS SDK) read a null.
-            writeSimpleElement(xml, "PartNumberMarker", "0");
-            writeSimpleElement(xml, "NextPartNumberMarker", "0");
-            writeSimpleElement(xml, "MaxParts", "1000");
-            writeSimpleElement(xml, "IsTruncated", "false");
+            // S3 writes every one of these, IsTruncated in particular,
+            // whose absence makes strict clients (e.g. the AWS SDK) read a
+            // null.
+            writeSimpleElement(xml, "PartNumberMarker", String.valueOf(
+                    page.partNumberMarker() == null ? partNumberMarker :
+                            page.partNumberMarker()));
+            // A backend that leaves the next marker out of a last page,
+            // as MiniStack 1.5.45 does, still gets S3's: the page's last
+            // part.
+            Integer nextPartNumberMarker = page.nextPartNumberMarker();
+            if (nextPartNumberMarker == null) {
+                nextPartNumberMarker = page.parts().isEmpty() ? 0 :
+                        page.parts().get(page.parts().size() - 1)
+                                .partNumber();
+            }
+            writeSimpleElement(xml, "NextPartNumberMarker",
+                    String.valueOf(nextPartNumberMarker));
+            writeSimpleElement(xml, "MaxParts", String.valueOf(
+                    page.maxParts() == null ? maxParts : page.maxParts()));
+            writeSimpleElement(xml, "IsTruncated", String.valueOf(
+                    Boolean.TRUE.equals(page.isTruncated())));
 
-            for (Part part : parts) {
+            for (Part part : page.parts()) {
                 xml.writeStartElement("Part");
 
                 writeSimpleElement(xml, "PartNumber", String.valueOf(

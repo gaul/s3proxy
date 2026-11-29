@@ -110,6 +110,7 @@ import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -1140,6 +1141,21 @@ public final class AwsS3SdkBlobStore implements BlobStore {
             if (e.statusCode() == 404) {
                 return List.of();
             }
+            throw propagate(e, mpu.containerName(), mpu.blobName());
+        }
+    }
+
+    /** S3 cuts the page itself, in one request. */
+    @Override
+    public ListPartsResponse listParts(MultipartUpload mpu,
+            ListPartsRequest request) {
+        try {
+            return s3Client.listParts(request.toBuilder()
+                    .bucket(mpu.containerName())
+                    .key(mpu.blobName())
+                    .uploadId(mpu.id())
+                    .build());
+        } catch (S3Exception e) {
             throw propagate(e, mpu.containerName(), mpu.blobName());
         }
     }

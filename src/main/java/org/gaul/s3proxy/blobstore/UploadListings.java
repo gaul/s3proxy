@@ -19,6 +19,7 @@ package org.gaul.s3proxy.blobstore;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.List;
 
 import com.google.common.base.Strings;
 
@@ -27,7 +28,10 @@ import org.jspecify.annotations.Nullable;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
 import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.MultipartUpload;
+import software.amazon.awssdk.services.s3.model.Part;
 
 /**
  * One page of ListMultipartUploads cut from every upload a store has, for
@@ -42,10 +46,16 @@ import software.amazon.awssdk.services.s3.model.MultipartUpload;
  * page and a client paging one entry at a time never gets past it
  * (measured on S3 and on LocalStack, which copies it, 2026-11-24).  A
  * client that follows the markers it is given finishes here either way.
+ *
+ * <p>Likewise one page of ListParts, for the stores that can only list
+ * every part of an upload.
  */
 public final class UploadListings {
     /** S3 answers at most this many entries a page. */
     public static final int MAX_UPLOADS = 1000;
+
+    /** S3 answers at most this many parts a page. */
+    public static final int MAX_PARTS = 1000;
 
     /**
      * By key, as S3 lists them, and within a key by upload ID, which is
@@ -172,6 +182,50 @@ public final class UploadListings {
     public static int maxUploads(ListMultipartUploadsRequest request) {
         return request.maxUploads() == null ? MAX_UPLOADS :
                 Math.min(request.maxUploads(), MAX_UPLOADS);
+    }
+
+    /**
+     * One page of ListParts cut from every part of an upload, given in
+     * ascending part-number order: the parts numbered after the request's
+     * part-number marker, at most its max-parts of them.  As on S3, the next
+     * marker is the last part on the page, whether or not more follow, and 0
+     * when the page holds none (measured on S3 for LocalStack's snapshots,
+     * 2026-02-21).
+     */
+    public static ListPartsResponse partsPage(List<Part> parts,
+            ListPartsRequest request) {
+        int marker = request.partNumberMarker() == null ? 0 :
+                request.partNumberMarker();
+        int maxParts = maxParts(request);
+        var page = new ArrayList<Part>();
+        boolean truncated = false;
+        for (Part part : parts) {
+            if (part.partNumber() <= marker) {
+                continue;
+            }
+            if (page.size() == maxParts) {
+                truncated = true;
+                break;
+            }
+            page.add(part);
+        }
+        return ListPartsResponse.builder()
+                .bucket(request.bucket())
+                .key(request.key())
+                .uploadId(request.uploadId())
+                .partNumberMarker(marker)
+                .nextPartNumberMarker(page.isEmpty() ? 0 :
+                        page.get(page.size() - 1).partNumber())
+                .maxParts(maxParts)
+                .isTruncated(truncated)
+                .parts(page)
+                .build();
+    }
+
+    /** The page length a request asks for, no more than S3 answers. */
+    public static int maxParts(ListPartsRequest request) {
+        return request.maxParts() == null ? MAX_PARTS :
+                Math.min(request.maxParts(), MAX_PARTS);
     }
 
     /**
