@@ -117,8 +117,7 @@ public final class BackendRequestCountTest {
             "s3proxy-azurite-versioning", Map.ofEntries(
                     Map.entry("HeadBucket", 1),
                     Map.entry("PutObject", 1),
-                    // Reads the object before writing it.
-                    Map.entry("PutObjectIfMatch", 2),
+                    Map.entry("PutObjectIfMatch", 1),
                     Map.entry("HeadObject", 1),
                     Map.entry("GetObject", 1),
                     Map.entry("GetObjectRange", 1),

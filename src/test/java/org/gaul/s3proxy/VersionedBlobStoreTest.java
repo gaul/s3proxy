@@ -345,6 +345,35 @@ public final class VersionedBlobStoreTest {
                         ((S3Exception) thrown).statusCode()).isEqualTo(405));
     }
 
+    /**
+     * A key whose current version is a delete marker holds no object, so an
+     * If-Match write to it is NoSuchKey, whatever ETag it names -- even the
+     * one of the version the marker hides -- and leaves the marker there.
+     */
+    @Test
+    public void testIfMatchOnADeleteMarkerIsNoSuchKey() {
+        enableVersioning();
+        String first = put("blob", FIRST);
+        String hidden = eTag("blob", first);
+        client.deleteObject(b -> b.bucket(containerName).key("blob"));
+
+        for (String ifMatch : List.of(hidden, "\"badetag\"")) {
+            assertThatThrownBy(() -> client.putObject(
+                    b -> b.bucket(containerName).key("blob").ifMatch(ifMatch),
+                    RequestBody.fromBytes(SECOND)))
+                    .isInstanceOf(S3Exception.class)
+                    .satisfies(thrown -> assertThat(
+                            ((S3Exception) thrown).statusCode())
+                            .isEqualTo(404));
+        }
+
+        assertThatThrownBy(() -> get("blob"))
+                .isInstanceOf(NoSuchKeyException.class);
+        var listing = client.listObjectVersions(b -> b.bucket(containerName));
+        assertThat(listing.deleteMarkers()).hasSize(1);
+        assertThat(listing.versions()).hasSize(1);
+    }
+
     @Test
     public void testDeletingAVersionRemovesItsData() {
         enableVersioning();

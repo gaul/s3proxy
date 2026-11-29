@@ -2388,9 +2388,14 @@ public final class AzureBlobStore implements BlobStore {
      * store.  A key whose current version is a delete marker holds no
      * object, so the write must succeed -- replacing that marker, under its
      * ETag -- and a key whose current version was deleted by id still holds
-     * the newest remaining one, so the write must fail.  An If-Match on a
-     * key whose current version is a delete marker is NoSuchKey, as S3
-     * answers it, rather than judged against the marker Azure holds.
+     * the newest remaining one, so the write must fail.
+     *
+     * <p>An If-Match is left to Azure to judge, unread.  On a key whose
+     * current version is a delete marker Azure judges it against the empty
+     * blob the marker is, whose ETag S3Proxy never reports, so it fails; the
+     * refusal then looks to see whether the key holds an object, and answers
+     * NoSuchKey, as S3 does, when it does not -- see translateWrite and
+     * isMissingDestination.  Only a refusal pays for that look.
      */
     private @Nullable BlobRequestConditions writeConditions(
             BlobClientBase base,
@@ -2401,11 +2406,7 @@ public final class AzureBlobStore implements BlobStore {
         var conditions = new BlobRequestConditions()
                 .setIfMatch(backendCondition(ifMatch))
                 .setIfNoneMatch(backendCondition(ifNoneMatch));
-        if (versioning && ifMatch != null) {
-            refuseIfMatchOnDeleteMarker(base);
-            return conditions;
-        }
-        if (!versioning || !"*".equals(ifNoneMatch)) {
+        if (!versioning || ifMatch != null || !"*".equals(ifNoneMatch)) {
             return conditions;
         }
         try {
@@ -2424,26 +2425,6 @@ public final class AzureBlobStore implements BlobStore {
             }
         }
         return conditions;
-    }
-
-    /**
-     * Refuses an If-Match write to a key whose current version is a delete
-     * marker as NoSuchKey: the key holds no object for the ETag to match,
-     * where Azure would judge the condition against the empty blob the
-     * marker is.  A key with any other current version is left to Azure.
-     */
-    private void refuseIfMatchOnDeleteMarker(BlobClientBase base) {
-        try {
-            if (isDeleteMarker(base.getProperties().getMetadata())) {
-                throw S3Exceptions.noSuchKey(base.getContainerName(),
-                        base.getBlobName(),
-                        "current version is a delete marker");
-            }
-        } catch (BlobStorageException bse) {
-            if (!BlobErrorCode.BLOB_NOT_FOUND.equals(bse.getErrorCode())) {
-                throw bse;
-            }
-        }
     }
 
     /**
