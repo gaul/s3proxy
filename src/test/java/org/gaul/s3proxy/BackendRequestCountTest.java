@@ -173,9 +173,9 @@ public final class BackendRequestCountTest {
                     // public-read grant, lists the parts' versions twice and
                     // deletes them in a batch.
                     Map.entry("CompleteMultipartUpload", 8),
-                    // Reads the stub, lists its versions twice and deletes
-                    // them in a batch.
-                    Map.entry("AbortMultipartUpload", 4)),
+                    // Reads the stub, lists the parts' versions and deletes
+                    // them and the stub's one generation in a batch.
+                    Map.entry("AbortMultipartUpload", 3)),
             "s3proxy-swift", Map.ofEntries(
                     Map.entry("HeadBucket", 1),
                     Map.entry("PutObject", 1),

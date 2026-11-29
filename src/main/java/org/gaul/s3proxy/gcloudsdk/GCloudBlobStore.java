@@ -2408,7 +2408,8 @@ public final class GCloudBlobStore implements BlobStore {
      * both, or null.  Another key's upload of the same ID has another stub,
      * so a part, completion, listing or abort naming the wrong key finds
      * none, as on S3; a long key's stub is named by its ID alone and keeps
-     * the key in its metadata, which is compared instead.
+     * the key in its metadata, which is compared instead.  The stub is read
+     * with its generation, the only one it has, since it is written once.
      */
     private @Nullable Blob findStub(MultipartUpload mpu) {
         if (!UploadNames.namesKey(mpu.id(), mpu.blobName())) {
@@ -2416,7 +2417,8 @@ public final class GCloudBlobStore implements BlobStore {
         }
         String name = stubName(mpu.blobName(), mpu.id());
         Blob stub = storage.get(BlobId.of(mpu.containerName(), name),
-                BlobGetOption.fields(BlobField.NAME, BlobField.METADATA));
+                BlobGetOption.fields(BlobField.NAME, BlobField.GENERATION,
+                        BlobField.METADATA));
         if (stub == null || stub.getMetadata() == null ||
                 !mpu.blobName().equals(
                         stub.getMetadata().get(TARGET_BLOB_NAME_KEY))) {
@@ -2429,31 +2431,37 @@ public final class GCloudBlobStore implements BlobStore {
     public AbortMultipartUploadResponse abortMultipartUpload(
             MultipartUpload mpu, AbortMultipartUploadRequest request) {
         // the stub of another key's upload is not this request's to remove
-        if (findStub(mpu) == null) {
+        Blob stub = findStub(mpu);
+        if (stub == null) {
             throw S3Exceptions.noSuchKey(mpu.containerName(), mpu.id(),
                     "Multipart upload not found: " + mpu.id());
         }
-        removeUpload(mpu);
+        // The stub just read is its one generation, so it need not be
+        // listed to be removed.
+        removeUpload(mpu, List.of(stub));
         return SdkResponses.aborted();
     }
 
     /**
      * Removes every generation of the upload's bookkeeping -- parts,
-     * intermediate composes and the stub, the stub listed last.  On a
-     * versioning-enabled container a plain delete would archive them
-     * instead, and the hidden versions would outlive every upload and hold
-     * the bucket undeletable on the real service.
+     * intermediate composes and the stub's generations given, the stub
+     * last.  On a versioning-enabled container a plain delete would archive
+     * them instead, and the hidden versions would outlive every upload and
+     * hold the bucket undeletable on the real service.
      */
-    private void removeUpload(MultipartUpload mpu) {
-        String container = mpu.containerName();
-        var parts = storage.list(container,
+    private void removeUpload(MultipartUpload mpu, Iterable<Blob> stub) {
+        var parts = storage.list(mpu.containerName(),
                 BlobListOption.prefix(PARTS_PREFIX + mpu.id() + "/"),
-                BlobListOption.versions(true)).iterateAll();
-        var stub = storage.list(container,
-                BlobListOption.prefix(stubName(mpu.blobName(), mpu.id())),
                 BlobListOption.versions(true)).iterateAll();
         deleteGenerations(() -> java.util.stream.Stream.concat(
                 Streams.stream(parts), Streams.stream(stub)).iterator());
+    }
+
+    /** Every generation of the upload's stub, listed. */
+    private Iterable<Blob> listStubGenerations(MultipartUpload mpu) {
+        return storage.list(mpu.containerName(),
+                BlobListOption.prefix(stubName(mpu.blobName(), mpu.id())),
+                BlobListOption.versions(true)).iterateAll();
     }
 
     @Override
@@ -2582,7 +2590,7 @@ public final class GCloudBlobStore implements BlobStore {
                 throw translate(se, mpu.containerName(), targetBlobName);
             }
             var result = copyWriter.getResult();
-            removeUpload(mpu);
+            removeUpload(mpu, listStubGenerations(mpu));
             return SdkResponses.completeResponse(reportETag(result),
                     isVersioned(mpu.containerName()) ?
                             Long.toString(result.getGeneration()) : null);
@@ -2637,7 +2645,7 @@ public final class GCloudBlobStore implements BlobStore {
             }
         }
 
-        removeUpload(mpu);
+        removeUpload(mpu, listStubGenerations(mpu));
 
         return SdkResponses.completeResponse(reportETag(composed),
                 isVersioned(mpu.containerName()) ?
