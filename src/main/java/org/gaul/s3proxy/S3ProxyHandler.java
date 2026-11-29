@@ -39,7 +39,6 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -4051,54 +4050,23 @@ public class S3ProxyHandler {
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         Long ifMatchSize = parseIfMatchSize(request);
         Instant ifMatchTime = parseIfMatchLastModifiedTime(request);
-        boolean hasCondition = ifMatch != null || ifMatchSize != null ||
-                ifMatchTime != null;
-        String blobStoreType = getBlobStoreType(blobStore);
-        if (hasCondition) {
-            checkConditionalDeleteSupport(blobStoreType, ifMatch, ifMatchSize,
-                    ifMatchTime);
-        }
-        if (hasCondition &&
-                Quirks.NATIVE_CONDITIONAL_DELETE.contains(blobStoreType)) {
-            // The backend evaluates the conditions atomically and decides
-            // which it honors: Amazon general purpose buckets take only
-            // If-Match, directory buckets all three.
-            DeleteObjectResponse result = blobStore.removeBlob(
-                    DeleteObjectRequest.builder()
-                            .bucket(containerName)
-                            .key(blobName)
-                            .versionId(request.getParameter("versionId"))
-                            .ifMatch(ifMatch)
-                            .ifMatchSize(ifMatchSize)
-                            .ifMatchLastModifiedTime(ifMatchTime)
-                            .bypassGovernanceRetention(
-                                    parseBypassGovernance(request))
-                            .build());
-            addDeleteResultHeaders(response, result);
-        } else if (hasCondition) {
-            // The nio2 stores compare against their own metadata, bounded
-            // by this process like their emulated If-Match put.
-            DeleteObjectResponse result = conditionalDelete(blobStore,
-                    containerName, blobName,
-                    request.getParameter("versionId"), ifMatch, ifMatchSize,
-                    ifMatchTime);
-            if (result != null) {
-                addDeleteResultHeaders(response, result);
-            }
-        } else {
-            // The store honors the versionId or refuses it as versioning
-            // it does not support, the way the batch delete already
-            // refuses a VersionId element.
-            DeleteObjectResponse result = blobStore.removeBlob(
-                    DeleteObjectRequest.builder()
-                            .bucket(containerName)
-                            .key(blobName)
-                            .versionId(request.getParameter("versionId"))
-                            .bypassGovernanceRetention(
-                                    parseBypassGovernance(request))
-                            .build());
-            addDeleteResultHeaders(response, result);
-        }
+        // The store judges the conditions as it deletes, and refuses
+        // those it cannot.  It honors the versionId or refuses it as
+        // versioning it does not support, the way the batch delete
+        // already refuses a VersionId element.
+        blobStore.checkDeleteConditions(ifMatch, ifMatchSize, ifMatchTime);
+        DeleteObjectResponse result = blobStore.removeBlob(
+                DeleteObjectRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(request.getParameter("versionId"))
+                        .ifMatch(ifMatch)
+                        .ifMatchSize(ifMatchSize)
+                        .ifMatchLastModifiedTime(ifMatchTime)
+                        .bypassGovernanceRetention(
+                                parseBypassGovernance(request))
+                        .build());
+        addDeleteResultHeaders(response, result);
         addCorsResponseHeader(request, response);
         response.setStatus(HttpServletResponse.SC_NO_CONTENT);
     }
@@ -4252,8 +4220,8 @@ public class S3ProxyHandler {
             keyStores.add(keyStore);
             anyOtherStore |= !keyStore.equals(blobStore);
             if (s3Object.hasCondition()) {
-                checkConditionalDeleteSupport(getBlobStoreType(keyStore),
-                        s3Object.eTag(), s3Object.parsedSize(),
+                keyStore.checkDeleteConditions(s3Object.eTag(),
+                        s3Object.parsedSize(),
                         s3Object.parsedLastModifiedTime());
                 // Parse eagerly so a malformed value fails the request
                 // before any key is deleted.
@@ -4286,8 +4254,8 @@ public class S3ProxyHandler {
 
         // A request naming conditions deletes key by key.  A batch delete
         // carries no precondition that every store answers alike -- LocalStack
-        // ignores one and deletes the object anyway -- so both the emulation
-        // and the aws-s3 passthrough stay here, one key at a time.  Every
+        // ignores one and deletes the object anyway -- so each key goes to
+        // its store's own delete, which judges the key's conditions.  Every
         // other request goes to the store's batch delete, which answers for
         // each key and lets a store with a bulk delete of its own spend one
         // round trip rather than a thousand.  That is the store the request
@@ -4305,38 +4273,20 @@ public class S3ProxyHandler {
                 String versionId = s3Object.versionId();
                 BlobStore keyStore = keyStoreIterator.next();
                 try {
-                    DeleteObjectResponse result = null;
-                    if (s3Object.hasCondition() &&
-                            !Quirks.NATIVE_CONDITIONAL_DELETE.contains(
-                                    getBlobStoreType(keyStore))) {
-                        result = conditionalDelete(keyStore, containerName,
-                                key, versionId, s3Object.eTag(),
-                                s3Object.parsedSize(),
-                                s3Object.parsedLastModifiedTime());
-                    } else if (s3Object.hasCondition()) {
-                        result = keyStore.removeBlob(
-                                DeleteObjectRequest.builder()
-                                        .bucket(containerName)
-                                        .key(key)
-                                        .versionId(versionId)
-                                        .ifMatch(s3Object.eTag())
-                                        .ifMatchSize(s3Object.parsedSize())
-                                        .ifMatchLastModifiedTime(s3Object
-                                                .parsedLastModifiedTime())
-                                        .build());
-                    } else {
-                        result = keyStore.removeBlob(
-                                DeleteObjectRequest.builder()
-                                        .bucket(containerName)
-                                        .key(key)
-                                        .versionId(versionId)
-                                        .build());
-                    }
+                    DeleteObjectResponse result = keyStore.removeBlob(
+                            DeleteObjectRequest.builder()
+                                    .bucket(containerName)
+                                    .key(key)
+                                    .versionId(versionId)
+                                    .ifMatch(s3Object.eTag())
+                                    .ifMatchSize(s3Object.parsedSize())
+                                    .ifMatchLastModifiedTime(
+                                            s3Object.parsedLastModifiedTime())
+                                    .build());
                     var builder = DeletedObject.builder()
                             .key(key)
                             .versionId(versionId);
-                    if (result != null &&
-                            Boolean.TRUE.equals(result.deleteMarker())) {
+                    if (Boolean.TRUE.equals(result.deleteMarker())) {
                         builder.deleteMarker(true)
                                 .deleteMarkerVersionId(result.versionId());
                     }
@@ -9263,114 +9213,6 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY);
         }
         return ifMatch.equals("*") ? null : ifMatch;
-    }
-
-    /**
-     * Where a conditional delete can be answered: aws-s3 evaluates the
-     * condition on the backend, and the nio2 stores compare against their
-     * own metadata -- except a condition naming an ETag on sftp, which
-     * persists none to compare against.  Everywhere else the condition is
-     * refused rather than honored by discarding it.
-     */
-    private static void checkConditionalDeleteSupport(String blobStoreType,
-            @Nullable String ifMatch, @Nullable Long ifMatchSize,
-            @Nullable Instant ifMatchTime) {
-        if (blobStoreType.equals("aws-s3")) {
-            // The backend takes all three and answers for the ones it
-            // honors, which differ between bucket kinds.
-            return;
-        }
-        if (blobStoreType.equals("azureblob")) {
-            // Azure's Delete Blob takes an ETag condition; the size and
-            // exact-time forms have no equivalent to translate onto.
-            if (ifMatchSize == null && ifMatchTime == null) {
-                return;
-            }
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                    "This backend conditions a delete on the ETag alone.");
-        }
-        if (Quirks.NIO2_BACKENDS.contains(blobStoreType) &&
-                !(Quirks.NO_PERSISTED_METADATA.contains(blobStoreType) &&
-                        ifMatch != null && !ifMatch.equals("*"))) {
-            return;
-        }
-        throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                "Conditional deletes are not supported by this backend.");
-    }
-
-    /**
-     * One emulated conditional delete, for the stores that leave the
-     * conditions to the frontend.  A request naming a version is judged
-     * against that version and removes it, not whichever one currently
-     * stands for the key.  Returns null when the version was already gone,
-     * which is nothing to delete rather than a failure: delete stays
-     * idempotent, and the conditions guard only what is there.
-     */
-    @Nullable
-    private static DeleteObjectResponse conditionalDelete(BlobStore blobStore,
-            String containerName, String blobName,
-            @Nullable String versionId, @Nullable String ifMatch,
-            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
-        HeadObjectResponse metadata;
-        try {
-            metadata = blobStore.blobMetadataIfPresent(
-                    HeadObjectRequest.builder()
-                            .bucket(containerName)
-                            .key(blobName)
-                            .versionId(versionId)
-                            .build());
-        } catch (S3Exception se) {
-            if ("NoSuchVersion".equals(S3Exceptions.errorCode(se))) {
-                return null;
-            }
-            if (se.statusCode() != HttpServletResponse.SC_METHOD_NOT_ALLOWED) {
-                throw se;
-            }
-            // The version named is a delete marker, which the read refuses
-            // because it stands for no object.  It has no ETag, size or
-            // time to compare, and removing it -- how S3 undeletes a key --
-            // is what the request asked for.
-            metadata = null;
-        }
-        checkConditionalDelete(metadata, ifMatch, ifMatchSize, ifMatchTime);
-        return blobStore.removeBlob(DeleteObjectRequest.builder()
-                .bucket(containerName)
-                .key(blobName)
-                .versionId(versionId)
-                .build());
-    }
-
-    /**
-     * The emulated conditional delete, following Ceph RGW: delete stays
-     * idempotent, so an absent object satisfies any condition and the
-     * conditions only guard an object that exists.  HTTP dates carry whole
-     * seconds, so the stored time is compared at that granularity.
-     */
-    private static void checkConditionalDelete(
-            @Nullable HeadObjectResponse metadata, @Nullable String ifMatch,
-            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
-        if (metadata == null) {
-            return;
-        }
-        if (ifMatch != null && !ifMatch.equals("*")) {
-            String eTag = metadata.eTag();
-            if (eTag == null || !equalsIgnoringSurroundingQuotes(ifMatch,
-                    maybeQuoteETag(eTag))) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-        }
-        if (ifMatchSize != null &&
-                !ifMatchSize.equals(metadata.contentLength())) {
-            throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-        }
-        if (ifMatchTime != null) {
-            Instant lastModified = metadata.lastModified();
-            if (lastModified == null ||
-                    !lastModified.truncatedTo(ChronoUnit.SECONDS).equals(
-                            ifMatchTime.truncatedTo(ChronoUnit.SECONDS))) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-        }
     }
 
     /**

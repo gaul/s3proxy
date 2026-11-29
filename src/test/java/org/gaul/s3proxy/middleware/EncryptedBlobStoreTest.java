@@ -74,6 +74,7 @@ import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.Delete;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -377,6 +378,34 @@ public final class EncryptedBlobStoreTest {
      * the bearer of a presigned URL that signs Content-MD5 could send -- is
      * refused as any store refuses it.
      */
+    @Test
+    public void testConditionalDeleteJudgesThePlaintextSize() throws Exception {
+        // The client knows the plaintext's size, where the store beneath
+        // holds the ciphertext and its padding: a delete conditioned on the
+        // size the client was told must find it, and only it.
+        byte[] content = filler(0, LAST_PART_SIZE);
+        String blobName = TestUtils.createRandomBlobName();
+        encryptedBlobStore.putBlob(makeRequest(containerName, blobName,
+                content.length), new ByteArrayInputStream(content));
+
+        assertThatThrownBy(() -> encryptedBlobStore.removeBlob(
+                DeleteObjectRequest.builder()
+                        .bucket(containerName).key(blobName)
+                        .ifMatchSize(content.length + 1L)
+                        .build()))
+                .isInstanceOfSatisfying(S3Exception.class,
+                        e -> assertThat(e.statusCode()).isEqualTo(412));
+        assertThat(encryptedBlobStore.blobExists(containerName, blobName))
+                .isTrue();
+
+        encryptedBlobStore.removeBlob(DeleteObjectRequest.builder()
+                .bucket(containerName).key(blobName)
+                .ifMatchSize((long) content.length)
+                .build());
+        assertThat(encryptedBlobStore.blobExists(containerName, blobName))
+                .isFalse();
+    }
+
     @Test
     public void testEncryptedWriteChecksTheContentMD5() throws Exception {
         byte[] content = filler(0, LAST_PART_SIZE);

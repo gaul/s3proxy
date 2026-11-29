@@ -32,6 +32,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.security.PublicKey;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,6 +50,7 @@ import org.apache.sshd.sftp.client.fs.WithFileAttributeCache;
 import org.apache.sshd.sftp.common.SftpConstants;
 import org.apache.sshd.sftp.common.SftpException;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.nio2blob.AbstractNio2BlobStore;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -73,6 +75,20 @@ public final class SftpBlobStore extends AbstractNio2BlobStore {
         super(root.path);
         this.client = root.client;
         this.fileSystem = root.fileSystem;
+    }
+
+    /**
+     * The ETag of an object here is derived from its file, there being no
+     * attributes to keep the one it was written with in, so a named ETag
+     * has nothing to be compared against.
+     */
+    @Override
+    public void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+        if (ifMatch != null && !ifMatch.equals("*")) {
+            throw S3Exceptions.notImplemented("This backend keeps no ETag" +
+                    " for a delete to be conditioned on.");
+        }
     }
 
     @Override

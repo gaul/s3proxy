@@ -19,6 +19,7 @@ package org.gaul.s3proxy.blobstore;
 
 import java.io.Closeable;
 import java.io.InputStream;
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 
@@ -430,6 +431,12 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     @Override
     public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
         return delegate().multipartChecksumType(mpu);
+    }
+
+    @Override
+    public void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+        delegate().checkDeleteConditions(ifMatch, ifMatchSize, ifMatchTime);
     }
 
     @Override

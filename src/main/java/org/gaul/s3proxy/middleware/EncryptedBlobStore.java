@@ -25,6 +25,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.spec.KeySpec;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -51,6 +52,7 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.CustomerKeys;
+import org.gaul.s3proxy.blobstore.DeleteConditions;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
@@ -1006,9 +1008,25 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
 
     @Override
     public DeleteObjectResponse removeBlob(DeleteObjectRequest request) {
+        if (request.ifMatchSize() != null) {
+            // The client's size is the plaintext's, and the store beneath
+            // holds the ciphertext, so a delete conditioned on it is judged
+            // here, against what this store reports.
+            return DeleteConditions.judgeAndDelete(this, request);
+        }
         String container = request.bucket();
         String key = request.key();
         String stored = blobNameWithSuffix(container, key);
+        if (DeleteConditions.any(request)) {
+            // The conditions are the encrypted form's, so the older object
+            // goes only once it is known to have been deleted.
+            DeleteObjectResponse response = delegate().removeBlob(
+                    request.toBuilder().key(stored).build());
+            if (!stored.equals(key)) {
+                removeUnencryptedBlob(container, key);
+            }
+            return response;
+        }
         if (!stored.equals(key)) {
             // The key has an encrypted form, so anything under the key
             // itself is the older object it replaced and goes with it --
@@ -1018,6 +1036,14 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         return delegate().removeBlob(request.toBuilder()
                 .key(stored)
                 .build());
+    }
+
+    /** A size this store judges itself; see removeBlob. */
+    @Override
+    public void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+        delegate().checkDeleteConditions(ifMatch, /*ifMatchSize=*/ null,
+                ifMatchTime);
     }
 
     @Override

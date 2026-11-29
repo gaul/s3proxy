@@ -89,6 +89,7 @@ import com.google.common.primitives.Longs;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ContentMetadata;
 import org.gaul.s3proxy.blobstore.CustomerKeys;
+import org.gaul.s3proxy.blobstore.DeleteConditions;
 import org.gaul.s3proxy.blobstore.MD5;
 import org.gaul.s3proxy.blobstore.ReservedNames;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
@@ -2139,15 +2140,35 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         }
     }
 
+    /**
+     * Every condition is judged against the object's own metadata, with
+     * the locks a write publishes under held from the read to the delete,
+     * so no write in this process lands between them.  Like this store's
+     * conditional put it binds this process alone.
+     */
+    @Override
+    public void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+    }
+
     @Override
     public final DeleteObjectResponse removeBlob(DeleteObjectRequest request) {
-        if (request.ifMatch() != null || request.ifMatchSize() != null ||
-                request.ifMatchLastModifiedTime() != null) {
-            // The frontend emulates conditional deletes against this
-            // store's own metadata, bounded by this process like its
-            // emulated If-Match put.
-            throw new UnsupportedOperationException(
-                    "conditional delete not supported");
+        if (DeleteConditions.any(request)) {
+            checkDeleteConditions(request.ifMatch(), request.ifMatchSize(),
+                    request.ifMatchLastModifiedTime());
+            // versionLock before publishLock, the order publish() takes
+            // them in
+            versionLock.lock();
+            try {
+                publishLock.writeLock().lock();
+                try {
+                    return DeleteConditions.judgeAndDelete(this, request);
+                } finally {
+                    publishLock.writeLock().unlock();
+                }
+            } finally {
+                versionLock.unlock();
+            }
         }
         String container = request.bucket();
         String key = request.key();

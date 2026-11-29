@@ -2182,6 +2182,19 @@ public final class AzureBlobStore implements BlobStore {
                         request.destinationKey());
     }
 
+    /**
+     * Azure's Delete Blob takes an ETag condition; the size and exact-time
+     * forms have no equivalent to translate onto.
+     */
+    @Override
+    public void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+        if (ifMatchSize != null || ifMatchTime != null) {
+            throw S3Exceptions.notImplemented(
+                    "This backend conditions a delete on the ETag alone.");
+        }
+    }
+
     @Override
     public DeleteObjectResponse removeBlob(DeleteObjectRequest request) {
         checkNotReserved(request.key());

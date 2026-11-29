@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 
@@ -31,11 +32,13 @@ import com.google.common.io.ByteSource;
 import com.google.common.primitives.Longs;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.DeleteConditions;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.gaul.s3proxy.checksum.FlexChecksum;
+import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
@@ -43,6 +46,8 @@ import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -65,6 +70,26 @@ final class NullBlobStore extends ForwardingBlobStore {
 
     static BlobStore newNullBlobStore(BlobStore blobStore) {
         return new NullBlobStore(blobStore);
+    }
+
+    /**
+     * The client's size is the content's, which this store does not keep:
+     * the store beneath holds its length alone.  So a delete conditioned on
+     * a size is judged here, against what this store reports.
+     */
+    @Override
+    public DeleteObjectResponse removeBlob(DeleteObjectRequest request) {
+        if (request.ifMatchSize() != null) {
+            return DeleteConditions.judgeAndDelete(this, request);
+        }
+        return super.removeBlob(request);
+    }
+
+    @Override
+    public void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+        super.checkDeleteConditions(ifMatch, /*ifMatchSize=*/ null,
+                ifMatchTime);
     }
 
     @Override

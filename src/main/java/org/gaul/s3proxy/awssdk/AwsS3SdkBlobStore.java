@@ -19,6 +19,7 @@ package org.gaul.s3proxy.awssdk;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
 
@@ -474,6 +475,16 @@ public final class AwsS3SdkBlobStore implements BlobStore {
         } catch (S3Exception e) {
             throw propagate(e, request.sourceBucket(), request.sourceKey());
         }
+    }
+
+    /**
+     * S3 takes all three and answers for the ones it honors, which differ
+     * between bucket kinds: general purpose buckets take If-Match alone,
+     * directory buckets all three.
+     */
+    @Override
+    public void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
     }
 
     @Override

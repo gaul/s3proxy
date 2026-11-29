@@ -19,6 +19,7 @@ package org.gaul.s3proxy.blobstore;
 
 import java.io.Closeable;
 import java.io.InputStream;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -519,11 +520,9 @@ public interface BlobStore extends AutoCloseable {
      * {@link #supportsVersioning} -- while a versionless delete removes
      * the current object, or lays a delete marker over the key on a
      * versioning-enabled container.  The request's conditions -- ifMatch
-     * and the size and last-modified-time forms -- must hold atomically,
-     * which only the backing service can judge; a store refuses what it
-     * cannot honor with UnsupportedOperationException, and the frontend
-     * emulates conditions it can against the store's own metadata
-     * instead.
+     * and the size and last-modified-time forms -- are judged as the
+     * object is deleted, every one that {@link #checkDeleteConditions}
+     * lets through.
      */
     DeleteObjectResponse removeBlob(DeleteObjectRequest request);
 
@@ -546,6 +545,23 @@ public interface BlobStore extends AutoCloseable {
                 .key(name)
                 .versionId(versionId)
                 .build());
+    }
+
+    /**
+     * Refuses, as NotImplemented, a conditional delete whose conditions
+     * this store cannot judge as it deletes; null names no condition.  A
+     * condition judged by reading the object and then deleting it holds
+     * only while nothing else writes the key, which is what the caller is
+     * guarding against, so a store judges only what it can hold to.  The
+     * frontend asks before it deletes anything, so a DeleteObjects naming
+     * a condition one of its keys cannot meet is refused whole.
+     */
+    default void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+        if (DeleteConditions.any(ifMatch, ifMatchSize, ifMatchTime)) {
+            throw S3Exceptions.notImplemented(
+                    "Conditional deletes are not supported by this backend.");
+        }
     }
 
     /**
