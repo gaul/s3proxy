@@ -4089,14 +4089,14 @@ public final class AwsSdkTest {
 
     /**
      * If-Match and If-None-Match on a copy guard the destination, in the
-     * forms S3 takes: an If-Match naming an ETag and If-None-Match: *.  The
-     * stores that judge them natively and the two nio2 stores the frontend
-     * judges for are covered; the rest refuse the request.
+     * forms S3 takes: an If-Match naming an ETag and If-None-Match: *.
+     * Every store that judges them is covered; the rest refuse the request.
      */
     @Test
     public void testCopyObjectDestinationConditions() throws Exception {
-        assumeTrue(Quirks.NATIVE_CONDITIONAL_COPY.contains(blobStoreType) ||
-                Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType));
+        // Swift and sftp judge no condition on a copy
+        assumeTrue(!blobStoreType.equals("openstack-swift") &&
+                !blobStoreType.equals("sftp"));
         String source = "testCopyObjectDestinationConditions-source";
         String dest = "testCopyObjectDestinationConditions-dest";
         String sourceETag = client.putObject(

@@ -83,63 +83,6 @@ public final class Quirks {
     );
 
     /**
-     * Blobstores that evaluate If-None-Match as they write the blob, so
-     * S3Proxy must not check the condition itself beforehand.  If-Match is not
-     * among them: it needs a compare-and-swap the filesystem cannot offer.
-     */
-    public static final Set<String> NATIVE_IF_NONE_MATCH = Set.of(
-            "filesystem",
-            "transient"
-    );
-
-    /**
-     * Blobstores whose write answers an If-Match naming an ETag by itself,
-     * down to the object that is not there: S3 calls that NoSuchKey rather
-     * than a condition that failed, and a member says the same.  The others
-     * are asked whether the object exists before the write, which costs a
-     * round trip and leaves a window between the looking and the writing.
-     * S3 answers NoSuchKey itself on PutObject, CopyObject and
-     * CompleteMultipartUpload, a current delete marker included; GCS has no
-     * ETag condition, but its store reads the object to emulate one and
-     * answers the same.
-     * If-Match: * belongs to none of them -- Azure documents the wildcard
-     * for If-None-Match alone and S3 refuses it as NotImplemented -- so
-     * S3Proxy settles that form itself whoever is underneath.
-     */
-    public static final Set<String> NATIVE_IF_MATCH = Set.of(
-            "aws-s3",
-            "azureblob",
-            "google-cloud-storage"
-    );
-
-    /**
-     * Blobstores whose copyBlob judges If-Match and If-None-Match against
-     * the destination in the request that writes it.  Swift's copy takes
-     * neither.
-     */
-    public static final Set<String> NATIVE_CONDITIONAL_COPY = Set.of(
-            "aws-s3",
-            "azureblob",
-            "google-cloud-storage"
-    );
-
-    /**
-     * Blobstores whose completeMultipartUpload evaluates the conditional
-     * headers itself.  This is not the same set as for a plain put: Swift's
-     * manifest PUT only honours If-None-Match: *, so it cannot answer a
-     * condition naming an ETag.  GCS resolves a named ETag to the matching
-     * generation and pins the compose to it, the way its plain put does.
-     */
-    public static final Set<String> NATIVE_CONDITIONAL_COMPLETE = Set.of(
-            "aws-s3",
-            "azureblob",
-            "filesystem",
-            "google-cloud-storage",
-            "transient"
-    );
-
-
-    /**
      * Blobstores that judge a flexible checksum a write carries, and so
      * refuse to keep a body that does not match the value asserted for it.
      * Elsewhere the value travels as user metadata alone, for the read side

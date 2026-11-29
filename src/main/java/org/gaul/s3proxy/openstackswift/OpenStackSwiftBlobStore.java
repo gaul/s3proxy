@@ -65,6 +65,7 @@ import com.google.common.hash.HashCode;
 import com.google.common.net.HttpHeaders;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Credentials;
 import org.gaul.s3proxy.blobstore.MD5;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
@@ -1115,6 +1116,20 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             return null;
         }
         return ObjectMetadata.from(object.getMetadata()).mpuETag();
+    }
+
+    /**
+     * Swift takes If-None-Match: * on an object PUT and no other condition,
+     * nor any on a copy or on the manifest a completion writes.
+     */
+    @Override
+    public void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+        if (write == ConditionalWrite.PUT && ifMatch == null &&
+                (ifNoneMatch == null || ifNoneMatch.equals("*"))) {
+            return;
+        }
+        BlobStore.super.checkWriteConditions(write, ifMatch, ifNoneMatch);
     }
 
     @Override

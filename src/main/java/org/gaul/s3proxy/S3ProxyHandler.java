@@ -102,6 +102,7 @@ import org.gaul.s3proxy.auth.AwsSignature;
 import org.gaul.s3proxy.auth.PostPolicy;
 import org.gaul.s3proxy.auth.S3AuthorizationHeader;
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.gaul.s3proxy.blobstore.ContentMetadata;
 import org.gaul.s3proxy.blobstore.CustomerKeys;
@@ -5892,33 +5893,19 @@ public class S3ProxyHandler {
         // Ignoring them would overwrite an object the caller made the copy
         // conditional on, so a store that cannot judge them refuses.
         //
-        // aws-s3, azureblob and google-cloud-storage judge them in the
-        // request that writes, as they do for a put, and If-Match is
-        // settled first the way a put settles it: the wildcard asks only
-        // that the destination exist, and no backend takes it on a write.
-        // What S3 itself declines -- it takes an If-Match naming an ETag
-        // and If-None-Match: * -- it answers NotImplemented.
-        //
-        // The filesystem and transient stores are judged here against
-        // their own metadata, as their conditional put and delete are:
-        // bounded by this process, and not atomic with the copy.
+        // The store judges them in the request that writes, as it does for
+        // a put, and If-Match is settled first the way a put settles it:
+        // the wildcard asks only that the destination exist.  What S3
+        // itself declines -- it takes an If-Match naming an ETag and
+        // If-None-Match: * -- it answers NotImplemented.
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
         if (ifMatch != null || ifNoneMatch != null) {
-            String blobStoreType = getBlobStoreType(blobStore);
-            if (Quirks.NATIVE_CONDITIONAL_COPY.contains(blobStoreType)) {
-                copyRequest.ifMatch(settleIfMatch(blobStore, blobStoreType,
-                        destContainerName, destBlobName, ifMatch))
-                        .ifNoneMatch(ifNoneMatch);
-            } else if (Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType)) {
-                checkConditionalWrite(blobStore.blobMetadataIfPresent(
-                        destContainerName, destBlobName), ifMatch,
-                        ifNoneMatch);
-            } else {
-                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                        "Conditional copies are not supported by this" +
-                        " backend.");
-            }
+            blobStore.checkWriteConditions(ConditionalWrite.COPY, ifMatch,
+                    ifNoneMatch);
+            copyRequest.ifMatch(settleIfMatch(blobStore, destContainerName,
+                    destBlobName, ifMatch))
+                    .ifNoneMatch(ifNoneMatch);
         }
 
         CopyObjectResponse copyResult;
@@ -6072,47 +6059,17 @@ public class S3ProxyHandler {
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
         String blobStoreType = getBlobStoreType(blobStore);
 
-        // Providers that support native conditional writes
-        boolean supportsNativeConditionalWrites =
-                blobStoreType.equals("azureblob") ||
-                blobStoreType.equals("aws-s3") ||
-                blobStoreType.equals("google-cloud-storage") ||
-                // the nio2 stores resolve If-None-Match as they write
-                (Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType) &&
-                        ifMatch == null && ifNoneMatch != null) ||
-                // sftp publishes exclusively like the other nio2 stores but
-                // persists no ETag to compare a named form against
-                (blobStoreType.equals("sftp") &&
-                        ifMatch == null && "*".equals(ifNoneMatch)) ||
-                // Swift only supports If-None-Match: * natively
-                (blobStoreType.equals("openstack-swift") &&
-                        ifMatch == null && "*".equals(ifNoneMatch));
-
-        // Emulating the rest would mean a HEAD followed by an unconditional
-        // write, which answers correctly only while nothing else is writing
-        // the same key -- and a conditional write is asked for precisely
-        // because something might be.  Rather than appear to offer a
-        // guarantee it cannot keep, refuse where the store cannot help:
-        // only the nio2 stores, whose If-Match is bounded by this process,
-        // still emulate.
-        if ((ifMatch != null || ifNoneMatch != null) &&
-                !supportsNativeConditionalWrites &&
-                !Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType)) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                    "Conditional writes are not supported by this backend.");
-        }
-
-        if (supportsNativeConditionalWrites) {
-            ifMatch = settleIfMatch(blobStore, blobStoreType, containerName,
-                    blobName, ifMatch);
-        }
-
-        // Emulate conditional put for backends without native support.
-        // Note: this is a non-atomic operation (HEAD then PUT).
-        if ((ifMatch != null || ifNoneMatch != null) &&
-                !supportsNativeConditionalWrites) {
-            checkConditionalWrite(blobStore.blobMetadataIfPresent(
-                    containerName, blobName), ifMatch, ifNoneMatch);
+        // Emulating a condition would mean a HEAD followed by an
+        // unconditional write, which answers correctly only while nothing
+        // else is writing the same key -- and a conditional write is asked
+        // for precisely because something might be.  Rather than appear to
+        // offer a guarantee it cannot keep, the store refuses what it cannot
+        // judge as it writes, before the body is read.
+        if (ifMatch != null || ifNoneMatch != null) {
+            blobStore.checkWriteConditions(ConditionalWrite.PUT, ifMatch,
+                    ifNoneMatch);
+            ifMatch = settleIfMatch(blobStore, containerName, blobName,
+                    ifMatch);
         }
 
         ObjectCannedACL access;
@@ -6992,17 +6949,6 @@ public class S3ProxyHandler {
             }
         }
 
-        String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
-        String blobStoreType = getBlobStoreType(blobStore);
-
-        // Azure only supports If-None-Match: *, not If-Match: *
-        // Handle If-Match: * manually for the azureblob provider.
-        // Note: this is a non-atomic operation (HEAD then PUT).
-        if (ifMatch != null && ifMatch.equals("*") &&
-                blobStoreType.equals("azureblob")) {
-            var unused = blobStore.blobMetadata(containerName, blobName);
-        }
-
         ObjectCannedACL access;
         String cannedAcl = request.getHeader(AwsHttpHeaders.ACL);
         if (cannedAcl == null || cannedAcl.equalsIgnoreCase("private")) {
@@ -7355,34 +7301,10 @@ public class S3ProxyHandler {
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
         if (ifMatch != null || ifNoneMatch != null) {
-            if (!Quirks.NATIVE_CONDITIONAL_COMPLETE.contains(blobStoreType)) {
-                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                        "Conditional writes are not supported by this" +
-                        " backend.");
-            }
-            ifMatch = settleIfMatch(blobStore, blobStoreType, containerName,
-                    blobName, ifMatch);
-            if (Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType) &&
-                    ifMatch != null) {
-                // the nio2 stores resolve If-None-Match while writing but
-                // have no compare-and-swap for an ETag, so If-Match stays a
-                // check followed by a write, bounded by this process
-                checkConditionalWrite(blobStore.blobMetadataIfPresent(
-                        containerName, blobName), ifMatch,
-                        /*ifNoneMatch=*/ null);
-                ifMatch = null;
-            }
-            if (Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType) &&
-                    ifNoneMatch != null) {
-                // These stores settle If-None-Match only as they publish,
-                // having read and assembled every part: a completion whose
-                // condition has already failed is refused before that.
-                // The store still settles it, against whatever is written
-                // in between.
-                checkConditionalWrite(blobStore.blobMetadataIfPresent(
-                        containerName, blobName), /*ifMatch=*/ null,
-                        ifNoneMatch);
-            }
+            blobStore.checkWriteConditions(ConditionalWrite.COMPLETE,
+                    ifMatch, ifNoneMatch);
+            ifMatch = settleIfMatch(blobStore, containerName, blobName,
+                    ifMatch);
         }
         final String completeIfMatch = ifMatch;
         final String completeIfNoneMatch = ifNoneMatch;
@@ -9149,70 +9071,26 @@ public class S3ProxyHandler {
     }
 
     /**
-     * Evaluate If-Match and If-None-Match against the object a write is about
-     * to replace.  Note the asymmetry S3 has here: an If-Match naming a key
-     * that does not exist is a 404 rather than a 412, including If-Match: *,
-     * since there is nothing to have matched.
-     *
-     * @param metadata the destination object, or null if it does not exist
-     */
-    private static void checkConditionalWrite(
-            @Nullable HeadObjectResponse metadata,
-            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
-        if (ifMatch != null) {
-            if (metadata == null) {
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY);
-            }
-            if (!ifMatch.equals("*")) {
-                String eTag = metadata.eTag();
-                if (eTag == null || !equalsIgnoringSurroundingQuotes(ifMatch,
-                        maybeQuoteETag(eTag))) {
-                    throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-                }
-            }
-        }
-
-        if (ifNoneMatch != null && metadata != null) {
-            if (ifNoneMatch.equals("*")) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-            String eTag = metadata.eTag();
-            if (eTag != null && equalsIgnoringSurroundingQuotes(ifNoneMatch,
-                    maybeQuoteETag(eTag))) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-        }
-    }
-
-    /**
-     * Settle whatever of an If-Match the store will not answer the way S3
-     * does, and return what is left for it to answer.
-     *
-     * S3 reports an If-Match naming a key that does not exist as 404, since
-     * there was nothing there to have matched.  A store that says the same
-     * keeps the whole condition, which is then judged in the one operation
-     * that writes.  The rest -- which leaves the filesystem and transient
-     * stores completing a multipart upload -- are asked whether the key
-     * exists first, at the cost of a round trip and a window between the
-     * looking and the writing.
-     * Once existence is settled If-Match: * has asked all it asks, so it does
-     * not travel on: no backend takes the wildcard on a write.
+     * Settle If-Match: *, which asks only whether the key exists: an
+     * If-Match naming a key that does not exist is 404, since there was
+     * nothing there to have matched.  Once that is answered the wildcard
+     * has asked all it asks, so it does not travel on, and no store is
+     * handed it.  A named If-Match goes to the store, which judges it in
+     * the one operation that writes.
      *
      * @return the condition to hand the store, or null once it has been
      *         answered here
      */
     @Nullable
     private static String settleIfMatch(BlobStore blobStore,
-            String blobStoreType, String containerName, String blobName,
-            @Nullable String ifMatch) {
-        if (ifMatch == null || (!ifMatch.equals("*") &&
-                Quirks.NATIVE_IF_MATCH.contains(blobStoreType))) {
+            String containerName, String blobName, @Nullable String ifMatch) {
+        if (ifMatch == null || !ifMatch.equals("*")) {
             return ifMatch;
         }
         if (!blobStore.blobExists(containerName, blobName)) {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY);
         }
-        return ifMatch.equals("*") ? null : ifMatch;
+        return null;
     }
 
     /**

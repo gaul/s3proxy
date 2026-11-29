@@ -29,6 +29,7 @@ import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Credentials;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
@@ -414,6 +415,14 @@ public final class AwsS3SdkBlobStore implements BlobStore {
             // x-amz-delete-marker, ride on the exception.
             throw propagate(e, request.bucket(), request.key());
         }
+    }
+
+    /**
+     * The service judges every condition as it writes.
+     */
+    @Override
+    public void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
     }
 
     @Override

@@ -17,6 +17,7 @@
 package org.gaul.s3proxy;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -24,6 +25,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.hash.Hashing;
@@ -31,6 +33,7 @@ import com.google.common.hash.Hashing;
 import org.gaul.s3proxy.auth.AuthenticationType;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -39,7 +42,10 @@ import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 /**
  * A completion that the request alone refuses is refused before the parts
@@ -148,7 +154,34 @@ public final class CompletionPartReadTest {
                 .POST(HttpRequest.BodyPublishers.ofString(
                         completionXml(eTag))));
         assertThat(response.statusCode()).isEqualTo(412);
-        assertThat(blobStore.completions.get()).isZero();
+        assertThat(send(HttpRequest.newBuilder(URI.create(base + "/object"))
+                .GET()).body()).isEqualTo("existing");
+    }
+
+    /**
+     * The store judges a completion's condition before it assembles the
+     * parts, which is where the request above is refused.  A part named
+     * that was never uploaded shows the order: assembling first would
+     * answer InvalidPart.
+     */
+    @Test
+    public void testStoreJudgesConditionBeforeAssembling() throws Exception {
+        assertThat(send(HttpRequest.newBuilder(URI.create(base + "/object"))
+                .PUT(HttpRequest.BodyPublishers.ofString("existing")))
+                .statusCode()).isEqualTo(200);
+        String uploadId = initiate("object", /*algorithm=*/ null);
+        var mpu = new MultipartUpload(uploadId,
+                CreateMultipartUploadRequest.builder()
+                        .bucket(CONTAINER).key("object").build());
+        var request = SdkRequests.completeRequest(mpu, List.of(
+                CompletedPart.builder().partNumber(1).eTag("never").build()))
+                .toBuilder()
+                .ifNoneMatch("*")
+                .build();
+        assertThatThrownBy(() -> blobStore.completeMultipartUpload(mpu,
+                request))
+                .isInstanceOfSatisfying(S3Exception.class,
+                        e -> assertThat(e.statusCode()).isEqualTo(412));
     }
 
     private String initiate(String key, String algorithm) throws Exception {

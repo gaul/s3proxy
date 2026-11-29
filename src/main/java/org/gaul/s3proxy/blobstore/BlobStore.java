@@ -548,6 +548,29 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * Refuses, as NotImplemented, a conditional write of the kind named
+     * whose conditions this store cannot judge as it writes; null names no
+     * condition.  If-Match: * asks only whether the key exists, which the
+     * frontend answers before the write, so a store that accepts it here is
+     * handed the write without it.  Every other condition it accepts it is
+     * handed on the write's request -- the PutObjectRequest, the
+     * CopyObjectRequest, the CompleteMultipartUploadRequest -- and holds
+     * the write to: a named If-Match to the key's ETag, with 404 NoSuchKey
+     * where the key has none; If-None-Match: * to no object being there; a
+     * named If-None-Match to the key having another ETag.  A condition
+     * judged by reading the key and then writing it holds only while
+     * nothing else writes the key, which is what the caller is guarding
+     * against, so a store judges only what it can hold to.  The frontend
+     * asks before it reads a body or writes anything.
+     */
+    default void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+        if (ifMatch != null || ifNoneMatch != null) {
+            throw S3Exceptions.notImplemented(write.refusal());
+        }
+    }
+
+    /**
      * Refuses, as NotImplemented, a conditional delete whose conditions
      * this store cannot judge as it deletes; null names no condition.  A
      * condition judged by reading the object and then deleting it holds

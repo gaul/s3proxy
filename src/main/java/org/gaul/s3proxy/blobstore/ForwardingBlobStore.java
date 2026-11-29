@@ -434,6 +434,12 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     }
 
     @Override
+    public void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+        delegate().checkWriteConditions(write, ifMatch, ifNoneMatch);
+    }
+
+    @Override
     public void checkDeleteConditions(@Nullable String ifMatch,
             @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
         delegate().checkDeleteConditions(ifMatch, ifMatchSize, ifMatchTime);

@@ -152,7 +152,7 @@ public final class ReadOnlyBlobStoreTest {
                 "getContainerAcl",
                 "getMinimumMultipartPartSize", "getMultipartPart",
                 "getObjectLegalHold",
-                "checkDeleteConditions",
+                "checkDeleteConditions", "checkWriteConditions",
                 "getObjectLockConfiguration", "getObjectRetention",
                 "getPublicAccessBlock",
                 "headBucket", "holdMultipartParts",

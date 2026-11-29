@@ -108,6 +108,7 @@ import com.google.common.collect.Streams;
 
 import org.eclipse.jetty.util.VirtualThreads;
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.ContentMetadata;
 import org.gaul.s3proxy.blobstore.Credentials;
 import org.gaul.s3proxy.blobstore.CustomerKeys;
@@ -1682,6 +1683,14 @@ public final class AzureBlobStore implements BlobStore {
             return S3Exceptions.noSuchKey(container, key, "", bse);
         }
         return translate(bse, container, key);
+    }
+
+    /**
+     * The service judges every condition as it writes, as access conditions on the blob's ETag.
+     */
+    @Override
+    public void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
     }
 
     @Override

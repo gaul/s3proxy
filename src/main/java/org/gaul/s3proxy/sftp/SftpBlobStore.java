@@ -49,6 +49,7 @@ import org.apache.sshd.sftp.client.fs.SftpPosixFileAttributes;
 import org.apache.sshd.sftp.client.fs.WithFileAttributeCache;
 import org.apache.sshd.sftp.common.SftpConstants;
 import org.apache.sshd.sftp.common.SftpException;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Credentials;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.nio2blob.AbstractNio2BlobStore;
@@ -75,6 +76,23 @@ public final class SftpBlobStore extends AbstractNio2BlobStore {
         super(root.path);
         this.client = root.client;
         this.fileSystem = root.fileSystem;
+    }
+
+    /**
+     * A put publishes exclusively here as on the other nio2 stores, which
+     * holds it to If-None-Match: *; every other condition names an ETag or
+     * judges one, and this store keeps none to compare.
+     */
+    @Override
+    public void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+        if (write == ConditionalWrite.PUT && ifMatch == null &&
+                (ifNoneMatch == null || ifNoneMatch.equals("*"))) {
+            return;
+        }
+        if (ifMatch != null || ifNoneMatch != null) {
+            throw S3Exceptions.notImplemented(write.refusal());
+        }
     }
 
     /**

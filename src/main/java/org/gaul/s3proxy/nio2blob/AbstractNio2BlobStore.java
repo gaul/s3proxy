@@ -87,6 +87,7 @@ import com.google.common.io.ByteStreams;
 import com.google.common.primitives.Longs;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.ContentMetadata;
 import org.gaul.s3proxy.blobstore.CustomerKeys;
 import org.gaul.s3proxy.blobstore.DeleteConditions;
@@ -1307,6 +1308,45 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         }
     }
 
+    /**
+     * Every condition, on every write, judged against the key's own
+     * metadata.  If-None-Match: * is held to atomically, by publishing the
+     * object only if no file holds the key; the named forms are a read
+     * followed by the write, bounded by this process.
+     */
+    @Override
+    public void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+    }
+
+    /**
+     * Holds a write to its conditions as S3 does, against what the key
+     * holds now.  An If-Match naming a key that does not exist is a 404
+     * rather than a 412, If-Match: * included, since there is nothing to
+     * have matched.
+     */
+    private void checkWriteConditions(String container, String key,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+        var current = blobMetadataIfPresent(container, key);
+        if (ifMatch != null) {
+            if (current == null) {
+                throw S3Exceptions.noSuchKey(container, key,
+                        "The specified key does not exist.");
+            }
+            if (!ifMatch.equals("*") && (current.eTag() == null ||
+                    !maybeQuoteETag(ifMatch).equals(
+                            maybeQuoteETag(current.eTag())))) {
+                throw returnResponseException(412);
+            }
+        }
+        if (ifNoneMatch != null && current != null &&
+                (ifNoneMatch.equals("*") || (current.eTag() != null &&
+                        maybeQuoteETag(ifNoneMatch).equals(
+                                maybeQuoteETag(current.eTag()))))) {
+            throw returnResponseException(412);
+        }
+    }
+
     @Override
     public final PutObjectResponse putBlob(PutObjectRequest request,
             InputStream payload) {
@@ -1320,7 +1360,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 toBlobBuilder(request).encryption(encryption).payload(payload)
                         .build(),
                 SdkRequests.aclOrPrivate(request.acl()),
-                request.ifNoneMatch(),
+                request.ifMatch(), request.ifNoneMatch(),
                 /*parts=*/ null, /*partOf=*/ null);
         return PutObjectResponse.builder()
                 .eTag(result.eTag())
@@ -1350,9 +1390,16 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * itself the part of an upload names it as {@code partOf}.
      */
     private PutResult putBlob(String container, Blob blob,
-            ObjectCannedACL access, @Nullable String ifNoneMatch,
-            @Nullable List<Path> parts, @Nullable MultipartUpload partOf) {
+            ObjectCannedACL access, @Nullable String ifMatch,
+            @Nullable String ifNoneMatch, @Nullable List<Path> parts,
+            @Nullable MultipartUpload partOf) {
         var containerPath = requireContainerPath(container);
+        // The filesystem offers no compare-and-swap, so an If-Match is a
+        // read followed by the write, as a named If-None-Match is below.
+        if (ifMatch != null) {
+            checkWriteConditions(container, blob.getMetadata().name(),
+                    ifMatch, /*ifNoneMatch=*/ null);
+        }
         var path = resolveBlobPath(containerPath, blob.getMetadata().name());
         logger.debug("Creating blob at: {}", path);
 
@@ -2113,7 +2160,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             var result = putBlob(toContainer,
                     builder.encryption(encryption).build(),
                     SdkRequests.aclOrPrivate(request.acl()),
-                    /*ifNoneMatch=*/ null,
+                    request.ifMatch(), request.ifNoneMatch(),
                     /*parts=*/ null, /*partOf=*/ null);
             return CopyObjectResponse.builder()
                     .copyObjectResult(CopyObjectResult.builder()
@@ -3351,7 +3398,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             stub.storageClass(request.storageClass());
         }
         putBlob(request.bucket(), stub.build(), ObjectCannedACL.PRIVATE,
-                /*ifNoneMatch=*/ null, /*parts=*/ null, /*partOf=*/ null);
+                /*ifMatch=*/ null, /*ifNoneMatch=*/ null, /*parts=*/ null,
+                /*partOf=*/ null);
         return new MultipartUpload(uploadId, request,
                 encryption == null ? null :
                         CreateMultipartUploadResponse.builder()
@@ -3492,6 +3540,13 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // here, as putBlob does, and before anything is published.
         checkNotReserved(mpu.blobName());
         var upload = openUpload(mpu);
+        // A condition already failed refuses the completion before the
+        // parts are read and assembled; putBlob judges it again as the
+        // object is published, against whatever was written in between.
+        if (request.ifMatch() != null || request.ifNoneMatch() != null) {
+            checkWriteConditions(mpu.containerName(), mpu.blobName(),
+                    request.ifMatch(), request.ifNoneMatch());
+        }
         List<CompletedPart> parts = request.multipartUpload() == null ?
                 List.of() : request.multipartUpload().parts();
         var partNames = ImmutableList.<String>builder();
@@ -3588,7 +3643,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // write had published there since.
         var result = putBlob(mpu.containerName(), blobBuilder.build(),
                 mpuRequest.acl() != null ? mpuRequest.acl() : upload.acl(),
-                request.ifNoneMatch(), partPaths.build(),
+                request.ifMatch(), request.ifNoneMatch(), partPaths.build(),
                 /*partOf=*/ null);
 
         // Remove every uploaded part, not just the ones referenced by the
@@ -3634,8 +3689,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 .encryption(encryption)
                 .build();
         var partETag = putBlob(mpu.containerName(), blob,
-                ObjectCannedACL.PRIVATE, /*ifNoneMatch=*/ null, /*parts=*/ null,
-                mpu)
+                ObjectCannedACL.PRIVATE, /*ifMatch=*/ null,
+                /*ifNoneMatch=*/ null, /*parts=*/ null, mpu)
                 .eTag();
         if (encryption == null) {
             return SdkResponses.uploadedPart(partETag);
