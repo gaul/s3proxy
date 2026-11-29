@@ -701,34 +701,6 @@ public class S3ProxyHandler {
                         .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY);
     }
 
-    private static String getBlobStoreType(BlobStore blobStore) {
-        BlobStore inner = blobStore;
-        while (inner instanceof org.gaul.s3proxy.blobstore.ForwardingBlobStore fbs) {
-            inner = fbs.delegate();
-        }
-        String name = inner.getClass().getName();
-        if (name.contains(".azureblob.")) {
-            return "azureblob";
-        }
-        if (name.contains(".gcloudsdk.")) {
-            return "google-cloud-storage";
-        }
-        if (name.contains(".awssdk.")) {
-            return "aws-s3";
-        }
-        if (name.contains(".openstackswift.")) {
-            return "openstack-swift";
-        }
-        if (name.contains(".sftp.")) {
-            return "sftp";
-        }
-        if (name.contains(".nio2blob.")) {
-            return name.endsWith(".TransientNio2BlobStore") ?
-                    "transient" : "filesystem";
-        }
-        return "";
-    }
-
     /**
      * Refuse a key naming the multipart stub that S3Proxy once wrote beside
      * an upload on the nio2 stores.  That object carried the Content-Type,
@@ -7027,7 +6999,6 @@ public class S3ProxyHandler {
         // with the digests the request's own XML names, which hold the object
         // to nothing, so the header is refused there rather than accepted
         // unverified.
-        String blobStoreType = getBlobStoreType(blobStore);
         boolean readsParts = blobStore.readsMultipartParts();
         FlexChecksum headerAlgorithm = MpuChecksums.headerAlgorithm(request);
         if (headerAlgorithm != null &&
@@ -7068,7 +7039,7 @@ public class S3ProxyHandler {
         try {
             completeHeldMultipartUpload(request, response, blobStore,
                     containerName, blobName, uploadId, cmu, mpu,
-                    blobStoreType, readsParts, headerAlgorithm);
+                    readsParts, headerAlgorithm);
         } finally {
             hold.close();
         }
@@ -7104,8 +7075,8 @@ public class S3ProxyHandler {
             HttpServletResponse response, final BlobStore blobStore,
             String containerName, String blobName, String uploadId,
             CompleteMultipartUploadRequest cmu, final MultipartUpload mpu,
-            String blobStoreType, boolean readsParts,
-            @Nullable FlexChecksum headerAlgorithm) throws IOException {
+            boolean readsParts, @Nullable FlexChecksum headerAlgorithm)
+            throws IOException {
         final List<CompletedPart> parts = new ArrayList<>();
         var listedPartSizes = new HashMap<Integer, Long>();
         // What the parts were judged by, handed on to the store, which may
@@ -7134,59 +7105,6 @@ public class S3ProxyHandler {
                     parts.add(completed.build());
                 }
             }
-        } else if (blobStoreType.equals("azureblob") ||
-                blobStoreType.equals("google-cloud-storage")) {
-            Map<Integer, Part> partsByListing;
-            try {
-                listing = blobStore.listMultipartUploadForCompletion(mpu);
-                partsByListing = listing.parts().stream().collect(
-                        Collectors.toMap(
-                                part -> part.partNumber(),
-                                part -> part));
-            } catch (AwsServiceException e) {
-                if (!isNoSuchUpload(e)) {
-                    throw e;
-                }
-                // these backends recognize an upload id they never minted
-                if (respondAlreadyCompleted(request, response, blobStore,
-                        containerName, blobName, cmu)) {
-                    return;
-                }
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD, e);
-            }
-            if (partsByListing.isEmpty()) {
-                if (respondAlreadyCompleted(request, response, blobStore,
-                        containerName, blobName, cmu)) {
-                    return;
-                }
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-            }
-            if (cmu.parts() != null) {
-                for (CompleteMultipartUploadRequest.Part part :
-                        partsInOrder(uploadId, cmu.parts()).values()) {
-                    Part uploadedPart = partsByListing.get(
-                            part.partNumber());
-                    if (uploadedPart == null) {
-                        throw invalidPart(uploadId, part);
-                    }
-                    // Validate the client-supplied ETag against the uploaded
-                    // part when the backend reports one (azureblob returns
-                    // an empty ETag and is left unvalidated).
-                    String uploadedETag = uploadedPart.eTag();
-                    if (uploadedETag != null && !uploadedETag.isEmpty() &&
-                            !equalsIgnoringSurroundingQuotes(
-                                    uploadedETag,
-                                    requireNonNull(part.eTag()))) {
-                        throw invalidPart(uploadId, part);
-                    }
-                    listedPartSizes.put(uploadedPart.partNumber(),
-                            uploadedPart.size());
-                    parts.add(CompletedPart.builder()
-                            .partNumber(uploadedPart.partNumber())
-                            .eTag(uploadedPart.eTag())
-                            .build());
-                }
-            }
         } else {
             try {
                 listing = blobStore.listMultipartUploadForCompletion(mpu);
@@ -7194,7 +7112,9 @@ public class S3ProxyHandler {
                 if (!isNoSuchUpload(e)) {
                     throw e;
                 }
-                // the stub backends know an upload only while it is open
+                // A store may know an upload only while it is open, or
+                // recognize an id it never minted, so a completion it has
+                // already finished can answer either way.
                 if (respondAlreadyCompleted(request, response, blobStore,
                         containerName, blobName, cmu)) {
                     return;
@@ -7231,8 +7151,11 @@ public class S3ProxyHandler {
                     throw entityTooSmall(entry.getValue(), partSize,
                             minimumPartSize);
                 }
-                if (part.eTag() != null &&
-                        !equalsIgnoringSurroundingQuotes(part.eTag(),
+                // A store that lists no ETag for a part -- Azure's block
+                // list carries none -- leaves the client's unchecked.
+                String listedETag = part.eTag();
+                if (listedETag != null && !listedETag.isEmpty() &&
+                        !equalsIgnoringSurroundingQuotes(listedETag,
                                 requireNonNull(entry.getValue().eTag()))) {
                     throw invalidPart(uploadId, entry.getValue());
                 }
