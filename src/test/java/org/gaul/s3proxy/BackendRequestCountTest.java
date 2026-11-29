@@ -132,9 +132,11 @@ public final class BackendRequestCountTest {
                     Map.entry("CreateMultipartUpload", 1),
                     Map.entry("UploadPart", 2),
                     Map.entry("ListParts", 2),
-                    // As without versioning, then lists the stub's versions
-                    // and deletes them.
-                    Map.entry("CompleteMultipartUpload", 6),
+                    // As without versioning, then deletes the stub's one
+                    // version, which its properties name.
+                    Map.entry("CompleteMultipartUpload", 5),
+                    // Deletes the stub, then lists its versions, having not
+                    // read it, and deletes the one.
                     Map.entry("AbortMultipartUpload", 3)),
             // An operation that must know whether the bucket versions or
             // has uniform access reads both, which GCS caches for a few

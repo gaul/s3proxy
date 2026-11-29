@@ -38,6 +38,7 @@ import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -3184,19 +3185,28 @@ public final class AzureBlobStore implements BlobStore {
      * written there.  A refused version delete is logged rather than failing
      * an upload that has already completed or been aborted; listings hide
      * the stub versions it leaves (see {@link #isDeletedStubVersion}).
+     *
+     * <p>A stub is written once, so its one version is the version its
+     * properties name: given those, that version is deleted without
+     * listing the stub's versions to find it.
      */
-    private void deleteStub(BlobClient stub) {
+    private void deleteStub(BlobClient stub,
+            @Nullable BlobProperties properties) {
         stub.delete();
         if (!versioning) {
             return;
         }
         try {
-            for (BlobItem version : versions(stub)) {
-                if (version.getVersionId() == null) {
-                    continue;
-                }
+            String read = properties == null ? null :
+                    properties.getVersionId();
+            Iterable<String> versionIds = read != null ? List.of(read) :
+                    () -> Streams.stream(versions(stub))
+                            .map(BlobItem::getVersionId)
+                            .filter(Objects::nonNull)
+                            .iterator();
+            for (String versionId : versionIds) {
                 try {
-                    stub.getVersionClient(version.getVersionId()).delete();
+                    stub.getVersionClient(versionId).delete();
                 } catch (BlobStorageException bse) {
                     if (!isAbsent(bse)) {
                         throw bse;
@@ -3325,7 +3335,7 @@ public final class AzureBlobStore implements BlobStore {
                 throw S3Exceptions.noSuchKey(mpu.containerName(), uploadId,
                         "Multipart upload not found: " + uploadId);
             }
-            deleteStub(stub);
+            deleteStub(stub, /*properties=*/ null);
         } catch (BlobStorageException bse) {
             if (bse.getStatusCode() == 404) {
                 throw S3Exceptions.noSuchKey(mpu.containerName(), uploadId,
@@ -3472,7 +3482,7 @@ public final class AzureBlobStore implements BlobStore {
             var response = client.commitBlockListWithResponse(
                     options, /*timeout=*/ null, /*context=*/ null);
 
-            deleteStub(stubBlobClient);
+            deleteStub(stubBlobClient, stubProperties);
 
             var committed = response.getValue();
             String finalETag = reportETag(committed.getETag());
