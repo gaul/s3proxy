@@ -1657,7 +1657,7 @@ public final class EncryptedBlobStoreTest {
                 blobName)).isTrue();
 
             // NTFS has no permission bits for the store to keep an ACL in
-            if (!Quirks.NO_BLOB_ACCESS_CONTROL.contains(provider) &&
+            if (blobStore.supportsBlobAccessControls() &&
                     !TestUtils.filesystemOnWindows()) {
                 TestUtils.allowAcls(blobStore, containerName);
                 ObjectCannedACL access =

@@ -701,6 +701,18 @@ public interface BlobStore extends AutoCloseable {
         return false;
     }
 
+    /**
+     * Whether this store keeps an ACL for each object, which {@link
+     * #getBlobAccess} reads and {@link #setBlobAccess} writes.  A store
+     * that grants access only to a whole container -- Azure's public access
+     * level, Swift's container read ACL -- reports false, and an anonymous
+     * caller may then read an object exactly when {@link
+     * #getContainerAccess} says its container is public-read.
+     */
+    default boolean supportsBlobAccessControls() {
+        return true;
+    }
+
     /** GetBucketOwnershipControls: the bucket's setting, or the 404 S3 has for a bucket without one. */
     default GetBucketOwnershipControlsResponse getBucketOwnershipControls(
             GetBucketOwnershipControlsRequest request) {

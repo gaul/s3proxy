@@ -83,13 +83,12 @@ public final class AnonymousReadOverwriteRaceTest {
 
     @BeforeEach
     public void setUp() throws Exception {
-        // a store without object ACLs has no such race to lose
-        assumeTrue(!Quirks.NO_BLOB_ACCESS_CONTROL.contains(
-                TestUtils.testBlobStoreProvider()));
-        // nor does the filesystem store on Windows, whose NTFS has no POSIX
-        // permission bits to keep public-read in
+        // the filesystem store on Windows has no race to lose: NTFS has no
+        // POSIX permission bits to keep public-read in
         assumeTrue(!TestUtils.filesystemOnWindows());
         backing = TestUtils.createTestBlobStore();
+        // nor does a store without object ACLs
+        assumeTrue(backing.supportsBlobAccessControls());
         blobStore = new OverwritingBlobStore(backing);
         containerName = TestUtils.createRandomContainerName();
         backing.createContainer(containerName);

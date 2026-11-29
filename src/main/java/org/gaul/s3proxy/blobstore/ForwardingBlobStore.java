@@ -251,6 +251,11 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     }
 
     @Override
+    public boolean supportsBlobAccessControls() {
+        return delegate().supportsBlobAccessControls();
+    }
+
+    @Override
     public GetBucketOwnershipControlsResponse getBucketOwnershipControls(
             GetBucketOwnershipControlsRequest request) {
         return delegate().getBucketOwnershipControls(request);

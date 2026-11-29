@@ -1651,6 +1651,12 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         }
     }
 
+    /** Swift grants read to a container, not to an object. */
+    @Override
+    public boolean supportsBlobAccessControls() {
+        return false;
+    }
+
     @Override
     public ObjectCannedACL getBlobAccess(String container, String key) {
         return ObjectCannedACL.PRIVATE;

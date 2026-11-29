@@ -187,9 +187,8 @@ public final class PresignedAclDocumentTest {
      * permission bits for the filesystem store to keep one in; the tests
      * that refuse a document pass everywhere, since nothing is applied.
      */
-    private static void assumeKeepsObjectAcls() throws Exception {
-        assumeTrue(!Quirks.NO_BLOB_ACCESS_CONTROL.contains(
-                TestUtils.testBlobStoreProvider()));
+    private void assumeKeepsObjectAcls() throws Exception {
+        assumeTrue(blobStore.supportsBlobAccessControls());
         assumeTrue(!TestUtils.filesystemOnWindows());
     }
 

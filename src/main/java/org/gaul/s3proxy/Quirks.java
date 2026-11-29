@@ -19,12 +19,6 @@ package org.gaul.s3proxy;
 import java.util.Set;
 
 public final class Quirks {
-    /** Blobstores which do not support blob-level access control. */
-    public static final Set<String> NO_BLOB_ACCESS_CONTROL = Set.of(
-            "azureblob",
-            "openstack-swift"
-    );
-
     /** Blobstores which do not support the Cache-Control header. */
     public static final Set<String> NO_CACHE_CONTROL_SUPPORT = Set.of(
             "google-cloud-storage",

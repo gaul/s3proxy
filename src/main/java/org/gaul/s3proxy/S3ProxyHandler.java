@@ -2002,11 +2002,10 @@ public class S3ProxyHandler {
      */
     private static boolean checkPublicAccess(HttpServletRequest request,
             BlobStore blobStore, String containerName, String blobName) {
-        String blobStoreType = getBlobStoreType(blobStore);
         String versionId = blobStore.supportsVersioning() ?
                 request.getParameter("versionId") : null;
         try {
-            if (Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType)) {
+            if (!blobStore.supportsBlobAccessControls()) {
                 BucketCannedACL access = blobStore.getContainerAccess(
                         containerName);
                 return access == BucketCannedACL.PUBLIC_READ ||

@@ -2586,7 +2586,7 @@ public final class AwsSdkTest {
     public void testUpdateBlobXmlAcls() throws Exception {
         // NTFS has no permission bits for the store to keep an ACL in
         assumeTrue(!TestUtils.filesystemOnWindows());
-        assumeTrue(!Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType));
+        assumeTrue(blobStore.supportsBlobAccessControls());
 
         TestUtils.allowAcls(blobStore, containerName);
 
@@ -2638,7 +2638,7 @@ public final class AwsSdkTest {
     // Permission.
     @Test
     public void testUpdateBlobXmlAclsMalformed() throws Exception {
-        assumeTrue(!Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType));
+        assumeTrue(blobStore.supportsBlobAccessControls());
 
         String blobName = "testUpdateBlobXmlAclsMalformed-blob";
         putBlob(containerName, blobName, BYTE_SOURCE);
@@ -2676,7 +2676,7 @@ public final class AwsSdkTest {
      */
     @Test
     public void testUpdateBlobXmlAclsBadDigest() throws Exception {
-        assumeTrue(!Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType));
+        assumeTrue(blobStore.supportsBlobAccessControls());
 
         String blobName = "testUpdateBlobXmlAclsBadDigest-blob";
         putBlob(containerName, blobName, BYTE_SOURCE);

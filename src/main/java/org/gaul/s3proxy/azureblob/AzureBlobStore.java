@@ -2881,6 +2881,12 @@ public final class AzureBlobStore implements BlobStore {
         client.setAccessPolicy(publicAccess, List.of());
     }
 
+    /** Azure grants read to a container, not to a blob. */
+    @Override
+    public boolean supportsBlobAccessControls() {
+        return false;
+    }
+
     @Override
     public ObjectCannedACL getBlobAccess(String container, String key) {
         return ObjectCannedACL.PRIVATE;
