@@ -18,6 +18,13 @@ and *proxies* requests, enabling several use cases:
 [Docker Hub](https://hub.docker.com/r/andrewgaul/s3proxy/) hosts a Docker image
 and has instructions on how to run it.
 
+The image writes `/tmp/s3proxy.properties` from its environment variables each
+time it starts, so a file mounted at that path is replaced.  To set a property
+that has no environment variable, such as `s3proxy.azureblob.auth`, pass it as
+a Java system property in `S3PROXY_JAVA_OPTS`, which overrides the properties
+file, e.g. `-e S3PROXY_JAVA_OPTS=-Ds3proxy.azureblob.auth=key`.  Separate
+several options with spaces; a value cannot contain one.
+
 ## Usage with Kubernetes
 
 [Reference manifests](examples/kubernetes/) show how to wire the Docker image
