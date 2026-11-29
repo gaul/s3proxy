@@ -163,9 +163,9 @@ public final class BackendRequestCountTest {
                     Map.entry("DeleteObjects", 2),
                     // Reads the bucket, then writes the upload's stub.
                     Map.entry("CreateMultipartUpload", 2),
-                    // Reads the stub and the bucket, then opens a resumable
-                    // upload and sends the part in it.
-                    Map.entry("UploadPart", 4),
+                    // Reads the stub and the bucket, then sends the part in
+                    // the one request that carries it whole.
+                    Map.entry("UploadPart", 3),
                     // Reads the stub, then lists the parts.
                     Map.entry("ListParts", 2),
                     // Reads the stub and lists the parts, which the

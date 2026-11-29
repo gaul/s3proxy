@@ -153,6 +153,24 @@ public final class GCloudUploadBufferTest {
     }
 
     /**
+     * A part of S3's smallest size goes in one request too, as does anything
+     * declared shorter than the largest chunk: its chunk is a little longer
+     * than it is, which a limit of a third of the largest chunk missed.
+     */
+    @Test
+    public void testUploadPartStoresAMinimumSizePartInOneRequest() {
+        byte[] body = body(5 * 1024 * 1024);
+        try (BlobStore blobStore = store()) {
+            blobStore.uploadMultipartPart(UPLOAD, part(body.length),
+                    new ByteArrayInputStream(body));
+        }
+
+        assertThat(objects.get(PART_NAME)).isEqualTo(body);
+        assertThat(chunks).containsExactly(body.length);
+        assertThat(sessions).isEmpty();
+    }
+
+    /**
      * The chunk received ahead of the SDK is sent as the chunk it is, and
      * the rest of the body after it.  The body is declared shorter than it
      * is so that it takes several of the smallest chunk, not of the largest.

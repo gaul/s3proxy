@@ -1437,10 +1437,12 @@ public final class GCloudBlobStore implements BlobStore {
      * commits nothing when left unclosed; GCS expires the session.  The
      * session's chunk is the client's whatever the object weighs, though,
      * and a session costs a request to open it besides the one that sends
-     * the bytes.  So a small payload is instead read to its end first and
-     * only then written, in the one request that carries it whole.  Small
-     * means a third of a full chunk, as when the payload went through
-     * createFrom, which held it three times over.
+     * the bytes.  So a payload declared shorter than a full chunk is
+     * instead read to its end first and only then written, in the one
+     * request that carries it whole.  That holds it once, the SDK sending
+     * the array it is read into, where a session holds the chunk received
+     * and the SDK's two buffers of it besides; an S3 part of 5 MiB or
+     * 8 MiB, which a third of a chunk was too small for, is one request.
      */
     private BlobInfo upload(BlobInfo blobInfo, InputStream payload,
             @Nullable Long contentLength, UploadOptions options)
@@ -1472,7 +1474,7 @@ public final class GCloudBlobStore implements BlobStore {
             @Nullable Long contentLength, UploadOptions options)
             throws IOException {
         int chunkSize = uploadChunkSize(contentLength);
-        if (chunkSize <= MAX_UPLOAD_CHUNK_SIZE / 3) {
+        if (contentLength != null && contentLength < MAX_UPLOAD_CHUNK_SIZE) {
             // The chunk exceeds the length declared, so only a payload that
             // goes on past that length fills it.
             byte[] head = payload.readNBytes(chunkSize);
