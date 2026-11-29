@@ -92,6 +92,7 @@ import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.UploadNames;
+import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 
@@ -2407,16 +2408,13 @@ public final class GCloudBlobStore implements BlobStore {
      * none, as on S3; a long key's stub is named by its ID alone and keeps
      * the key in its metadata, which is compared instead.
      */
-    private @Nullable Blob findStub(MultipartUpload mpu, boolean full) {
+    private @Nullable Blob findStub(MultipartUpload mpu) {
         if (!UploadNames.namesKey(mpu.id(), mpu.blobName())) {
             return null;
         }
         String name = stubName(mpu.blobName(), mpu.id());
-        Blob stub = full ?
-                storage.get(BlobId.of(mpu.containerName(), name)) :
-                storage.get(BlobId.of(mpu.containerName(), name),
-                        BlobGetOption.fields(BlobField.NAME,
-                                BlobField.METADATA));
+        Blob stub = storage.get(BlobId.of(mpu.containerName(), name),
+                BlobGetOption.fields(BlobField.NAME, BlobField.METADATA));
         if (stub == null || stub.getMetadata() == null ||
                 !mpu.blobName().equals(
                         stub.getMetadata().get(TARGET_BLOB_NAME_KEY))) {
@@ -2429,7 +2427,7 @@ public final class GCloudBlobStore implements BlobStore {
     public AbortMultipartUploadResponse abortMultipartUpload(
             MultipartUpload mpu, AbortMultipartUploadRequest request) {
         // the stub of another key's upload is not this request's to remove
-        if (findStub(mpu, /*full=*/ false) == null) {
+        if (findStub(mpu) == null) {
             throw S3Exceptions.noSuchKey(mpu.containerName(), mpu.id(),
                     "Multipart upload not found: " + mpu.id());
         }
@@ -2459,17 +2457,38 @@ public final class GCloudBlobStore implements BlobStore {
     @Override
     public CompleteMultipartUploadResponse completeMultipartUpload(MultipartUpload mpu,
             CompleteMultipartUploadRequest request) {
+        // an upload of another key, which this request does not name, has
+        // a stub of another name
+        Blob stubBlob = findStub(mpu);
+        if (stubBlob == null) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
+        return complete(mpu, request,
+                requireNonNull(stubBlob.getMetadata()));
+    }
+
+    /**
+     * Completes from the stub metadata the frontend's listing read for this
+     * upload, which is all completing reads of the stub: reading it again
+     * cost a request.
+     */
+    @Override
+    public CompleteMultipartUploadResponse completeListedMultipartUpload(
+            MultipartUpload mpu, CompleteMultipartUploadRequest request,
+            MultipartListing listing) {
+        if (!(listing instanceof ListedUpload listed) || !listed.isOf(mpu)) {
+            return completeMultipartUpload(mpu, request);
+        }
+        return complete(mpu, request,
+                requireNonNull(listed.stubMetadata()));
+    }
+
+    private CompleteMultipartUploadResponse complete(MultipartUpload mpu,
+            CompleteMultipartUploadRequest request,
+            Map<String, @Nullable String> stubMetadata) {
         List<CompletedPart> parts = request.multipartUpload() == null ?
                 List.of() : request.multipartUpload().parts();
         String uploadId = mpu.id();
-
-        // an upload of another key, which this request does not name, has
-        // a stub of another name
-        Blob stubBlob = findStub(mpu, /*full=*/ true);
-        if (stubBlob == null) {
-            throw S3Exceptions.noSuchUpload(uploadId);
-        }
-        var stubMetadata = requireNonNull(stubBlob.getMetadata());
         String targetBlobName = mpu.blobName();
 
         if (parts == null || parts.isEmpty()) {
@@ -2748,7 +2767,7 @@ public final class GCloudBlobStore implements BlobStore {
      * the request names is no more open to it, as on S3.
      */
     private String openUploadId(MultipartUpload mpu) {
-        if (findStub(mpu, /*full=*/ false) == null) {
+        if (findStub(mpu) == null) {
             throw S3Exceptions.noSuchUpload(mpu.id());
         }
         return mpu.id();
@@ -2847,6 +2866,32 @@ public final class GCloudBlobStore implements BlobStore {
 
     @Override
     public List<Part> listMultipartUpload(MultipartUpload mpu) {
+        return readUpload(mpu).parts();
+    }
+
+    @Override
+    public MultipartListing listMultipartUploadForCompletion(
+            MultipartUpload mpu) {
+        return readUpload(mpu);
+    }
+
+    /**
+     * An upload as listing it reads it: the metadata of its stub, which
+     * the finished object takes, or null where the stub is gone, and its
+     * parts.  Completing needs both, and {@link
+     * #completeListedMultipartUpload} completes from them.
+     */
+    private record ListedUpload(String uploadId, String container,
+            String key, @Nullable Map<String, @Nullable String> stubMetadata,
+            List<Part> parts) implements MultipartListing {
+        boolean isOf(MultipartUpload mpu) {
+            return stubMetadata != null && uploadId.equals(mpu.id()) &&
+                    container.equals(mpu.containerName()) &&
+                    key.equals(mpu.blobName());
+        }
+    }
+
+    private ListedUpload readUpload(MultipartUpload mpu) {
         String uploadId = mpu.id();
         // an upload begun for another key, or none at all
         if (!UploadNames.namesKey(uploadId, mpu.blobName())) {
@@ -2859,7 +2904,8 @@ public final class GCloudBlobStore implements BlobStore {
         // object, whose parts went before its stub.  Parts without the
         // stub this request names are another key's upload's, which are
         // not this request's to see.
-        boolean open = findStub(mpu, /*full=*/ false) != null;
+        Blob stub = findStub(mpu);
+        boolean open = stub != null;
 
         var parts = ImmutableList.<Part>builder();
         var page = storage.list(mpu.containerName(),
@@ -2885,8 +2931,11 @@ public final class GCloudBlobStore implements BlobStore {
         }
         // the listing above is ordered by name, which puts part_10 ahead of
         // part_2
-        return ImmutableList.sortedCopyOf(
-                Comparator.comparingInt(Part::partNumber), parts.build());
+        return new ListedUpload(uploadId, mpu.containerName(),
+                mpu.blobName(), stub == null ? null : stub.getMetadata(),
+                ImmutableList.sortedCopyOf(
+                        Comparator.comparingInt(Part::partNumber),
+                        parts.build()));
     }
 
     @Override
