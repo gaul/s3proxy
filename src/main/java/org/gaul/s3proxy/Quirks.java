@@ -68,12 +68,13 @@ public final class Quirks {
     );
 
     /**
-     * S3 stores object metadata during initiate multipart while others
-     * require it during complete multipart.  Emulate the former in the latter
-     * by storing and retrieving a stub object.
-     *
-     * Note: azureblob also uses stubs for multipart uploads but handles
-     * this internally in AzureBlobStore rather than in S3ProxyHandler.
+     * Stores that keep an upload's parts as blobs of their own, beside a
+     * stub recording the upload, in the container: the parts can be read
+     * back to verify a completion's checksums, and the stub keeps what the
+     * upload was created with until completion, as Azure's and GCS's do.
+     * Before the stores kept that record themselves the handler wrote it,
+     * under {@link org.gaul.s3proxy.blobstore.Constants#MULTIPART_STUB_PREFIX},
+     * and such stubs left behind are still hidden from listings.
      */
     public static final Set<String> MULTIPART_REQUIRES_STUB = Set.of(
             "filesystem",

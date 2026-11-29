@@ -29,6 +29,7 @@ import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
@@ -418,6 +419,11 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     public CompleteMultipartUploadResponse completeMultipartUpload(
             MultipartUpload mpu, CompleteMultipartUploadRequest request) {
         return delegate().completeMultipartUpload(mpu, request);
+    }
+
+    @Override
+    public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        return delegate().multipartChecksumType(mpu);
     }
 
     @Override

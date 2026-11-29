@@ -37,6 +37,7 @@ import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -510,6 +511,11 @@ public final class PrefixBlobStore extends ForwardingBlobStore {
             MultipartUpload mpu, int partNumber) {
         return super.getMultipartPart(toDelegateMultipartUpload(mpu),
                 partNumber);
+    }
+
+    @Override
+    public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        return super.multipartChecksumType(toDelegateMultipartUpload(mpu));
     }
 
     @Override

@@ -67,6 +67,7 @@ import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.Bucket;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -1164,6 +1165,11 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
      * under rests in the padding behind its ciphertext, so the part is read
      * twice: once for the padding, once for the plaintext.
      */
+    @Override
+    public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        return delegate().multipartChecksumType(filterMultipartUpload(mpu));
+    }
+
     @Override
     public ResponseInputStream<GetObjectResponse> getMultipartPart(
         MultipartUpload mpu, int partNumber) {

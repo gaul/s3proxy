@@ -38,6 +38,7 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
@@ -1035,6 +1036,18 @@ public interface BlobStore extends AutoCloseable {
      */
     CompleteMultipartUploadResponse completeMultipartUpload(
             MultipartUpload mpu, CompleteMultipartUploadRequest request);
+
+    /**
+     * The checksum type an upload was created with, where the store keeps a
+     * record of it: S3 holds a completion to it, and the completion request
+     * need not restate it.  Null where the store keeps none, or the upload
+     * named no type.  {@code mpu} names the upload, so a wrapper that
+     * renames it does so here too.  A store keeps the rest of what the
+     * upload was created with for {@link #completeMultipartUpload} itself.
+     */
+    default @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        return null;
+    }
 
     /**
      * Uploads a part of a multipart upload, consuming and closing

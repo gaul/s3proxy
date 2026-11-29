@@ -2859,9 +2859,9 @@ public final class AwsSdkTest {
         // An in-progress multipart upload must not expose its internal stub
         // blob via ListObjects, matching S3 semantics where multipart
         // internals are not visible until the upload completes.  Only
-        // MULTIPART_REQUIRES_STUB backends store the stub via S3ProxyHandler
-        // and hide it from list(); the *-sdk backends track multipart state
-        // internally.
+        // MULTIPART_REQUIRES_STUB backends keep the stub among the bucket's
+        // blobs and hide it from list(); the others keep multipart state
+        // apart from them.
         assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType));
         String key = UUID.randomUUID().toString();
         CreateMultipartUploadResponse initResponse =
@@ -4238,6 +4238,39 @@ public final class AwsSdkTest {
         assertThat(replace.expiresString()).isNotNull()
                 .isNotEqualTo(expiresString);
         assertThat(replace.storageClass()).isEqualTo(StorageClass.GLACIER);
+    }
+
+    @Test
+    public void testMultipartUploadPublicRead() throws Exception {
+        // NTFS has no permission bits for the store to keep an ACL in
+        assumeTrue(!TestUtils.filesystemOnWindows());
+        // Azure and Swift grant read at the container
+        assumeTrue(!blobStoreType.equals("azureblob") &&
+                !blobStoreType.equals("openstack-swift"));
+        // MiniStack 1.5.45, which the aws-s3 lane runs against, checks the
+        // ACL a CreateMultipartUpload names and then drops it, where S3
+        // documents it as the ACL of the object the upload completes.
+        assumeTrue(!blobStoreType.equals("aws-s3"));
+        TestUtils.allowAcls(blobStore, containerName);
+
+        // The access an upload is created with is the access the object it
+        // completes has, although the completion does not restate it.
+        String key = "multipart-public-read";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .acl(ObjectCannedACL.PUBLIC_READ)).uploadId();
+        var part = client.uploadPart(b -> b.bucket(containerName).key(key)
+                        .uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("content"));
+        client.completeMultipartUpload(b -> b.bucket(containerName).key(key)
+                .uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part.eTag()).build())
+                        .build()));
+
+        assertThat(blobStore.getBlobAccess(containerName, key))
+                .isEqualTo(ObjectCannedACL.PUBLIC_READ);
     }
 
     @Test

@@ -48,10 +48,12 @@ import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
@@ -760,6 +762,15 @@ final class ShardedBlobStore extends ForwardingBlobStore {
             return this.delegate().getMultipartPart(mpu, partNumber);
         }
         throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    /** A sharded bucket keeps no record a shard's upload could be found by. */
+    @Override
+    public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        if (!this.buckets.containsKey(mpu.containerName())) {
+            return this.delegate().multipartChecksumType(mpu);
+        }
+        return null;
     }
 
     @Override

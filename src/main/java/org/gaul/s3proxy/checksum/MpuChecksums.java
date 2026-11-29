@@ -38,6 +38,7 @@ import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.checksums.SdkChecksum;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
@@ -48,16 +49,9 @@ import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
  * full-object checksum the finished object reports.
  */
 public final class MpuChecksums {
-    /** Values of x-amz-checksum-type and {@link #TYPE_METADATA_KEY}. */
+    /** Values of x-amz-checksum-type. */
     public static final String COMPOSITE = "COMPOSITE";
     public static final String FULL_OBJECT = "FULL_OBJECT";
-    /**
-     * User-metadata key remembering on the upload's stub whether a
-     * full-object checksum was asked for at initiation; never copied onto
-     * the completed object.
-     */
-    public static final String TYPE_METADATA_KEY =
-            FlexChecksum.METADATA_PREFIX + "type";
 
     private MpuChecksums() {
     }
@@ -178,7 +172,7 @@ public final class MpuChecksums {
 
     /**
      * Compute each referenced part's true checksum by re-reading the hidden
-     * part blobs that MULTIPART_REQUIRES_STUB backends store, so the result
+     * part blobs that MULTIPART_REQUIRES_STUB backends keep, so the result
      * matches the uploaded content rather than the per-part values the
      * completion request asserts.  S3 holds a part to the value asserted for
      * it as it does to the ETag, so one that is not the part's own is 400
@@ -239,22 +233,22 @@ public final class MpuChecksums {
 
     /**
      * Whether the upload asked for a checksum describing the whole object
-     * rather than the parts.  The stub records the choice made at initiation;
-     * backends without one have only the completion request to go on, where a
-     * value carrying no "-&lt;partCount&gt;" suffix is the weaker hint that a
-     * full object was meant -- weaker because a composite may be spelled
-     * without its suffix too, so a store that records the choice is believed
-     * ahead of it.
+     * rather than the parts.  A store that records the choice made at
+     * initiation answers {@code recorded}; backends without one have only the
+     * completion request to go on, where a value carrying no
+     * "-&lt;partCount&gt;" suffix is the weaker hint that a full object was
+     * meant -- weaker because a composite may be spelled without its suffix
+     * too, so a store that records the choice is believed ahead of it.
      */
-    public static boolean fullObjectUpload(
-            Map<String, String> recordedMetadata,
+    public static boolean fullObjectUpload(@Nullable ChecksumType recorded,
             HttpServletRequest request, FlexChecksum algorithm) {
         if (!algorithm.supportsFullObject()) {
             return false;
         }
-        String recorded = recordedMetadata.get(TYPE_METADATA_KEY);
-        if (recorded != null) {
-            return recorded.equals(FULL_OBJECT);
+        if (recorded == ChecksumType.FULL_OBJECT) {
+            return true;
+        } else if (recorded == ChecksumType.COMPOSITE) {
+            return false;
         }
         String type = request.getHeader(AwsHttpHeaders.CHECKSUM_TYPE);
         if (type != null) {

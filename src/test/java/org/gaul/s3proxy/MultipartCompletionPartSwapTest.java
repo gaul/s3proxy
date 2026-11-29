@@ -45,6 +45,8 @@ import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 /**
  * A completion that asserts x-amz-checksum-* is checked against the content
@@ -178,9 +180,15 @@ public final class MultipartCompletionPartSwapTest {
         assertThat(object.statusCode()).isEqualTo(200);
         assertThat(object.body()).isEqualTo(Bytes.concat(APPROVED, LAST));
         // and the part that came too late is not left behind
-        assertThat(blobStore.listMultipartUpload(new MultipartUpload(uploadId,
+        var finished = new MultipartUpload(uploadId,
                 CreateMultipartUploadRequest.builder()
-                        .bucket(container).key(KEY).build()))).isEmpty();
+                        .bucket(container).key(KEY).build());
+        assertThatThrownBy(() -> blobStore.listMultipartUpload(finished))
+                .isInstanceOfSatisfying(S3Exception.class, e -> assertThat(
+                        e.awsErrorDetails().errorCode())
+                        .isEqualTo("NoSuchUpload"));
+        assertThatThrownBy(() -> blobStore.getMultipartPart(finished, 1))
+                .isInstanceOf(NoSuchKeyException.class);
     }
 
     private HttpRequest uploadPart(String uploadId, int partNumber,

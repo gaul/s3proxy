@@ -730,84 +730,15 @@ public class S3ProxyHandler {
     }
 
     /**
-     * Name of the stub blob holding multipart-upload metadata for an upload id
-     * on MULTIPART_REQUIRES_STUB backends.  The returned name is filtered from
-     * list() so the stub is not exposed as a user-visible object.
-     *
-     * <p>The name carries a digest of the key the upload was initiated for
-     * as well as its id.  Named by id alone, a request naming one key could
-     * complete or abort an upload begun for another, publishing under its
-     * own name the ACL and metadata that upload was given; S3 answers
-     * NoSuchUpload to an upload id paired with the wrong key, and so does
-     * the proxy, since no stub answers to that pair.  The name rather than
-     * the stub's metadata holds the key because a client chooses metadata
-     * and some stores, SFTP among them, keep none.
-     */
-    private static String multipartStubName(String uploadId,
-            String blobName) {
-        try {
-            return MULTIPART_STUB_PREFIX + uploadId + "." +
-                    HexFormat.of().formatHex(MessageDigest.getInstance(
-                            "SHA-256").digest(blobName.getBytes(
-                                    StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    /**
-     * The stub of an upload of this key, or null when there is none.  An
-     * upload initiated before stubs named their key has a stub named by id
-     * alone, which is still honoured so that an upgrade does not strand it.
-     */
-    private static @Nullable String findMultipartStub(BlobStore blobStore,
-            String containerName, String uploadId, String blobName) {
-        String stubName = multipartStubName(uploadId, blobName);
-        if (blobStore.blobExists(containerName, stubName)) {
-            return stubName;
-        }
-        // An id holding a dot is not one the stub backends mint, and its
-        // legacy name could spell the stub of another key's upload: that
-        // upload's id, a dot, and the digest of its key.
-        String legacyName = MULTIPART_STUB_PREFIX + uploadId;
-        if (uploadId.indexOf('.') == -1 &&
-                blobStore.blobExists(containerName, legacyName)) {
-            return legacyName;
-        }
-        return null;
-    }
-
-    /**
-     * Removes the stub outright.  On a versioning store an ordinary delete
-     * would leave the stub's version under a delete marker, which is right
-     * for an object a client wrote and wrong for bookkeeping: nothing would
-     * ever remove either, and a bucket carrying them could not be deleted.
-     * The stub is written once and never overwritten, so its one version is
-     * the whole of it.
-     */
-    private static void removeMultipartStub(BlobStore blobStore,
-            String containerName, String stubName) {
-        if (!blobStore.supportsVersioning()) {
-            blobStore.removeBlob(containerName, stubName);
-            return;
-        }
-        HeadObjectResponse stub = blobStore.blobMetadataIfPresent(
-                containerName, stubName);
-        if (stub == null) {
-            return;
-        }
-        blobStore.removeBlob(containerName, stubName, stub.versionId());
-    }
-
-    /**
-     * Refuse a key naming the multipart stub.  That object carries the
-     * Content-Type, user metadata, checksum and ACL that
-     * CompleteMultipartUpload hands the finished object, so a client able to
-     * write another upload's stub -- upload ids are not secret, being what
-     * ListMultipartUploads returns -- decides what that upload publishes; and
-     * since the stub is hidden from list(), whatever it leaves behind cannot
-     * be seen or removed by the bucket's owner.  S3Proxy writes these names
-     * itself, never from a request, so no legitimate request carries one.
+     * Refuse a key naming the multipart stub that S3Proxy once wrote beside
+     * an upload on the nio2 stores.  That object carried the Content-Type,
+     * user metadata, checksum and ACL that CompleteMultipartUpload handed the
+     * finished object, so a client able to write another upload's stub --
+     * upload ids are not secret, being what ListMultipartUploads returns --
+     * decided what that upload published.  The stores keep that record
+     * themselves now, but stubs left behind are still hidden from list(),
+     * and whatever a client wrote there could be neither seen nor removed by
+     * the bucket's owner.  No legitimate request carries one of these names.
      *
      * <p>Nor one with a later segment of the name: the prefix middleware
      * puts its own in front of the stub's, so a prefixed bucket's stubs rest
@@ -3441,8 +3372,9 @@ public class S3ProxyHandler {
                 versionsRequest.build());
         checkMarkerEncodable(encodingType, page.nextKeyMarker());
 
-        // The multipart stub is hidden from ListObjects, so it has to be
-        // hidden here too: a client that empties a bucket by listing it and
+        // A multipart stub an earlier S3Proxy left behind is hidden from
+        // ListObjects, so it has to be hidden here too: a client that
+        // empties a bucket by listing it and
         // deleting what it finds would otherwise be handed a key it is not
         // allowed to name.
         boolean filterStub = Quirks.MULTIPART_REQUIRES_STUB.contains(
@@ -4588,24 +4520,6 @@ public class S3ProxyHandler {
         addCorsResponseHeader(request, response);
     }
 
-    /**
-     * The multipart carrier's view of a stub blob's HEAD: the create-time
-     * request reconstructed from what the stub persisted, so a store that
-     * assembles the final object itself can write its metadata.
-     */
-    private static CreateMultipartUploadRequest.Builder toCarrierRequest(
-            String containerName, String blobName, HeadObjectResponse head) {
-        return CreateMultipartUploadRequest.builder()
-                .bucket(containerName)
-                .key(blobName)
-                .metadata(head.metadata())
-                .cacheControl(head.cacheControl())
-                .contentDisposition(head.contentDisposition())
-                .contentEncoding(head.contentEncoding())
-                .contentLanguage(head.contentLanguage())
-                .contentType(head.contentType());
-    }
-
     /** The carrier for an upload known only by its id and target. */
     private static MultipartUpload reconstructedMpu(String containerName,
             String blobName, String uploadId) {
@@ -4614,42 +4528,6 @@ public class S3ProxyHandler {
                         .bucket(containerName)
                         .key(blobName)
                         .build());
-    }
-
-    /**
-     * Refuse an upload id that names no upload of this key.  A backend
-     * whose multipart needs a stub has no other record of one: its parts
-     * are plain objects, so without this a part is written under an id that
-     * was never issued, or under one already aborted, or under another
-     * key's, and nothing ever removes it.
-     */
-    private static void requireMultipartUpload(BlobStore blobStore,
-            String containerName, String blobName, String uploadId) {
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore)) && findMultipartStub(blobStore, containerName,
-                uploadId, blobName) == null) {
-            throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-        }
-    }
-
-    /**
-     * The same check once a part is written.  An abort that ran while the
-     * part was arriving removed the stub and the parts it could see, and
-     * left this one behind; remove it and say the upload is gone.
-     */
-    private static void requireMultipartUploadAfterPart(BlobStore blobStore,
-            String containerName, MultipartUpload mpu) {
-        if (!Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore)) || findMultipartStub(blobStore, containerName,
-                mpu.id(), mpu.blobName()) != null) {
-            return;
-        }
-        try {
-            blobStore.abortMultipartUpload(mpu);
-        } catch (NoSuchKeyException | NoSuchUploadException e) {
-            // nothing was left to remove
-        }
-        throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
     }
 
     /** The part count a composite ETag encodes, or 1 when it is not one. */
@@ -7203,56 +7081,6 @@ public class S3ProxyHandler {
         MultipartUpload mpu = blobStore.initiateMultipartUpload(
                 createRequest.build());
 
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore))) {
-            var stubMetadata = new LinkedHashMap<>(
-                    contentHeaders.userMetadata());
-            if (mpuAlgorithm != null) {
-                // Remember the choice, since the completion request does not
-                // restate it and the two types are computed differently.
-                // Composite is recorded as deliberately as full object: it is
-                // what an upload that named an algorithm and no type asked
-                // for, and without it the completion has only the shape of
-                // the value the client sends to go on, which does not say.
-                stubMetadata.put(MpuChecksums.TYPE_METADATA_KEY,
-                        fullObject ? MpuChecksums.FULL_OBJECT :
-                                MpuChecksums.COMPOSITE);
-            }
-            var stub = PutObjectRequest.builder()
-                    .bucket(containerName)
-                    .key(multipartStubName(mpu.id(), blobName))
-                    .contentLength(0L)
-                    .cacheControl(contentHeaders.cacheControl())
-                    .contentDisposition(contentHeaders.contentDisposition())
-                    .contentEncoding(contentHeaders.contentEncoding())
-                    .contentLanguage(contentHeaders.contentLanguage())
-                    .contentType(contentHeaders.contentType())
-                    .expires(contentHeaders.expires())
-                    .metadata(stubMetadata);
-            if (parsedStorageClass != null) {
-                stub.storageClass(parsedStorageClass);
-            }
-            if (access == ObjectCannedACL.PUBLIC_READ) {
-                stub.acl(ObjectCannedACL.PUBLIC_READ);
-            }
-            try {
-                blobStore.putBlob(stub.build(),
-                        new ByteArrayInputStream(new byte[0]));
-            } catch (RuntimeException re) {
-                // The store already lists the upload, while the client is
-                // about to be told that it was not created and never learns
-                // its id.  Take it back rather than leave an upload that
-                // can be neither completed nor aborted for want of its stub.
-                try {
-                    blobStore.abortMultipartUpload(reconstructedMpu(
-                            containerName, blobName, mpu.id()));
-                } catch (RuntimeException abortFailure) {
-                    re.addSuppressed(abortFailure);
-                }
-                throw re;
-            }
-        }
-
         response.setCharacterEncoding(UTF_8);
         addCorsResponseHeader(request, response);
         if (mpuAlgorithm != null) {
@@ -7335,36 +7163,10 @@ public class S3ProxyHandler {
             }
         }
 
-        CreateMultipartUploadRequest carrierRequest;
-        String stubName = null;
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore))) {
-            stubName = findMultipartStub(blobStore, containerName, uploadId,
-                    blobName);
-            HeadObjectResponse stubHead = stubName == null ? null :
-                    blobStore.blobMetadataIfPresent(containerName, stubName);
-            if (stubName == null || stubHead == null) {
-                if (respondAlreadyCompleted(request, response, blobStore,
-                        containerName, blobName, cmu)) {
-                    return;
-                }
-                // the stub is the only record that the upload exists
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-            }
-            ObjectCannedACL access = blobStore.getBlobAccess(containerName,
-                    stubName);
-            carrierRequest = toCarrierRequest(containerName, blobName,
-                    stubHead)
-                    .acl(access)
-                    .build();
-        } else {
-            carrierRequest = CreateMultipartUploadRequest.builder()
-                    .bucket(containerName)
-                    .key(blobName)
-                    .build();
-        }
-        final MultipartUpload mpu = new MultipartUpload(uploadId,
-                carrierRequest);
+        // What the upload was created with is the store's to keep and to
+        // give the object it assembles.
+        final MultipartUpload mpu = reconstructedMpu(containerName, blobName,
+                uploadId);
 
         // The parts are judged below, by their ETags and where a checksum
         // is asserted by their content, and only then assembled by the
@@ -7373,9 +7175,8 @@ public class S3ProxyHandler {
         var hold = blobStore.holdMultipartParts(uploadId);
         try {
             completeHeldMultipartUpload(request, response, blobStore,
-                    containerName, blobName, uploadId, cmu, carrierRequest,
-                    mpu, blobStoreType, requiresStub, headerAlgorithm,
-                    stubName);
+                    containerName, blobName, uploadId, cmu, mpu,
+                    blobStoreType, requiresStub, headerAlgorithm);
         } finally {
             hold.close();
         }
@@ -7395,15 +7196,24 @@ public class S3ProxyHandler {
                 blobStore.completeListedMultipartUpload(mpu, request, listing);
     }
 
+    /**
+     * Whether a store's failure says the upload is not there.  The stores
+     * answer with S3Exceptions.noSuchUpload, an S3Exception carrying the
+     * code, rather than the SDK's subclass for it.
+     */
+    private static boolean isNoSuchUpload(AwsServiceException e) {
+        return e instanceof NoSuchKeyException ||
+                e instanceof NoSuchUploadException ||
+                "NoSuchUpload".equals(S3Exceptions.errorCodeOrStatus(e));
+    }
+
     /** Completes an upload whose parts the caller holds as they are. */
     private void completeHeldMultipartUpload(HttpServletRequest request,
             HttpServletResponse response, final BlobStore blobStore,
             String containerName, String blobName, String uploadId,
-            CompleteMultipartUploadRequest cmu,
-            CreateMultipartUploadRequest carrierRequest,
-            final MultipartUpload mpu, String blobStoreType,
-            boolean requiresStub, @Nullable FlexChecksum headerAlgorithm,
-            @Nullable String stubName) throws IOException {
+            CompleteMultipartUploadRequest cmu, final MultipartUpload mpu,
+            String blobStoreType, boolean requiresStub,
+            @Nullable FlexChecksum headerAlgorithm) throws IOException {
         final List<CompletedPart> parts = new ArrayList<>();
         var listedPartSizes = new HashMap<Integer, Long>();
         // What the parts were judged by, handed on to the store, which may
@@ -7441,7 +7251,10 @@ public class S3ProxyHandler {
                         Collectors.toMap(
                                 part -> part.partNumber(),
                                 part -> part));
-            } catch (NoSuchKeyException | NoSuchUploadException e) {
+            } catch (AwsServiceException e) {
+                if (!isNoSuchUpload(e)) {
+                    throw e;
+                }
                 // these backends recognize an upload id they never minted
                 if (respondAlreadyCompleted(request, response, blobStore,
                         containerName, blobName, cmu)) {
@@ -7483,7 +7296,19 @@ public class S3ProxyHandler {
                 }
             }
         } else {
-            listing = blobStore.listMultipartUploadForCompletion(mpu);
+            try {
+                listing = blobStore.listMultipartUploadForCompletion(mpu);
+            } catch (AwsServiceException e) {
+                if (!isNoSuchUpload(e)) {
+                    throw e;
+                }
+                // the stub backends know an upload only while it is open
+                if (respondAlreadyCompleted(request, response, blobStore,
+                        containerName, blobName, cmu)) {
+                    return;
+                }
+                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD, e);
+            }
             var partsByListing = listing.parts().stream().collect(
                     Collectors.toMap(
                             part -> part.partNumber(),
@@ -7624,7 +7449,8 @@ public class S3ProxyHandler {
             // part sizes the backend reports, and a header is only taken
             // where the store judges it too.
             boolean fullObject = MpuChecksums.fullObjectUpload(
-                    carrierRequest.metadata(), request, mpuAlgorithm);
+                    blobStore.multipartChecksumType(mpu), request,
+                    mpuAlgorithm);
             // What the request alone refuses is refused before the parts
             // are read: the pass that hashes them costs the whole upload,
             // on a request that was bound to fail.
@@ -7641,21 +7467,15 @@ public class S3ProxyHandler {
         }
 
         // Persist the composite checksum onto the final object for stub
-        // backends, which build the completed blob's metadata from the
-        // MultipartUpload passed to completeMultipartUpload.
-        CreateMultipartUploadRequest completeCarrier = carrierRequest;
-        if (mpuChecksum != null && requiresStub) {
-            var userMetadata = new LinkedHashMap<>(carrierRequest.metadata());
-            // the upload's bookkeeping does not belong on the object; the
-            // stored value's shape already says which type it is
-            userMetadata.remove(MpuChecksums.TYPE_METADATA_KEY);
-            userMetadata.put(mpuChecksum.algorithm().metadataKey(),
-                    mpuChecksum.value());
-            completeCarrier = carrierRequest.toBuilder()
-                    .metadata(userMetadata).build();
-        }
-        final MultipartUpload completeMpu = new MultipartUpload(uploadId,
-                completeCarrier);
+        // backends, which add the metadata of the MultipartUpload passed to
+        // completeMultipartUpload to what the upload was created with.
+        final MultipartUpload completeMpu = mpuChecksum != null &&
+                requiresStub ?
+                new MultipartUpload(uploadId, mpu.request().toBuilder()
+                        .metadata(Map.of(mpuChecksum.algorithm().metadataKey(),
+                                mpuChecksum.value()))
+                        .build()) :
+                mpu;
 
         // The condition rides on the completion request, since completion is
         // the write that has to honour it.
@@ -7699,17 +7519,12 @@ public class S3ProxyHandler {
         // So does a store that judges the parts, since that is where a
         // completion naming the wrong ones is refused, and the checksum it
         // answers with is a response header.
-        final String completedStubName = stubName;
         final MultipartListing completeListing = listing;
         CompleteMultipartUploadResponse syncResult = null;
         if (completeIfMatch != null || completeIfNoneMatch != null ||
                 blobStore.supportsVersioning() || storeJudgesParts) {
             syncResult = complete(blobStore, completeMpu, sdkComplete,
                     completeListing);
-            if (Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType)) {
-                removeMultipartStub(blobStore, containerName,
-                        requireNonNull(completedStubName));
-            }
             if (storeJudgesParts) {
                 mpuChecksum = completionChecksum(syncResult);
             }
@@ -7765,14 +7580,6 @@ public class S3ProxyHandler {
                     try {
                         result.set(complete(blobStore, completeMpu,
                                 sdkComplete, completeListing));
-                        // In here, so that a failure to remove the stub is
-                        // reported like any other: thrown after the prolog
-                        // is out it would truncate the response instead.
-                        if (Quirks.MULTIPART_REQUIRES_STUB.contains(
-                                blobStoreType)) {
-                            removeMultipartStub(blobStore, containerName,
-                                    requireNonNull(completedStubName));
-                        }
                     } catch (Throwable t) {
                         // An Error as well: one that escaped would end the
                         // thread with nothing recorded, and the success
@@ -8134,17 +7941,6 @@ public class S3ProxyHandler {
             HttpServletResponse response, BlobStore blobStore,
             String containerName, String blobName,
             String uploadId) throws IOException {
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore))) {
-            String stubName = findMultipartStub(blobStore, containerName,
-                    uploadId, blobName);
-            if (stubName == null) {
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-            }
-
-            removeMultipartStub(blobStore, containerName, stubName);
-        }
-
         addCorsResponseHeader(request, response);
 
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
@@ -8191,8 +7987,6 @@ public class S3ProxyHandler {
         int partNumberMarker = listPartsParameter(request,
                 "part-number-marker", 0);
 
-        requireMultipartUpload(blobStore, containerName, blobName,
-                uploadId);
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
 
@@ -8388,8 +8182,6 @@ public class S3ProxyHandler {
                             "ArgumentValue", partNumberString));
         }
 
-        requireMultipartUpload(blobStore, containerName, blobName,
-                uploadId);
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
 
@@ -8462,8 +8254,6 @@ public class S3ProxyHandler {
             UploadPartCopyResponse part;
             try {
                 part = blobStore.copyMultipartPart(mpu, partCopyRequest);
-                requireMultipartUploadAfterPart(blobStore, containerName,
-                        mpu);
             } catch (UnsupportedOperationException uoe) {
                 // The backend copies server-side but not this request, e.g.
                 // GCS cannot copy a byte range; use the streamed emulation
@@ -8578,7 +8368,6 @@ public class S3ProxyHandler {
                     is);
             eTag = part.eTag();
         }
-        requireMultipartUploadAfterPart(blobStore, containerName, mpu);
 
         // The part was written by the same call a plain part upload uses, so
         // it rests under the upload's encryption and reports it the same way;
@@ -8727,8 +8516,6 @@ public class S3ProxyHandler {
                             "ArgumentValue", partNumberString));
         }
 
-        requireMultipartUpload(blobStore, containerName, blobName,
-                uploadId);
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
 
@@ -8752,7 +8539,6 @@ public class S3ProxyHandler {
         readEmptyBody(is, contentLength);
         UploadPartResponse part = blobStore.uploadMultipartPart(mpu,
                 partRequest.build(), is);
-        requireMultipartUploadAfterPart(blobStore, containerName, mpu);
 
         if (part.eTag() != null) {
             response.addHeader(HttpHeaders.ETAG,

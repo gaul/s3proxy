@@ -57,6 +57,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -73,6 +74,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.regex.Pattern;
 
+import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -93,6 +95,7 @@ import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.Blob;
+import org.gaul.s3proxy.blobstore.domain.BlobMetadata;
 import org.gaul.s3proxy.blobstore.domain.Encryption;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
@@ -103,6 +106,7 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -1713,14 +1717,23 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 Lock partLock = partLock(partOf.id());
                 partLock.lock();
                 try {
-                    if (!Files.exists(resolveBlobPath(containerPath,
+                    Path stubPath = resolveBlobPath(containerPath,
                             multipartStubName(partOf.id(),
-                                    partOf.blobName())))) {
+                                    partOf.blobName()));
+                    if (!Files.exists(stubPath)) {
                         throw S3Exceptions.noSuchUpload(partOf.id());
                     }
                     intoParent(tmpPath, path, () -> publish(tmpPath, path,
                             StandardCopyOption.ATOMIC_MOVE,
                             StandardCopyOption.REPLACE_EXISTING));
+                    // An abort removes the stub and then the parts it
+                    // lists, without the lock: one that removed the stub
+                    // while this part was landing may have listed the parts
+                    // before it, and this one is the part's to remove.
+                    if (!Files.exists(stubPath)) {
+                        Files.deleteIfExists(path);
+                        throw S3Exceptions.noSuchUpload(partOf.id());
+                    }
                 } finally {
                     partLock.unlock();
                 }
@@ -3291,10 +3304,25 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 request.ssekmsEncryptionContext(), request.bucketKeyEnabled(),
                 request.sseCustomerAlgorithm(), request.sseCustomerKey(),
                 request.sseCustomerKeyMD5());
-        // create a stub blob
-        var blob = Blob.builder(multipartStubName(uploadId, request.key()))
-                .payload(ByteSource.empty()).encryption(encryption).build();
-        putBlob(request.bucket(), blob, ObjectCannedACL.PRIVATE,
+        // The stub is the upload's record: that it is open, and what the
+        // object it publishes is to be.  The headers and user metadata are
+        // the stub's own, as an object's are; see UploadRecord for the rest.
+        var stub = Blob.builder(multipartStubName(uploadId, request.key()))
+                .payload(ByteSource.wrap(UploadRecord.encode(
+                        SdkRequests.aclOrPrivate(request.acl()),
+                        request.checksumType())))
+                .userMetadata(request.metadata())
+                .cacheControl(request.cacheControl())
+                .contentDisposition(request.contentDisposition())
+                .contentEncoding(request.contentEncoding())
+                .contentLanguage(request.contentLanguage())
+                .contentType(request.contentType())
+                .expires(request.expires())
+                .encryption(encryption);
+        if (request.storageClass() != null) {
+            stub.storageClass(request.storageClass());
+        }
+        putBlob(request.bucket(), stub.build(), ObjectCannedACL.PRIVATE,
                 /*ifNoneMatch=*/ null, /*parts=*/ null, /*partOf=*/ null);
         return new MultipartUpload(uploadId, request,
                 encryption == null ? null :
@@ -3314,12 +3342,68 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                                 .build());
     }
 
-    /** The encryption an upload was created under, kept on its stub. */
-    @Nullable
-    private Encryption uploadEncryption(MultipartUpload mpu) {
-        if (!supportsServerSideEncryption()) {
-            return null;
+    /**
+     * What an upload's stub records beyond its headers and user metadata:
+     * the access the finished object takes and the checksum type the upload
+     * named.  They are this store's bookkeeping rather than the stub's own,
+     * so they ride in its payload.  The stub itself stays private, since its
+     * name can be read like any other key, and its user metadata is the
+     * client's to choose; SFTP, which keeps no attributes, keeps the payload.
+     */
+    private record UploadRecord(BlobMetadata stub, ObjectCannedACL acl,
+            @Nullable ChecksumType checksumType) {
+        private static final String ACL = "acl=";
+        private static final String CHECKSUM_TYPE = "checksum-type=";
+
+        static byte[] encode(ObjectCannedACL acl,
+                @Nullable ChecksumType checksumType) {
+            var record = new StringBuilder(ACL).append(acl).append('\n');
+            if (checksumType != null) {
+                record.append(CHECKSUM_TYPE).append(checksumType)
+                        .append('\n');
+            }
+            return record.toString().getBytes(StandardCharsets.UTF_8);
         }
+
+        /**
+         * The record of a stub, private and of no checksum type where the
+         * payload says nothing: one written before uploads kept a record.
+         */
+        static UploadRecord decode(BlobMetadata stub, byte[] payload) {
+            var acl = ObjectCannedACL.PRIVATE;
+            ChecksumType checksumType = null;
+            for (String line : Splitter.on('\n').split(
+                    new String(payload, StandardCharsets.UTF_8))) {
+                if (line.startsWith(ACL)) {
+                    acl = ObjectCannedACL.fromValue(
+                            line.substring(ACL.length()));
+                } else if (line.startsWith(CHECKSUM_TYPE)) {
+                    checksumType = ChecksumType.fromValue(
+                            line.substring(CHECKSUM_TYPE.length()));
+                }
+            }
+            return new UploadRecord(stub, acl, checksumType);
+        }
+    }
+
+    private static <T> @Nullable T firstNonNull(@Nullable T first,
+            @Nullable T second) {
+        return first != null ? first : second;
+    }
+
+    /** Whether the upload is open: its stub is there. */
+    private boolean isOpenUpload(MultipartUpload mpu) {
+        return Files.exists(resolveBlobPath(
+                requireContainerPath(mpu.containerName()),
+                multipartStubName(mpu.id(), mpu.blobName())));
+    }
+
+    /**
+     * The record of an open upload.  An upload ID names the key it was
+     * created for, and so does its stub: one paired with another key, like
+     * one never issued or since completed or aborted, is no upload.
+     */
+    private UploadRecord openUpload(MultipartUpload mpu) {
         // The domain metadata rather than a HEAD response, which has no
         // field for the KMS context the upload may have named.
         String stubName = multipartStubName(mpu.id(), mpu.blobName());
@@ -3328,19 +3412,47 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                         .bucket(mpu.containerName())
                         .key(stubName)
                         .build(),
-                /*openStream=*/ false);
-        return stub == null ? Encryption.forRequest(null, null, null, null) :
-                stub.getMetadata().encryption();
+                /*openStream=*/ true);
+        if (stub == null) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
+        byte[] payload;
+        try (InputStream is = stub.getPayload()) {
+            payload = is == null ? new byte[0] : is.readAllBytes();
+        } catch (IOException ioe) {
+            throw new RuntimeException(ioe);
+        }
+        return UploadRecord.decode(stub.getMetadata(), payload);
+    }
+
+    /** The encryption an upload was created under, kept on its stub. */
+    @Nullable
+    private Encryption uploadEncryption(UploadRecord upload) {
+        return supportsServerSideEncryption() ?
+                upload.stub().encryption() : null;
+    }
+
+    @Override
+    public final @Nullable ChecksumType multipartChecksumType(
+            MultipartUpload mpu) {
+        return isOpenUpload(mpu) ? openUpload(mpu).checksumType() : null;
     }
 
     @Override
     public final void abortMultipartUpload(MultipartUpload mpu) {
-        var parts = listMultipartUpload(mpu);
-        for (var part : parts) {
-            removeBlobInternal(mpu.containerName(), multipartPartName(mpu.id(), mpu.blobName(), part.partNumber()));
+        // The stub goes first.  A part racing the abort either lands before
+        // the parts are listed below, and is removed with them, or finds
+        // the stub gone once it has landed and removes itself; see publish.
+        // Not under the lock a part takes: a completion holds that one for
+        // as long as it runs, and a wrapper may abort from inside it.
+        if (!isOpenUpload(mpu)) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
         }
         removeBlobInternal(mpu.containerName(),
                 multipartStubName(mpu.id(), mpu.blobName()));
+        for (var part : uploadedParts(mpu)) {
+            removeBlobInternal(mpu.containerName(), multipartPartName(mpu.id(), mpu.blobName(), part.partNumber()));
+        }
     }
 
     @Override
@@ -3349,6 +3461,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // The write under the upload's key happens here, so refuse the key
         // here, as putBlob does, and before anything is published.
         checkNotReserved(mpu.blobName());
+        var upload = openUpload(mpu);
         List<CompletedPart> parts = request.multipartUpload() == null ?
                 List.of() : request.multipartUpload().parts();
         var partNames = ImmutableList.<String>builder();
@@ -3385,42 +3498,40 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                         partNames.build()))
                 .contentLength(contentLength)
                 .eTag(mpuETag);
+        // The object takes what the upload was created with, which its
+        // stub has kept since: the carrier of a later request names only
+        // the bucket and key.  What a carrier does state prevails -- the
+        // metadata it adds most of all, such as a checksum the caller
+        // computed of the parts -- and states the same as the record when
+        // it is the upload initiateMultipartUpload answered.
         var mpuRequest = mpu.request();
-        blobBuilder.userMetadata(mpuRequest.metadata());
-        var cacheControl = mpuRequest.cacheControl();
-        if (cacheControl != null) {
-            blobBuilder.cacheControl(cacheControl);
-        }
-        var contentDisposition = mpuRequest.contentDisposition();
-        if (contentDisposition != null) {
-            blobBuilder.contentDisposition(contentDisposition);
-        }
-        var contentEncoding = mpuRequest.contentEncoding();
-        if (contentEncoding != null) {
-            blobBuilder.contentEncoding(contentEncoding);
-        }
-        var contentLanguage = mpuRequest.contentLanguage();
-        if (contentLanguage != null) {
-            blobBuilder.contentLanguage(contentLanguage);
-        }
+        var recorded = upload.stub();
+        var recordedContent = recorded.contentMetadata();
+        var userMetadata = new LinkedHashMap<>(recorded.userMetadata());
+        userMetadata.putAll(mpuRequest.metadata());
+        blobBuilder.userMetadata(userMetadata);
+        blobBuilder.cacheControl(firstNonNull(
+                mpuRequest.cacheControl(), recordedContent.cacheControl()));
+        blobBuilder.contentDisposition(firstNonNull(
+                mpuRequest.contentDisposition(),
+                recordedContent.contentDisposition()));
+        blobBuilder.contentEncoding(firstNonNull(
+                mpuRequest.contentEncoding(),
+                recordedContent.contentEncoding()));
+        blobBuilder.contentLanguage(firstNonNull(
+                mpuRequest.contentLanguage(),
+                recordedContent.contentLanguage()));
         // intentionally not copying MD5
-        var contentType = mpuRequest.contentType();
-        if (contentType != null) {
-            blobBuilder.contentType(contentType);
-        }
-        var expires = mpuRequest.expires();
-        if (expires != null) {
-            blobBuilder.expires(expires);
-        }
-        var storageClass = mpuRequest.storageClass();
-        if (storageClass != null) {
-            blobBuilder.storageClass(storageClass);
-        }
+        blobBuilder.contentType(firstNonNull(mpuRequest.contentType(),
+                recordedContent.contentType()));
+        blobBuilder.expires(firstNonNull(mpuRequest.expires(),
+                recordedContent.expires()));
+        blobBuilder.storageClass(mpuRequest.storageClass() != null ?
+                mpuRequest.storageClass() : recorded.storageClass());
         // The assembled object rests under what the upload was created
-        // under, which the stub has carried since; this request's carrier
-        // names only the bucket and key.  The completion must present the
-        // create-time customer key again, as every part did.
-        var encryption = uploadEncryption(mpu);
+        // under, which the stub has carried since.  The completion must
+        // present the create-time customer key again, as every part did.
+        var encryption = uploadEncryption(upload);
         enforceUploadCustomerKey(encryption, request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
         blobBuilder.encryption(encryption);
@@ -3446,13 +3557,13 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // write.  Set by key afterwards it would land on whatever another
         // write had published there since.
         var result = putBlob(mpu.containerName(), blobBuilder.build(),
-                SdkRequests.aclOrPrivate(mpuRequest.acl()),
+                mpuRequest.acl() != null ? mpuRequest.acl() : upload.acl(),
                 request.ifNoneMatch(), partPaths.build(),
                 /*partOf=*/ null);
 
         // Remove every uploaded part, not just the ones referenced by the
         // manifest, so parts excluded from the final object do not leak.
-        for (var part : listMultipartUpload(mpu)) {
+        for (var part : uploadedParts(mpu)) {
             removeBlobInternal(mpu.containerName(), multipartPartName(mpu.id(), mpu.blobName(), part.partNumber()));
         }
         removeBlobInternal(mpu.containerName(),
@@ -3472,8 +3583,11 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     @Override
     public final UploadPartResponse uploadMultipartPart(MultipartUpload mpu, UploadPartRequest request, InputStream is) {
         // Judge the part's key against the upload's before taking the
-        // bytes, the way the create-time request was judged.
-        var encryption = uploadEncryption(mpu);
+        // bytes, the way the create-time request was judged; and refuse an
+        // upload that is not open before taking them at all.  publish judges
+        // that again as the part lands, against a completion or an abort
+        // that ends the upload in between.
+        var encryption = uploadEncryption(openUpload(mpu));
         enforceUploadCustomerKey(encryption, request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
         var partName = multipartPartName(mpu.id(), mpu.blobName(), request.partNumber());
@@ -3508,6 +3622,14 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
     @Override
     public final List<Part> listMultipartUpload(MultipartUpload mpu) {
+        if (!isOpenUpload(mpu)) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
+        return uploadedParts(mpu);
+    }
+
+    /** The parts an upload has, open or not. */
+    private List<Part> uploadedParts(MultipartUpload mpu) {
         var parts = ImmutableList.<Part>builder();
         var partPrefix = multipartPrefix(mpu.id(), mpu.blobName());
         var options = ListObjectsV2Request.builder()

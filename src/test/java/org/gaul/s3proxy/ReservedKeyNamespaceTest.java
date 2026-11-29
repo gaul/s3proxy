@@ -47,13 +47,14 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.utils.AttributeMap;
 
 /**
- * S3Proxy keeps two name prefixes for itself on the stub backends: the store's
- * multipart parts ({@code .mpus-}) and the handler's stub carrying the
- * metadata, checksum and ACL that CompleteMultipartUpload gives the finished
- * object ({@code .s3proxy-mpu-stub-}).  Both are hidden from list(), and upload
- * ids are not secret -- ListMultipartUploads hands them out -- so a client able
- * to write either name decides what another client's in-flight upload
- * publishes, and leaves objects the bucket's owner can neither see nor delete.
+ * S3Proxy keeps name prefixes for itself on the stub backends: the store's
+ * multipart stubs and parts ({@code .s3proxy-mpus/}, and {@code .mpus-} before
+ * it) and the stub the handler once wrote to carry the metadata, checksum and
+ * ACL that CompleteMultipartUpload gives the finished object
+ * ({@code .s3proxy-mpu-stub-}).  All are hidden from list(), and upload ids
+ * are not secret -- ListMultipartUploads hands them out -- so a client able to
+ * write any of them decides what another client's in-flight upload publishes,
+ * or leaves objects the bucket's owner can neither see nor delete.
  */
 public final class ReservedKeyNamespaceTest {
     private static final String MULTIPART_PREFIX = ".mpus-";
