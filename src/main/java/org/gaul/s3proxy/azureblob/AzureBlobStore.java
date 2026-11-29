@@ -3304,6 +3304,12 @@ public final class AzureBlobStore implements BlobStore {
      * a versioned store every version of it, since {@link #deleteStub}
      * clears those too.  Nor is the stub of another key's upload the
      * request's to delete.
+     *
+     * <p>A stub's name spells the key and the upload ID it was written
+     * for, and no client may write under the stub prefix, so a blob there
+     * is this request's upload and is deleted without being read first: a
+     * missing one answers 404.  Only a long key's stub, named by its upload
+     * ID alone, is read to see whose it is.
      */
     @Override
     public AbortMultipartUploadResponse abortMultipartUpload(
@@ -3311,12 +3317,15 @@ public final class AzureBlobStore implements BlobStore {
         // Delete the stub blob to remove the upload from listMultipartUploads
         // Note: Uncommitted blocks are automatically removed by Azure after 7 days
         String uploadId = mpu.id();
+        BlobClient stub = stubClient(mpu);
         try {
-            if (findStub(mpu) == null) {
+            if (!UploadNames.namesKey(uploadId, mpu.blobName()) ||
+                    (stub.getBlobName().startsWith(LONG_UPLOADS_PREFIX) &&
+                            findStub(mpu) == null)) {
                 throw S3Exceptions.noSuchKey(mpu.containerName(), uploadId,
                         "Multipart upload not found: " + uploadId);
             }
-            deleteStub(stubClient(mpu));
+            deleteStub(stub);
         } catch (BlobStorageException bse) {
             if (bse.getStatusCode() == 404) {
                 throw S3Exceptions.noSuchKey(mpu.containerName(), uploadId,

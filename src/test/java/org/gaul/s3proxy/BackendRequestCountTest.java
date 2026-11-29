@@ -112,8 +112,8 @@ public final class BackendRequestCountTest {
                     // completion reuses, commits the blocks and deletes the
                     // stub.
                     Map.entry("CompleteMultipartUpload", 4),
-                    // Reads the stub, then deletes it.
-                    Map.entry("AbortMultipartUpload", 2)),
+                    // Deletes the stub.
+                    Map.entry("AbortMultipartUpload", 1)),
             "s3proxy-azurite-versioning", Map.ofEntries(
                     Map.entry("HeadBucket", 1),
                     Map.entry("PutObject", 1),
@@ -135,7 +135,7 @@ public final class BackendRequestCountTest {
                     // As without versioning, then lists the stub's versions
                     // and deletes them.
                     Map.entry("CompleteMultipartUpload", 6),
-                    Map.entry("AbortMultipartUpload", 4)),
+                    Map.entry("AbortMultipartUpload", 3)),
             // An operation that must know whether the bucket versions or
             // has uniform access reads both, which GCS caches for a few
             // seconds; the test forgets them before each operation, so the
