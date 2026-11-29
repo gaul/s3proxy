@@ -2964,14 +2964,9 @@ public final class AzureBlobStore implements BlobStore {
                 request.ssekmsKeyId(), request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
         String container = request.bucket();
+        // A missing container is reported by the stub's upload rather than
+        // asked after first, which would cost a request of its own.
         var containerClient = blobServiceClient.getBlobContainerClient(container);
-        try {
-            if (!containerClient.exists()) {
-                throw S3Exceptions.noSuchBucket(container, "");
-            }
-        } catch (BlobStorageException bse) {
-            throw translate(bse, container, /*key=*/ null);
-        }
 
         var userMetadata = withoutReservedMetadata(request.metadata());
         for (var key : userMetadata.keySet()) {
@@ -3012,7 +3007,11 @@ public final class AzureBlobStore implements BlobStore {
         // The destination rides along with the stub rather than following in a
         // setTags call, so a failure cannot leave a stub whose destination is
         // unknown -- one that listMultipartUploads skips and no abort reaches.
-        stubBlobClient.uploadWithResponse(uploadOptions, null, null);
+        try {
+            stubBlobClient.uploadWithResponse(uploadOptions, null, null);
+        } catch (BlobStorageException bse) {
+            throw translate(bse, container, /*key=*/ null);
+        }
 
         return new MultipartUpload(uploadId, request);
     }

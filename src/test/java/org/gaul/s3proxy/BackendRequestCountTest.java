@@ -102,9 +102,8 @@ public final class BackendRequestCountTest {
                     Map.entry("DeleteObject", 1),
                     // One batch.
                     Map.entry("DeleteObjects", 1),
-                    // Asks whether the container exists, then writes the
-                    // upload's stub.
-                    Map.entry("CreateMultipartUpload", 2),
+                    // Writes the upload's stub.
+                    Map.entry("CreateMultipartUpload", 1),
                     // Reads the stub, then stages the block.
                     Map.entry("UploadPart", 2),
                     // Reads the stub, then the block list.
@@ -130,7 +129,7 @@ public final class BackendRequestCountTest {
                     Map.entry("DeleteObject", 1),
                     // Writes a delete marker for each key; no batch.
                     Map.entry("DeleteObjects", 2),
-                    Map.entry("CreateMultipartUpload", 2),
+                    Map.entry("CreateMultipartUpload", 1),
                     Map.entry("UploadPart", 2),
                     Map.entry("ListParts", 2),
                     // As without versioning, then lists the stub's versions
