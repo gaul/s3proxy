@@ -462,6 +462,11 @@ public abstract class ForwardingBlobStore extends ForwardingObject
         return delegate().holdMultipartParts(uploadId);
     }
 
+    // listMultipartUploadForCompletion and completeListedMultipartUpload are
+    // not forwarded either: a listing taken through this wrapper is in its
+    // terms, and the store beneath would complete from it as from its own.
+    // Their defaults list and complete through the methods here.
+
     @Override
     public List<Part> listMultipartUpload(MultipartUpload mpu) {
         return delegate().listMultipartUpload(mpu);

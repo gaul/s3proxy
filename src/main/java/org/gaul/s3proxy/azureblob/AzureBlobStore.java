@@ -78,7 +78,7 @@ import com.azure.storage.blob.models.BlobProperties;
 import com.azure.storage.blob.models.BlobRange;
 import com.azure.storage.blob.models.BlobRequestConditions;
 import com.azure.storage.blob.models.BlobStorageException;
-import com.azure.storage.blob.models.BlockList;
+import com.azure.storage.blob.models.Block;
 import com.azure.storage.blob.models.BlockListType;
 import com.azure.storage.blob.models.DownloadRetryOptions;
 import com.azure.storage.blob.models.ListBlobContainersOptions;
@@ -117,6 +117,7 @@ import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.UploadNames;
+import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -3295,6 +3296,28 @@ public final class AzureBlobStore implements BlobStore {
             CompleteMultipartUploadRequest request) {
         refuseUploadCustomerKey(request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
+        return complete(mpu, request, readUpload(mpu));
+    }
+
+    /**
+     * Completes from the stub and the blocks the frontend's listing read
+     * for this upload, which are what completing reads: reading them again
+     * cost two requests of the four.
+     */
+    @Override
+    public CompleteMultipartUploadResponse completeListedMultipartUpload(
+            MultipartUpload mpu, CompleteMultipartUploadRequest request,
+            MultipartListing listing) {
+        if (!(listing instanceof StagedUpload staged) || !staged.isOf(mpu)) {
+            return completeMultipartUpload(mpu, request);
+        }
+        refuseUploadCustomerKey(request.sseCustomerAlgorithm(),
+                request.sseCustomerKey(), request.sseCustomerKeyMD5());
+        return complete(mpu, request, staged);
+    }
+
+    private CompleteMultipartUploadResponse complete(MultipartUpload mpu,
+            CompleteMultipartUploadRequest request, StagedUpload staged) {
         List<CompletedPart> parts = request.multipartUpload() == null ?
                 List.of() : request.multipartUpload().parts();
         String nonce = mpu.id();
@@ -3302,12 +3325,7 @@ public final class AzureBlobStore implements BlobStore {
         var containerClient = blobServiceClient.getBlobContainerClient(mpu.containerName());
         var stubBlobClient = stubClient(mpu);
 
-        // an upload of another key, which this request does not name, has
-        // a stub of another name
-        BlobProperties stubProperties = findStub(mpu);
-        if (stubProperties == null) {
-            throw S3Exceptions.noSuchUpload(nonce);
-        }
+        BlobProperties stubProperties = staged.stub();
         var stubMetadata = stubProperties.getMetadata();
         String targetBlobName = mpu.blobName();
 
@@ -3338,21 +3356,7 @@ public final class AzureBlobStore implements BlobStore {
                 .getBlobClient(targetBlobName)
                 .getBlockBlobClient();
 
-        var blockMap = new java.util.HashMap<String, Long>();
-        try {
-            for (var block : client.listBlocks(BlockListType.UNCOMMITTED)
-                    .getUncommittedBlocks()) {
-                blockMap.put(block.getName(), block.getSizeLong());
-            }
-        } catch (BlobStorageException bse) {
-            // No part has been staged and no object holds the key, so Azure
-            // has no blob to list blocks of: every part named is missing,
-            // which the loop below reports as InvalidPart.  Passed on, the
-            // 404 was a 500.
-            if (!BlobErrorCode.BLOB_NOT_FOUND.equals(bse.getErrorCode())) {
-                throw translate(bse, mpu.containerName(), targetBlobName);
-            }
-        }
+        var blockMap = staged.blocks();
 
         var blockIds = ImmutableList.<String>builder();
 
@@ -3693,41 +3697,75 @@ public final class AzureBlobStore implements BlobStore {
 
     @Override
     public List<Part> listMultipartUpload(MultipartUpload mpu) {
+        return readUpload(mpu).parts();
+    }
+
+    @Override
+    public MultipartListing listMultipartUploadForCompletion(
+            MultipartUpload mpu) {
+        return readUpload(mpu);
+    }
+
+    /**
+     * An upload as listing it reads it: its stub, whose properties the
+     * finished blob takes, and the blocks staged for the key, by encoded ID
+     * with their sizes, from which its parts are read.  Completing needs
+     * both, and {@link #completeListedMultipartUpload} completes from them.
+     */
+    private record StagedUpload(String uploadId, String container,
+            String key, BlobProperties stub, Map<String, Long> blocks,
+            List<Part> parts) implements MultipartListing {
+        boolean isOf(MultipartUpload mpu) {
+            return uploadId.equals(mpu.id()) &&
+                    container.equals(mpu.containerName()) &&
+                    key.equals(mpu.blobName());
+        }
+    }
+
+    private StagedUpload readUpload(MultipartUpload mpu) {
         String nonce = mpu.id();
         // An upload that is not there is NoSuchUpload, here as on every
         // other multipart request; NoSuchKey says the object is missing,
         // which a ListParts never asked about.  No stub at all, or an
-        // upload begun for another key.
-        if (findStub(mpu) == null) {
+        // upload begun for another key, which this request does not name.
+        BlobProperties stub = findStub(mpu);
+        if (stub == null) {
             throw S3Exceptions.noSuchUpload(nonce);
         }
-        var containerClient = blobServiceClient.getBlobContainerClient(
-                mpu.containerName());
         String targetBlobName = mpu.blobName();
-
-        var client = containerClient
+        var client = blobServiceClient
+                .getBlobContainerClient(mpu.containerName())
                 .getBlobClient(targetBlobName)
                 .getBlockBlobClient();
 
-        BlockList blockList;
+        // Only the uncommitted blocks are parts: the committed ones are the
+        // object the key already holds, which may have many.
+        List<Block> staged;
         try {
-            blockList = client.listBlocks(BlockListType.ALL);
+            staged = client.listBlocks(BlockListType.UNCOMMITTED)
+                    .getUncommittedBlocks();
         } catch (BlobStorageException bse) {
-            if (bse.getStatusCode() == 404) {
-                return List.of();
+            // No part has been staged and no object holds the key, so Azure
+            // has no blob to list blocks of: there are no parts, and every
+            // one a completion names is missing, which it reports as
+            // InvalidPart.  Passed on, the 404 was a 500.
+            if (!BlobErrorCode.BLOB_NOT_FOUND.equals(bse.getErrorCode())) {
+                throw translate(bse, mpu.containerName(), targetBlobName);
             }
-            throw translate(bse, mpu.containerName(), targetBlobName);
+            staged = List.of();
         }
 
+        var blocks = new java.util.HashMap<String, Long>();
         // by part number, since a part may be listed under both forms of
-        // block ID; see completeMultipartUpload
+        // block ID; see complete
         var parts = new java.util.TreeMap<Integer, Part>();
 
         String noncePrefix = nonce + ":";
         String emptyPrefix = nonce + EMPTY_PART_SEPARATOR;
 
-        for (var properties : blockList.getUncommittedBlocks()) {
+        for (var properties : staged) {
             String encodedBlockId = properties.getName();
+            blocks.put(encodedBlockId, properties.getSizeLong());
             String blockId;
             try {
                 blockId = new String(Base64.getDecoder().decode(encodedBlockId),
@@ -3763,7 +3801,8 @@ public final class AzureBlobStore implements BlobStore {
         // the block ids carry the part number zero-padded, but they are
         // listed under their base64 spelling, whose alphabet does not sort
         // in the order of the bytes it stands for
-        return ImmutableList.copyOf(parts.values());
+        return new StagedUpload(nonce, mpu.containerName(), targetBlobName,
+                stub, Map.copyOf(blocks), ImmutableList.copyOf(parts.values()));
     }
 
     @Override

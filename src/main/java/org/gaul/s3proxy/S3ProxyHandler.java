@@ -112,6 +112,7 @@ import org.gaul.s3proxy.blobstore.ReservedNames;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
+import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.gaul.s3proxy.checksum.BodyLimitInputStream;
 import org.gaul.s3proxy.checksum.ChecksumValidatingInputStream;
@@ -7377,6 +7378,20 @@ public class S3ProxyHandler {
         }
     }
 
+    /**
+     * Completes an upload, handing the store the listing its parts were
+     * judged by when there is one.
+     */
+    private static CompleteMultipartUploadResponse complete(
+            BlobStore blobStore, MultipartUpload mpu,
+            software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest
+                    request,
+            @Nullable MultipartListing listing) {
+        return listing == null ?
+                blobStore.completeMultipartUpload(mpu, request) :
+                blobStore.completeListedMultipartUpload(mpu, request, listing);
+    }
+
     /** Completes an upload whose parts the caller holds as they are. */
     private void completeHeldMultipartUpload(HttpServletRequest request,
             HttpServletResponse response, final BlobStore blobStore,
@@ -7388,6 +7403,9 @@ public class S3ProxyHandler {
             @Nullable String stubName) throws IOException {
         final List<CompletedPart> parts = new ArrayList<>();
         var listedPartSizes = new HashMap<Integer, Long>();
+        // What the parts were judged by, handed on to the store, which may
+        // complete from what it read for it rather than read it again.
+        MultipartListing listing = null;
         boolean storeJudgesParts = blobStore.judgesCompletionParts();
         if (storeJudgesParts) {
             // The store lists the parts itself to complete the upload, and
@@ -7415,11 +7433,11 @@ public class S3ProxyHandler {
                 blobStoreType.equals("google-cloud-storage")) {
             Map<Integer, Part> partsByListing;
             try {
-                partsByListing =
-                    blobStore.listMultipartUpload(mpu).stream().collect(
-                            Collectors.toMap(
-                                    part -> part.partNumber(),
-                                    part -> part));
+                listing = blobStore.listMultipartUploadForCompletion(mpu);
+                partsByListing = listing.parts().stream().collect(
+                        Collectors.toMap(
+                                part -> part.partNumber(),
+                                part -> part));
             } catch (NoSuchKeyException | NoSuchUploadException e) {
                 // these backends recognize an upload id they never minted
                 if (respondAlreadyCompleted(request, response, blobStore,
@@ -7462,11 +7480,11 @@ public class S3ProxyHandler {
                 }
             }
         } else {
-            var partsByListing =
-                blobStore.listMultipartUpload(mpu).stream().collect(
-                        Collectors.toMap(
-                                part -> part.partNumber(),
-                                part -> part));
+            listing = blobStore.listMultipartUploadForCompletion(mpu);
+            var partsByListing = listing.parts().stream().collect(
+                    Collectors.toMap(
+                            part -> part.partNumber(),
+                            part -> part));
             if (partsByListing.isEmpty()) {
                 if (respondAlreadyCompleted(request, response, blobStore,
                         containerName, blobName, cmu)) {
@@ -7679,11 +7697,12 @@ public class S3ProxyHandler {
         // completion naming the wrong ones is refused, and the checksum it
         // answers with is a response header.
         final String completedStubName = stubName;
+        final MultipartListing completeListing = listing;
         CompleteMultipartUploadResponse syncResult = null;
         if (completeIfMatch != null || completeIfNoneMatch != null ||
                 blobStore.supportsVersioning() || storeJudgesParts) {
-            syncResult = blobStore.completeMultipartUpload(completeMpu,
-                    sdkComplete);
+            syncResult = complete(blobStore, completeMpu, sdkComplete,
+                    completeListing);
             if (Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType)) {
                 removeMultipartStub(blobStore, containerName,
                         requireNonNull(completedStubName));
@@ -7741,8 +7760,8 @@ public class S3ProxyHandler {
                 @Override
                 public void run() {
                     try {
-                        result.set(blobStore.completeMultipartUpload(
-                                completeMpu, sdkComplete));
+                        result.set(complete(blobStore, completeMpu,
+                                sdkComplete, completeListing));
                         // In here, so that a failure to remove the stub is
                         // reported like any other: thrown after the prolog
                         // is out it would truncate the response instead.

@@ -28,6 +28,7 @@ import java.util.concurrent.Future;
 
 import com.google.common.collect.ImmutableList;
 
+import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.LoggerFactory;
@@ -1143,6 +1144,40 @@ public interface BlobStore extends AutoCloseable {
      * name, so such a store sorts before answering.
      */
     List<Part> listMultipartUpload(MultipartUpload mpu);
+
+    /**
+     * Lists the parts of an upload about to be completed, as {@link
+     * #listMultipartUpload} does.  A store whose completion reads more of the
+     * upload than its parts may read that here as well, in the requests that
+     * list the parts, and answer it in a listing of its own for {@link
+     * #completeListedMultipartUpload} to complete from.
+     *
+     * <p>Not forwarded by {@link ForwardingBlobStore}: a wrapper's listing is
+     * in its own terms -- the names it gave the upload, the part sizes its
+     * client sees -- and the store beneath would complete from it as from one
+     * of its own.  A wrapper lists through its own {@link
+     * #listMultipartUpload}.
+     */
+    default MultipartListing listMultipartUploadForCompletion(
+            MultipartUpload mpu) {
+        return MultipartListing.of(listMultipartUpload(mpu));
+    }
+
+    /**
+     * Completes an upload as {@link #completeMultipartUpload} does, given
+     * the listing {@link #listMultipartUploadForCompletion} answered for it
+     * a moment before.  A store that recognizes the listing as one of its own
+     * for this upload may complete from what it holds rather than read the
+     * upload again; a part uploaded again in between is then judged by what
+     * the listing saw, as it already was by the caller, who listed it to
+     * judge the completion.  Not forwarded by {@link ForwardingBlobStore},
+     * for the reason the listing is not.
+     */
+    default CompleteMultipartUploadResponse completeListedMultipartUpload(
+            MultipartUpload mpu, CompleteMultipartUploadRequest request,
+            MultipartListing listing) {
+        return completeMultipartUpload(mpu, request);
+    }
 
     /**
      * Reads back one uploaded part of an upload still in progress, as the
