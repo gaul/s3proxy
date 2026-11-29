@@ -172,11 +172,12 @@ public final class MpuChecksums {
 
     /**
      * Compute each referenced part's true checksum by re-reading the hidden
-     * part blobs that MULTIPART_REQUIRES_STUB backends keep, so the result
-     * matches the uploaded content rather than the per-part values the
-     * completion request asserts.  S3 holds a part to the value asserted for
-     * it as it does to the ETag, so one that is not the part's own is 400
-     * InvalidPart, unless the store keeps other bytes than the client sent.
+     * part blobs of a store that {@link BlobStore#readsMultipartParts}, so
+     * the result matches the uploaded content rather than the per-part
+     * values the completion request asserts.  S3 holds a part to the value
+     * asserted for it as it does to the ETag, so one that is not the part's
+     * own is 400 InvalidPart, unless the store keeps other bytes than the
+     * client sent.
      * The length comes back too, since combining CRCs into a full-object
      * checksum needs it.  The parts are read through the upload, as they
      * were written, so that every middleware in between finds them where it

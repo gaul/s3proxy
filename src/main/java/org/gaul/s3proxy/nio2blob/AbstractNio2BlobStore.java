@@ -3752,6 +3752,11 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     }
 
     @Override
+    public final boolean readsMultipartParts() {
+        return true;
+    }
+
+    @Override
     public final ResponseInputStream<GetObjectResponse> getMultipartPart(
             MultipartUpload mpu, int partNumber) {
         return getBlob(mpu.containerName(), multipartPartName(mpu.id(),

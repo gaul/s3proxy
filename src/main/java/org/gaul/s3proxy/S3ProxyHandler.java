@@ -3374,11 +3374,8 @@ public class S3ProxyHandler {
 
         // A multipart stub an earlier S3Proxy left behind is hidden from
         // ListObjects, so it has to be hidden here too: a client that
-        // empties a bucket by listing it and
-        // deleting what it finds would otherwise be handed a key it is not
-        // allowed to name.
-        boolean filterStub = Quirks.MULTIPART_REQUIRES_STUB.contains(
-                getBlobStoreType(blobStore));
+        // empties a bucket by listing it and deleting what it finds would
+        // otherwise be handed a key it is not allowed to name.
 
         // The service interleaves Version and DeleteMarker elements in one
         // ordered document, but the SDK models them as two lists, each still
@@ -3387,12 +3384,12 @@ public class S3ProxyHandler {
         // for a non-latest version and marker of the same key stamped at the
         // same instant.
         var versionEntries = page.versions().stream()
-                .filter(version -> !filterStub || !version.key().startsWith(
+                .filter(version -> !version.key().startsWith(
                         MULTIPART_STUB_PREFIX))
                 .map(VersionEntry::of)
                 .toList();
         var markerEntries = page.deleteMarkers().stream()
-                .filter(marker -> !filterStub || !marker.key().startsWith(
+                .filter(marker -> !marker.key().startsWith(
                         MULTIPART_STUB_PREFIX))
                 .map(VersionEntry::of)
                 .toList();
@@ -3790,7 +3787,6 @@ public class S3ProxyHandler {
     private void handleBlobList(HttpServletRequest request,
             HttpServletResponse response, BlobStore blobStore,
             String containerName) throws IOException {
-        String blobStoreType = getBlobStoreType(blobStore);
         String encodingType = request.getParameter("encoding-type");
         String delimiter = request.getParameter("delimiter");
         String prefix = request.getParameter("prefix");
@@ -3894,12 +3890,14 @@ public class S3ProxyHandler {
             checkMarkerEncodable(encodingType, nextToken);
         }
 
-        boolean filterStub = Quirks.MULTIPART_REQUIRES_STUB.contains(
-                blobStoreType);
+        // An earlier S3Proxy kept the record of an upload beside the
+        // objects, under a name no client may use; one left behind by an
+        // upload nobody finished is not listed.  Only the nio2 stores were
+        // given one, but a name refused everywhere is hidden everywhere,
+        // whatever store, or middleware renaming keys, sits beneath.
         int filteredCount = prefixList.size();
         for (S3Object object : contents) {
-            if (!filterStub ||
-                    !object.key().startsWith(MULTIPART_STUB_PREFIX)) {
+            if (!object.key().startsWith(MULTIPART_STUB_PREFIX)) {
                 filteredCount++;
             }
         }
@@ -3986,8 +3984,7 @@ public class S3ProxyHandler {
             }
 
             for (S3Object object : contents) {
-                if (filterStub && object.key().startsWith(
-                        MULTIPART_STUB_PREFIX)) {
+                if (object.key().startsWith(MULTIPART_STUB_PREFIX)) {
                     continue;
                 }
 
@@ -7032,11 +7029,10 @@ public class S3ProxyHandler {
         // to nothing, so the header is refused there rather than accepted
         // unverified.
         String blobStoreType = getBlobStoreType(blobStore);
-        boolean requiresStub = Quirks.MULTIPART_REQUIRES_STUB.contains(
-                blobStoreType);
+        boolean readsParts = blobStore.readsMultipartParts();
         FlexChecksum headerAlgorithm = MpuChecksums.headerAlgorithm(request);
         if (headerAlgorithm != null &&
-                !(requiresStub && blobStore.keepsMultipartPartContent()) &&
+                !(readsParts && blobStore.keepsMultipartPartContent()) &&
                 !blobStore.judgesCompletionChecksum()) {
             throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
                     "This storage backend cannot verify " +
@@ -7073,7 +7069,7 @@ public class S3ProxyHandler {
         try {
             completeHeldMultipartUpload(request, response, blobStore,
                     containerName, blobName, uploadId, cmu, mpu,
-                    blobStoreType, requiresStub, headerAlgorithm);
+                    blobStoreType, readsParts, headerAlgorithm);
         } finally {
             hold.close();
         }
@@ -7109,7 +7105,7 @@ public class S3ProxyHandler {
             HttpServletResponse response, final BlobStore blobStore,
             String containerName, String blobName, String uploadId,
             CompleteMultipartUploadRequest cmu, final MultipartUpload mpu,
-            String blobStoreType, boolean requiresStub,
+            String blobStoreType, boolean readsParts,
             @Nullable FlexChecksum headerAlgorithm) throws IOException {
         final List<CompletedPart> parts = new ArrayList<>();
         var listedPartSizes = new HashMap<Integer, Long>();
@@ -7316,9 +7312,9 @@ public class S3ProxyHandler {
         if (mpuAlgorithm != null && !storeJudgesParts) {
             // S3 computes the checksum from the values recorded when the
             // parts were uploaded, and holds the ones the completion request
-            // asserts to them.  Stub backends store parts as hidden blobs, so
-            // recover the true per-part checksums from the part content;
-            // other backends fall back to the asserted values and to the
+            // asserts to them.  Where the store reads its parts back, recover
+            // the true per-part checksums from the part content; other
+            // backends fall back to the asserted values and to the
             // part sizes the backend reports, and a header is only taken
             // where the store judges it too.
             boolean fullObject = MpuChecksums.fullObjectUpload(
@@ -7331,7 +7327,7 @@ public class S3ProxyHandler {
                 MpuChecksums.requirePartChecksums(cmu, mpuAlgorithm);
             }
             Map<Integer, MpuChecksums.PartChecksum> partChecksums =
-                    requiresStub ?
+                    readsParts ?
                     MpuChecksums.hashPartContents(blobStore, mpu,
                             mpuAlgorithm, cmu) :
                     null;
@@ -7339,11 +7335,12 @@ public class S3ProxyHandler {
                     partChecksums, listedPartSizes, fullObject);
         }
 
-        // Persist the composite checksum onto the final object for stub
-        // backends, which add the metadata of the MultipartUpload passed to
-        // completeMultipartUpload to what the upload was created with.
+        // Persist a composite made from the parts' content onto the final
+        // object: the stores that read their parts back add the metadata of
+        // the MultipartUpload passed to completeMultipartUpload to what the
+        // upload was created with.
         final MultipartUpload completeMpu = mpuChecksum != null &&
-                requiresStub ?
+                readsParts ?
                 new MultipartUpload(uploadId, mpu.request().toBuilder()
                         .metadata(Map.of(mpuChecksum.algorithm().metadataKey(),
                                 mpuChecksum.value()))

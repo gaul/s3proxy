@@ -161,7 +161,7 @@ public final class ReadOnlyBlobStoreTest {
                 "keepsMultipartPartContent", "keepsVersions", "list",
                 "listMultipartUpload",
                 "listMultipartUploads", "listV1", "listVersions",
-                "multipartChecksumType",
+                "multipartChecksumType", "readsMultipartParts",
                 "supportsBucketAccessControls",
                 "supportsBucketEncryption", "supportsCopyMultipartPart",
                 "supportsObjectLock",

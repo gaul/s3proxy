@@ -457,6 +457,11 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     }
 
     @Override
+    public boolean readsMultipartParts() {
+        return delegate().readsMultipartParts();
+    }
+
+    @Override
     public boolean judgesCompletionChecksum() {
         return delegate().judgesCompletionChecksum();
     }

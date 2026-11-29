@@ -1125,6 +1125,17 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * Whether {@link #getMultipartPart} reads back the parts of an upload in
+     * progress, because the store keeps each as an object of its own until
+     * completion.  The frontend then holds a completion's checksums to what
+     * the parts hold rather than to the values the request asserts, and
+     * hands the store the composite it made of them to record on the object.
+     */
+    default boolean readsMultipartParts() {
+        return false;
+    }
+
+    /**
      * Whether {@link #completeMultipartUpload} holds the finished object to
      * the checksum the request carries, from part checksums it recorded
      * itself.  S3Proxy cannot vouch for that checksum on a store that keeps

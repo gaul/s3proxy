@@ -77,7 +77,7 @@ public final class ReservedKeyNamespaceTest {
         // that keeps its multipart state elsewhere has no such namespace to
         // defend, and so refuses nothing written to one.
         provider = TestUtils.testBlobStoreProvider();
-        assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(provider));
+        assumeTrue(Quirks.NIO2_BACKENDS.contains(provider));
 
         TestUtils.S3ProxyLaunchInfo info = TestUtils.startS3Proxy(
                 System.getProperty("s3proxy.test.conf", "s3proxy.conf"));

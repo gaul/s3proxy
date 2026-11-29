@@ -716,9 +716,9 @@ public final class AwsSdkTest {
         assertThat(completeResponse.checksumSHA256()).isEqualTo(
                 compositeChecksum);
 
-        // only MULTIPART_REQUIRES_STUB backends persist the composite for
-        // later HeadObject requests
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType) &&
+        // only the stores that read their parts back persist the composite
+        // for later HeadObject requests
+        if (blobStore.readsMultipartParts() &&
                 !Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
             HeadObjectResponse headResponse = client.headObject(
                     b -> b.bucket(containerName).key(key)
@@ -733,7 +733,7 @@ public final class AwsSdkTest {
         // A full-object checksum describes the assembled object, so it is
         // the CRC the same bytes would have hashed to in one PutObject --
         // and unlike a composite it carries no "-<partCount>" suffix.
-        assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType));
+        assumeTrue(blobStore.readsMultipartParts());
         // the full-object marker rides on the stub, whose metadata must
         // survive until completion
         assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
@@ -839,8 +839,8 @@ public final class AwsSdkTest {
                         .build())
                 .build();
 
-        boolean verifies = Quirks.MULTIPART_REQUIRES_STUB.contains(
-                blobStoreType) || blobStoreType.equals("aws-s3");
+        boolean verifies = blobStore.readsMultipartParts() ||
+                blobStoreType.equals("aws-s3");
         if (!verifies) {
             try {
                 client.completeMultipartUpload(b -> b
@@ -884,7 +884,7 @@ public final class AwsSdkTest {
         // S3 does not ask a full-object completion for the parts' checksums,
         // so the value asserted for the object has to be held against the
         // parts' content when the request names none -- not go uncompared.
-        assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType));
+        assumeTrue(blobStore.readsMultipartParts());
         assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
 
         var key = "testMultipartUploadFullObjectChecksumWithoutPartChecksums";
@@ -2491,7 +2491,7 @@ public final class AwsSdkTest {
     @Test
     public void testMultipartUploadWrongPartChecksum() throws Exception {
         // the backends whose parts S3Proxy reads back to compare
-        assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType));
+        assumeTrue(blobStore.readsMultipartParts());
         String key = "multipart-upload-wrong-checksum";
         String uploadId = client.createMultipartUpload(
                 b -> b.bucket(containerName).key(key)).uploadId();
@@ -2858,11 +2858,10 @@ public final class AwsSdkTest {
     public void testMultipartStubHiddenFromList() throws Exception {
         // An in-progress multipart upload must not expose its internal stub
         // blob via ListObjects, matching S3 semantics where multipart
-        // internals are not visible until the upload completes.  Only
-        // MULTIPART_REQUIRES_STUB backends keep the stub among the bucket's
-        // blobs and hide it from list(); the others keep multipart state
-        // apart from them.
-        assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType));
+        // internals are not visible until the upload completes.  Only the
+        // nio2 backends keep the stub among the bucket's blobs and hide it
+        // from list(); the others keep multipart state apart from them.
+        assumeTrue(blobStore.readsMultipartParts());
         String key = UUID.randomUUID().toString();
         CreateMultipartUploadResponse initResponse =
                 client.createMultipartUpload(
