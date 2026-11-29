@@ -6057,7 +6057,6 @@ public class S3ProxyHandler {
 
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
-        String blobStoreType = getBlobStoreType(blobStore);
 
         // Emulating a condition would mean a HEAD followed by an
         // unconditional write, which answers correctly only while nothing
@@ -6140,15 +6139,16 @@ public class S3ProxyHandler {
             putRequest.contentMD5(Base64.getEncoder().encodeToString(
                     contentMD5.asBytes()));
         }
-        // Offer the value to a store that judges it, so the object never
-        // lands when the body disagrees: the check above rejects the
-        // request, but the write it interrupted may still be finished by a
-        // retry underneath.  Only the header form arrives in time to be
-        // handed on -- a checksum sent as a trailer is not read until the
-        // body it describes has already gone by -- and the metadata copy
-        // is written either way for the read side to answer with.
-        if (checksum != null && checksumValue != null &&
-                Quirks.NATIVE_CHECKSUMS.contains(blobStoreType)) {
+        // Offer the value to the store, so that one which judges it never
+        // lets the object land when the body disagrees: the check above
+        // rejects the request, but the write it interrupted may still be
+        // finished by a retry underneath.  A store that does not judge it
+        // leaves it be, and a wrapper that changes the bytes it describes
+        // drops it.  Only the header form arrives in time to be handed on
+        // -- a checksum sent as a trailer is not read until the body it
+        // describes has already gone by -- and the metadata copy is written
+        // either way for the read side to answer with.
+        if (checksum != null && checksumValue != null) {
             checksum.setOn(putRequest, checksumValue);
         }
 
