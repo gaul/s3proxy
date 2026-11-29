@@ -18,6 +18,11 @@ package org.gaul.s3proxy;
 
 import java.util.Set;
 
+/**
+ * What each backend lacks that the tests observe, by provider name.  The
+ * stores answer for their behaviour themselves, through BlobStore's
+ * capability methods; these sets only tell a test what to expect of one.
+ */
 public final class Quirks {
     /** Blobstores which do not support the Cache-Control header. */
     public static final Set<String> NO_CACHE_CONTROL_SUPPORT = Set.of(

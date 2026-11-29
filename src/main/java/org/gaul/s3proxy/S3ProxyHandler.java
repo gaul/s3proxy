@@ -5150,9 +5150,9 @@ public class S3ProxyHandler {
      * everything.  The AWS SDK's async client probes with partNumber=1, so
      * the single-part case has to keep working.
      *
-     * <p>A backend that mints its own ETags (Quirks.OPAQUE_ETAG) leaves a
-     * multipart object indistinguishable from a single-part one, so there it
-     * still reads back whole.
+     * <p>A backend that mints its own ETags (azureblob,
+     * google-cloud-storage) leaves a multipart object indistinguishable from
+     * a single-part one, so there it still reads back whole.
      *
      * <p>Note this cannot live in UNSUPPORTED_PARAMETERS, which is consulted
      * for every request -- UploadPart and UploadPartCopy use partNumber.

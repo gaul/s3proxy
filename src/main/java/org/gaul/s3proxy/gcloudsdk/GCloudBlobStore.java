@@ -2365,9 +2365,8 @@ public final class GCloudBlobStore implements BlobStore {
                     request.storageClass().name());
         }
 
-        // The access rides on the stub because it is only offered here.  This
-        // backend does not require a stub as far as Quirks is concerned, so
-        // the completion cannot be asked what the caller wanted.
+        // The access rides on the stub because it is only offered here: the
+        // completion cannot be asked what the caller wanted.
         if (request.acl() == ObjectCannedACL.PUBLIC_READ) {
             stubMetadata.put(BLOB_ACCESS_KEY,
                     ObjectCannedACL.PUBLIC_READ.name());
