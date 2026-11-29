@@ -128,6 +128,8 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
@@ -3272,7 +3274,8 @@ public final class AzureBlobStore implements BlobStore {
      * request's to delete.
      */
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         // Delete the stub blob to remove the upload from listMultipartUploads
         // Note: Uncommitted blocks are automatically removed by Azure after 7 days
         String uploadId = mpu.id();
@@ -3289,6 +3292,7 @@ public final class AzureBlobStore implements BlobStore {
             }
             throw bse;
         }
+        return SdkResponses.aborted();
     }
 
     @Override

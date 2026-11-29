@@ -7946,7 +7946,8 @@ public class S3ProxyHandler {
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
         try {
-            blobStore.abortMultipartUpload(mpu);
+            var unused = blobStore.abortMultipartUpload(mpu,
+                    SdkRequests.abortRequest(mpu));
         } catch (NoSuchKeyException | NoSuchUploadException e) {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD, e);
         }

@@ -27,6 +27,7 @@ import org.jspecify.annotations.Nullable;
 import software.amazon.awssdk.awscore.AwsRequest;
 import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
 import software.amazon.awssdk.core.interceptor.ExecutionAttribute;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
@@ -114,6 +115,16 @@ public final class SdkRequests {
         String contentMD5 = request.contentMD5();
         return contentMD5 == null ? null : HashCode.fromBytes(
                 Base64.getDecoder().decode(contentMD5));
+    }
+
+    /** A request to abort {@code mpu} that asks nothing more. */
+    public static AbortMultipartUploadRequest abortRequest(
+            MultipartUpload mpu) {
+        return AbortMultipartUploadRequest.builder()
+                .bucket(mpu.containerName())
+                .key(mpu.blobName())
+                .uploadId(mpu.id())
+                .build();
     }
 
     /** An unconditional completion request asserting {@code parts}. */

@@ -27,6 +27,7 @@ import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.http.AbortableInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
@@ -251,6 +252,11 @@ public final class SdkResponses {
                 .eTag(eTag)
                 .versionId(versionId)
                 .build();
+    }
+
+    /** The answer to an abort, which says nothing beyond its status. */
+    public static AbortMultipartUploadResponse aborted() {
+        return AbortMultipartUploadResponse.builder().build();
     }
 
     /** A response carrying only the completed object's ETag. */

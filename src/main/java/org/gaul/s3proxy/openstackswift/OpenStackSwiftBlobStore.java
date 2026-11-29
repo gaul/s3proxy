@@ -100,6 +100,8 @@ import org.openstack4j.openstack.OSFactory;
 import org.openstack4j.openstack.identity.v3.domain.KeystoneToken;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
@@ -1982,7 +1984,8 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         String container = mpu.containerName();
 
         // The .meta marker exists only while the upload is in progress:
@@ -2007,6 +2010,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             removeBlobInternal(container, object.getName());
         }
         removeBlobInternal(container, mpuMetaKey(mpu.blobName(), mpu.id()));
+        return SdkResponses.aborted();
     }
 
     @Override

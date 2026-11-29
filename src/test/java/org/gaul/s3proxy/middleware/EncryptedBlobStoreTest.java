@@ -314,7 +314,8 @@ public final class EncryptedBlobStoreTest {
             new ByteArrayInputStream(content));
         assertThat(parts).hasSize(1);
         assertThat(parts.get(0).checksumCRC32()).isNull();
-        encrypted.abortMultipartUpload(mpu);
+        encrypted.abortMultipartUpload(mpu,
+                SdkRequests.abortRequest(mpu));
     }
 
     /**
@@ -911,7 +912,8 @@ public final class EncryptedBlobStoreTest {
                 .isInstanceOfSatisfying(AwsServiceException.class,
                     e -> assertThat(e.statusCode()).isEqualTo(412));
         }
-        encryptedBlobStore.abortMultipartUpload(mpu);
+        encryptedBlobStore.abortMultipartUpload(mpu,
+                SdkRequests.abortRequest(mpu));
 
         assertThat(blobStore.blobExists(containerName,
             blobName + Constants.S3_ENC_SUFFIX)).isFalse();
@@ -1350,7 +1352,8 @@ public final class EncryptedBlobStoreTest {
             new ByteArrayInputStream(new byte[1])));
 
         assertThat(encryptedBlobStore.listMultipartUpload(mpu)).isEmpty();
-        encryptedBlobStore.abortMultipartUpload(mpu);
+        encryptedBlobStore.abortMultipartUpload(mpu,
+                SdkRequests.abortRequest(mpu));
         assertThat(blobStore.listMultipartUploads(containerName)).isEmpty();
         assertThat(blobStore.list(containerName).contents())
             .extracting(S3Object::key)
@@ -1484,7 +1487,8 @@ public final class EncryptedBlobStoreTest {
         var completeRequest = SdkRequests.completeRequest(mpu,
             List.of(TestUtils.completedPart(1, uploaded)));
 
-        encryptedBlobStore.abortMultipartUpload(mpu);
+        encryptedBlobStore.abortMultipartUpload(mpu,
+                SdkRequests.abortRequest(mpu));
 
         // The abort removed the in-progress upload: nothing was committed and
         // no encrypted (.s3enc) backend blob was left behind, on either the

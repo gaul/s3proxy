@@ -25,11 +25,14 @@ import java.util.List;
 import java.util.Set;
 
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
@@ -264,8 +267,10 @@ public final class DeleteContainerDefaultTest {
         }
 
         @Override
-        public void abortMultipartUpload(MultipartUpload mpu) {
+        public AbortMultipartUploadResponse abortMultipartUpload(
+                MultipartUpload mpu, AbortMultipartUploadRequest request) {
             aborted.add(mpu);
+            return SdkResponses.aborted();
         }
 
         @Override

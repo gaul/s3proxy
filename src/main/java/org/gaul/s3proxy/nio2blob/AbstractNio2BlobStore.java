@@ -103,6 +103,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
@@ -3439,7 +3441,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     }
 
     @Override
-    public final void abortMultipartUpload(MultipartUpload mpu) {
+    public final AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         // The stub goes first.  A part racing the abort either lands before
         // the parts are listed below, and is removed with them, or finds
         // the stub gone once it has landed and removes itself; see publish.
@@ -3453,6 +3456,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         for (var part : uploadedParts(mpu)) {
             removeBlobInternal(mpu.containerName(), multipartPartName(mpu.id(), mpu.blobName(), part.partNumber()));
         }
+        return SdkResponses.aborted();
     }
 
     @Override

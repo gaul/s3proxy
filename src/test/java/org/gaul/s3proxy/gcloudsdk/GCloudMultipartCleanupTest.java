@@ -37,6 +37,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.junit.jupiter.api.AfterEach;
@@ -95,7 +96,8 @@ public final class GCloudMultipartCleanupTest {
         refusedName = partName(7);
         refusedStatus = 404;
         try (BlobStore blobStore = store()) {
-            blobStore.abortMultipartUpload(upload());
+            blobStore.abortMultipartUpload(upload(),
+                    SdkRequests.abortRequest(upload()));
         }
 
         assertThat(singleDeletes).isEmpty();
@@ -117,7 +119,8 @@ public final class GCloudMultipartCleanupTest {
         refusedStatus = 403;
         try (BlobStore blobStore = store()) {
             assertThatThrownBy(() ->
-                    blobStore.abortMultipartUpload(upload()))
+                    blobStore.abortMultipartUpload(upload(),
+                            SdkRequests.abortRequest(upload())))
                     .isInstanceOfSatisfying(StorageException.class,
                             e -> assertThat(e.getCode()).isEqualTo(403));
         }

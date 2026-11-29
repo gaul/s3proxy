@@ -38,6 +38,8 @@ import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.gaul.s3proxy.checksum.FlexChecksum;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
@@ -171,7 +173,8 @@ final class NullBlobStore extends ForwardingBlobStore {
 
         byte[] array = Longs.toByteArray(length);
 
-        super.abortMultipartUpload(mpu);
+        var unused = super.abortMultipartUpload(mpu,
+                SdkRequests.abortRequest(mpu));
 
         // Re-initiate a single-part upload holding the logical length.
         MultipartUpload mpu2 = super.initiateMultipartUpload(mpu.request());
@@ -194,13 +197,14 @@ final class NullBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         for (Part part : super.listMultipartUpload(mpu)) {
             super.removeBlob(mpu.containerName(), mpu.id() + "-" +
                     part.partNumber());
         }
 
-        super.abortMultipartUpload(mpu);
+        return super.abortMultipartUpload(mpu, request);
     }
 
     @Override

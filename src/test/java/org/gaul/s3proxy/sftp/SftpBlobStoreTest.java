@@ -53,6 +53,7 @@ import org.assertj.core.api.Assertions;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.blobstore.Credentials;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -403,7 +404,8 @@ public final class SftpBlobStoreTest {
 
             var aborted = blobStore.initiateMultipartUpload(create);
             uploadPart(blobStore, aborted);
-            blobStore.abortMultipartUpload(aborted);
+            blobStore.abortMultipartUpload(aborted,
+                    SdkRequests.abortRequest(aborted));
             assertThat(blobStore.listMultipartUploads(bucket)).isEmpty();
         }
     }

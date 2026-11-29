@@ -66,6 +66,8 @@ import org.gaul.s3proxy.crypto.PartPaddings;
 import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
@@ -1231,13 +1233,15 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         // Reconstruct the upload under the encrypted (.s3enc) name, the same
         // transform uploadMultipartPart and completeMultipartUpload apply, so
         // the abort targets the object initiateMultipartUpload created rather
         // than the plaintext key -- otherwise the real upload is left dangling
         // on backends that key uploads by object name.
-        delegate().abortMultipartUpload(filterMultipartUpload(mpu));
+        return delegate().abortMultipartUpload(filterMultipartUpload(mpu),
+                request);
     }
 
     @Override

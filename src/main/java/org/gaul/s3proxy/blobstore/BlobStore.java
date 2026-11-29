@@ -35,6 +35,8 @@ import org.slf4j.LoggerFactory;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
@@ -344,11 +346,13 @@ public interface BlobStore extends AutoCloseable {
     default void deleteContainer(String container) {
         try {
             for (var upload : listMultipartUploads(container)) {
-                abortMultipartUpload(new MultipartUpload(upload.uploadId(),
+                var mpu = new MultipartUpload(upload.uploadId(),
                         CreateMultipartUploadRequest.builder()
                                 .bucket(container)
                                 .key(upload.key())
-                                .build()));
+                                .build());
+                var unused = abortMultipartUpload(mpu,
+                        SdkRequests.abortRequest(mpu));
             }
             if (supportsVersioning() &&
                     getBucketVersioning(container) != null) {
@@ -1026,7 +1030,15 @@ public interface BlobStore extends AutoCloseable {
     MultipartUpload initiateMultipartUpload(
             CreateMultipartUploadRequest request);
 
-    void abortMultipartUpload(MultipartUpload mpu);
+    /**
+     * Aborts a multipart upload, removing the parts uploaded so far.
+     * {@code mpu} names the upload, and wrappers that rename do so through
+     * it, so the request's own bucket, key and upload ID are not consulted;
+     * the request carries what else the client asked, for a store whose
+     * backend takes it.  An upload that is not open throws NoSuchUpload.
+     */
+    AbortMultipartUploadResponse abortMultipartUpload(MultipartUpload mpu,
+            AbortMultipartUploadRequest request);
 
     /**
      * Publishes a multipart upload's assembled object.  The request names

@@ -290,8 +290,10 @@ public final class PrefixBlobStoreTest {
                     .extracting(upload -> upload.key())
                     .containsExactly("pending.bin");
         } finally {
-            prefixBlobStore.abortMultipartUpload(inside);
-            blobStore.abortMultipartUpload(outside);
+            prefixBlobStore.abortMultipartUpload(inside,
+                    SdkRequests.abortRequest(inside));
+            blobStore.abortMultipartUpload(outside,
+                    SdkRequests.abortRequest(outside));
         }
     }
 
@@ -306,7 +308,8 @@ public final class PrefixBlobStoreTest {
             assertThat(uploads).hasSize(1);
             assertThat(uploads.get(0).key()).isEqualTo("pending.bin");
         } finally {
-            prefixBlobStore.abortMultipartUpload(mpu);
+            prefixBlobStore.abortMultipartUpload(mpu,
+                    SdkRequests.abortRequest(mpu));
         }
     }
 
