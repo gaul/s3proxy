@@ -23,7 +23,10 @@ time it starts, so a file mounted at that path is replaced.  To set a property
 that has no environment variable, such as `s3proxy.azureblob.auth`, pass it as
 a Java system property in `S3PROXY_JAVA_OPTS`, which overrides the properties
 file, e.g. `-e S3PROXY_JAVA_OPTS=-Ds3proxy.azureblob.auth=key`.  Separate
-several options with spaces; a value cannot contain one.
+several options with spaces; a value cannot contain one.  Keep credentials out of
+`S3PROXY_JAVA_OPTS`: the Java command line can be read with `ps`, which is why the
+image uses a properties file; give secrets through the environment variables
+and their `_FILE` variants instead.
 
 ## Usage with Kubernetes
 
