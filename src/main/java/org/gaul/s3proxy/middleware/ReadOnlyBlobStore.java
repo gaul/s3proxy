@@ -39,8 +39,12 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsReq
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
@@ -53,6 +57,8 @@ import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldRequest;
@@ -63,6 +69,8 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRetentionRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
@@ -142,6 +150,30 @@ final class ReadOnlyBlobStore extends ForwardingBlobStore {
     @Override
     public PutObjectLegalHoldResponse putObjectLegalHold(
             PutObjectLegalHoldRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
         throw new UnsupportedOperationException("read-only BlobStore");
     }
 

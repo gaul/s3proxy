@@ -134,6 +134,29 @@ done
 check "get-object-tagging" test "$(aws s3api get-object-tagging \
     --bucket "${BUCKET}" --key small --query 'length(TagSet)')" = 0
 
+# Tags, where the store keeps them: the CLI reads the source's and hands
+# them to a copy it makes in parts in x-amz-tagging.  A store that keeps
+# none refuses them, which is not a failure.
+if aws s3api put-object-tagging --bucket "${BUCKET}" --key small \
+        --tagging 'TagSet=[{Key=color,Value=blue}]' > "${WORK}/out" 2>&1; then
+    for size in small large; do
+        check "put-object ${size} with tags" aws s3api put-object \
+            --bucket "${BUCKET}" --key "${size}-tagged" \
+            --body "${WORK}/${size}" --tagging color=blue
+        check "cp copy ${size} keeps tags" aws s3 cp \
+            "${S3}/${size}-tagged" "${S3}/${size}-tagged-copy"
+        check "cp copy ${size} keeps tags: tag set" test "$(aws s3api \
+            get-object-tagging --bucket "${BUCKET}" \
+            --key "${size}-tagged-copy" --query 'TagSet[0].Value' \
+            --output text)" = blue
+    done
+elif grep -q NotImplemented "${WORK}/out"; then
+    echo "skip    tags: the store keeps none"
+else
+    echo "FAILED  put-object-tagging"; cat "${WORK}/out"
+    failures=$((failures + 1))
+fi
+
 check "cp upload from stdin" bash -c \
     "aws s3 cp - '${S3}/stdin' < '${WORK}/small'"
 check "cp download to stdout" bash -c \

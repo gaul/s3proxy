@@ -71,8 +71,12 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsReq
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
@@ -107,8 +111,12 @@ import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -504,6 +512,24 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().putBucketTagging(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().deleteBucketTagging(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
     public PutBucketEncryptionResponse putBucketEncryption(
             PutBucketEncryptionRequest request) {
         if (!this.buckets.containsKey(request.bucket())) {
@@ -698,6 +724,22 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     public GetObjectTaggingResponse getObjectTagging(
             GetObjectTaggingRequest request) {
         return this.delegate().getObjectTagging(request.toBuilder()
+                .bucket(this.getShard(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        return this.delegate().putObjectTagging(request.toBuilder()
+                .bucket(this.getShard(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        return this.delegate().deleteObjectTagging(request.toBuilder()
                 .bucket(this.getShard(request.bucket(), request.key()))
                 .build());
     }

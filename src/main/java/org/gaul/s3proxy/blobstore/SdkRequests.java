@@ -33,7 +33,9 @@ import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
+import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
+import software.amazon.awssdk.utils.http.SdkHttpUtils;
 
 /**
  * Helpers for the SDK request types the {@link BlobStore} SPI consumes.
@@ -116,6 +118,26 @@ public final class SdkRequests {
         String contentMD5 = request.contentMD5();
         return contentMD5 == null ? null : HashCode.fromBytes(
                 Base64.getDecoder().decode(contentMD5));
+    }
+
+    /**
+     * A tag set as x-amz-tagging spells it, a URL query of keys and values,
+     * or null for no tags, which is what leaves a write untagged.
+     */
+    public static @Nullable String taggingHeader(List<Tag> tags) {
+        if (tags.isEmpty()) {
+            return null;
+        }
+        var header = new StringBuilder();
+        for (Tag tag : tags) {
+            if (header.length() > 0) {
+                header.append('&');
+            }
+            header.append(SdkHttpUtils.urlEncode(tag.key()))
+                    .append('=')
+                    .append(SdkHttpUtils.urlEncode(tag.value()));
+        }
+        return header.toString();
     }
 
     /** A request to delete {@code bucket} that asks nothing more. */

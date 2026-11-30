@@ -70,8 +70,12 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsReq
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
@@ -129,6 +133,8 @@ import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectAclRequest;
@@ -140,6 +146,8 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRetentionRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -351,6 +359,31 @@ public final class AwsS3SdkBlobStore implements BlobStore {
             GetBucketTaggingRequest request) {
         try {
             return s3Client.getBucketTagging(request);
+        } catch (S3Exception e) {
+            throw propagate(e, request.bucket(), /*key=*/ null);
+        }
+    }
+
+    @Override
+    public boolean supportsTagging() {
+        return true;
+    }
+
+    @Override
+    public PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        try {
+            return s3Client.putBucketTagging(request);
+        } catch (S3Exception e) {
+            throw propagate(e, request.bucket(), /*key=*/ null);
+        }
+    }
+
+    @Override
+    public DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        try {
+            return s3Client.deleteBucketTagging(request);
         } catch (S3Exception e) {
             throw propagate(e, request.bucket(), /*key=*/ null);
         }
@@ -1004,6 +1037,26 @@ public final class AwsS3SdkBlobStore implements BlobStore {
             GetObjectTaggingRequest request) {
         try {
             return s3Client.getObjectTagging(request);
+        } catch (S3Exception e) {
+            throw propagate(e, request.bucket(), request.key());
+        }
+    }
+
+    @Override
+    public PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        try {
+            return s3Client.putObjectTagging(request);
+        } catch (S3Exception e) {
+            throw propagate(e, request.bucket(), request.key());
+        }
+    }
+
+    @Override
+    public DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        try {
+            return s3Client.deleteObjectTagging(request);
         } catch (S3Exception e) {
             throw propagate(e, request.bucket(), request.key());
         }

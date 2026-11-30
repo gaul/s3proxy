@@ -55,9 +55,13 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsReq
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
@@ -115,6 +119,8 @@ import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldRequest;
@@ -125,6 +131,8 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRetentionRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.S3Error;
@@ -632,6 +640,28 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * Whether this store keeps tags.  Only a store that reports true is
+     * handed a tag set to write, in the operations below or in the tagging
+     * of a put, a copy or a multipart upload; the frontend refuses the rest
+     * with 501, rather than drop tags the caller asked for.
+     */
+    default boolean supportsTagging() {
+        return false;
+    }
+
+    /** PutBucketTagging; only on a store that {@link #supportsTagging}. */
+    default PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
+    }
+
+    /** DeleteBucketTagging; only on a store that {@link #supportsTagging}. */
+    default DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
+    }
+
+    /**
      * Whether this store supports object versioning.  Only a store that
      * reports true honors the read and copy requests' versionIds, the
      * versioned removeBlob overload, and the operations below; the default
@@ -1081,6 +1111,22 @@ public interface BlobStore extends AutoCloseable {
                 .versionId(head.versionId())
                 .tagSet(List.of())
                 .build();
+    }
+
+    /**
+     * PutObjectTagging: replaces the tag set of the version named, or of
+     * the current version when the versionId is null.  Only on a store that
+     * {@link #supportsTagging}.
+     */
+    default PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
+    }
+
+    /** DeleteObjectTagging; only on a store that {@link #supportsTagging}. */
+    default DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
     }
 
     void setBlobAccess(String container, String name, ObjectCannedACL access);

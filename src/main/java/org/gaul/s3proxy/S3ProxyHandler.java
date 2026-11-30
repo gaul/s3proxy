@@ -149,9 +149,11 @@ import software.amazon.awssdk.services.s3.model.DefaultRetention;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
@@ -210,12 +212,14 @@ import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PublicAccessBlockConfiguration;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectLockConfigurationRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRetentionRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -225,6 +229,7 @@ import software.amazon.awssdk.services.s3.model.ServerSideEncryptionConfiguratio
 import software.amazon.awssdk.services.s3.model.ServerSideEncryptionRule;
 import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.Tag;
+import software.amazon.awssdk.services.s3.model.Tagging;
 import software.amazon.awssdk.services.s3.model.Type;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
@@ -385,8 +390,7 @@ public class S3ProxyHandler {
      * DeleteBucket, so these must be rejected before that happens.
      */
     private static final Set<String> UNSUPPORTED_WRITE_PARAMETERS = Set.of(
-            "policy",
-            "tagging"
+            "policy"
     );
     /** The parameters that replace response headers on a read. */
     private static final Set<String> RESPONSE_HEADER_OVERRIDES = Set.of(
@@ -448,6 +452,7 @@ public class S3ProxyHandler {
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
             AwsHttpHeaders.STORAGE_CLASS,
+            AwsHttpHeaders.TAGGING,
             AwsHttpHeaders.TAGGING_DIRECTIVE,
             AwsHttpHeaders.TRAILER,
             AwsHttpHeaders.TRANSFER_ENCODING,  // TODO: ignoring header
@@ -1483,6 +1488,7 @@ public class S3ProxyHandler {
         checkVersionId(request, blobStore);
         checkServerSideEncryption(request, blobStore);
         checkObjectLock(request, blobStore, path, /*anonymous=*/ false);
+        checkTagging(request, blobStore, /*anonymous=*/ false);
         checkBucketAccessControls(request, blobStore, path,
                 /*anonymous=*/ false);
 
@@ -1517,6 +1523,17 @@ public class S3ProxyHandler {
                     response.setStatus(HttpServletResponse.SC_NO_CONTENT);
                     return;
                 }
+                if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.DELETE_BUCKET_TAGGING);
+                    var unused = blobStore.deleteBucketTagging(
+                            DeleteBucketTaggingRequest.builder()
+                                    .bucket(path[1])
+                                    .build());
+                    addCorsResponseHeader(request, response);
+                    response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+                    return;
+                }
                 if (request.getParameter("publicAccessBlock") != null) {
                     authorize(ctx, session, request, path,
                             S3Operation.DELETE_PUBLIC_ACCESS_BLOCK);
@@ -1545,6 +1562,12 @@ public class S3ProxyHandler {
                 authorize(ctx, session, request, path,
                         S3Operation.DELETE_BUCKET);
                 handleContainerDelete(request, response, blobStore, path[1]);
+                return;
+            } else if (request.getParameter("tagging") != null) {
+                authorize(ctx, session, request, path,
+                        S3Operation.DELETE_OBJECT_TAGGING);
+                handleDeleteObjectTagging(request, response, blobStore,
+                        path[1], path[2]);
                 return;
             } else if (uploadId != null) {
                 authorize(ctx, session, request, path,
@@ -1742,6 +1765,13 @@ public class S3ProxyHandler {
                             path[1]);
                     return;
                 }
+                if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_BUCKET_TAGGING);
+                    handlePutBucketTagging(request, response, is, blobStore,
+                            path[1]);
+                    return;
+                }
                 if (request.getParameter("ownershipControls") != null) {
                     authorize(ctx, session, request, path,
                             S3Operation.PUT_BUCKET_OWNERSHIP_CONTROLS);
@@ -1774,6 +1804,12 @@ public class S3ProxyHandler {
                         S3Operation.CREATE_BUCKET);
                 handleContainerCreate(request, response, is, blobStore,
                         path[1]);
+                return;
+            } else if (request.getParameter("tagging") != null) {
+                authorize(ctx, session, request, path,
+                        S3Operation.PUT_OBJECT_TAGGING);
+                handlePutObjectTagging(request, response, is, blobStore,
+                        path[1], path[2]);
                 return;
             } else if (request.getParameter("legal-hold") != null) {
                 authorize(ctx, session, request, path,
@@ -2366,6 +2402,7 @@ public class S3ProxyHandler {
         // refusal exists to prevent.
         checkServerSideEncryption(request, blobStore);
         checkObjectLock(request, blobStore, path, /*anonymous=*/ true);
+        checkTagging(request, blobStore, /*anonymous=*/ true);
         checkBucketAccessControls(request, blobStore, path,
                 /*anonymous=*/ true);
 
@@ -3120,6 +3157,80 @@ public class S3ProxyHandler {
         } catch (XMLStreamException xse) {
             throw new IOException(xse);
         }
+    }
+
+    /**
+     * A PutObjectTagging or PutBucketTagging body.  The store's service
+     * judges the tags themselves, keys and values alike, as only a store
+     * that keeps tags is handed one.
+     */
+    private Tagging readTagging(HttpServletRequest request, InputStream is)
+            throws IOException {
+        var parsed = readXmlBody(readXmlRequestBody(request, is),
+                TaggingRequest.class);
+        var tagSet = parsed.tagSet();
+        if (tagSet == null) {
+            throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+        }
+        var tags = new ArrayList<Tag>();
+        if (tagSet.tags() != null) {
+            for (var tag : tagSet.tags()) {
+                if (tag.key() == null) {
+                    throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+                }
+                tags.add(Tag.builder()
+                        .key(tag.key())
+                        .value(Strings.nullToEmpty(tag.value()))
+                        .build());
+            }
+        }
+        return Tagging.builder().tagSet(tags).build();
+    }
+
+    private void handlePutBucketTagging(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName) throws IOException {
+        var unused = blobStore.putBucketTagging(PutBucketTaggingRequest
+                .builder()
+                .bucket(containerName)
+                .tagging(readTagging(request, is))
+                .build());
+        addCorsResponseHeader(request, response);
+        response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+    }
+
+    private void handlePutObjectTagging(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        var taggingRequest = PutObjectTaggingRequest.builder()
+                .bucket(containerName)
+                .key(blobName)
+                .tagging(readTagging(request, is));
+        if (blobStore.supportsVersioning()) {
+            taggingRequest.versionId(request.getParameter("versionId"));
+        }
+        var result = blobStore.putObjectTagging(taggingRequest.build());
+        if (result.versionId() != null) {
+            response.addHeader(AwsHttpHeaders.VERSION_ID, result.versionId());
+        }
+        addCorsResponseHeader(request, response);
+    }
+
+    private void handleDeleteObjectTagging(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, String blobName) {
+        var taggingRequest = DeleteObjectTaggingRequest.builder()
+                .bucket(containerName)
+                .key(blobName);
+        if (blobStore.supportsVersioning()) {
+            taggingRequest.versionId(request.getParameter("versionId"));
+        }
+        var result = blobStore.deleteObjectTagging(taggingRequest.build());
+        if (result.versionId() != null) {
+            response.addHeader(AwsHttpHeaders.VERSION_ID, result.versionId());
+        }
+        addCorsResponseHeader(request, response);
+        response.setStatus(HttpServletResponse.SC_NO_CONTENT);
     }
 
     private static void handleBucketPolicy(BlobStore blobStore,
@@ -4791,6 +4902,32 @@ public class S3ProxyHandler {
     }
 
     /**
+     * Vet a write of tags: PUT or DELETE of ?tagging, or a write naming
+     * x-amz-tagging.  Only a store that keeps tags may see one; dropping
+     * it would answer success and leave the object untagged.  An unsigned
+     * request is refused, since writing tags answers to s3:PutObjectTagging,
+     * which no ACL grants.  Reading tags is answered everywhere.
+     */
+    private static void checkTagging(HttpServletRequest request,
+            BlobStore blobStore, boolean anonymous) {
+        String method = request.getMethod();
+        if (method.equals("GET") || method.equals("HEAD")) {
+            return;
+        }
+        if (request.getParameter("tagging") == null &&
+                request.getHeader(AwsHttpHeaders.TAGGING) == null) {
+            return;
+        }
+        if (anonymous) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+        }
+        if (!blobStore.supportsTagging()) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                    "Tagging is not supported.");
+        }
+    }
+
+    /**
      * Vet everything a request may say about object lock before it is
      * dispatched: the three subresources, the fields a write locks its
      * object with, and the bypass a delete may carry.
@@ -5864,13 +6001,15 @@ public class S3ProxyHandler {
         // with nothing, excluding nothing -- and one that keeps them, aws-s3,
         // is told what the caller asked.  The AWS CLI sends both on every
         // copy, so refusing them refused the CLI's copies.  A tag set to
-        // replace with arrives in x-amz-tagging, which is still refused.
+        // replace with arrives in x-amz-tagging, which checkTagging has
+        // refused already on a store that keeps no tags.
         copyRequest.taggingDirective(copyDirective(request,
                 AwsHttpHeaders.TAGGING_DIRECTIVE, TAGGING_DIRECTIVES,
                 "Unknown tagging directive."));
         copyRequest.annotationDirective(copyDirective(request,
                 AwsHttpHeaders.OBJECT_ANNOTATION_DIRECTIVE,
                 ANNOTATION_DIRECTIVES, "Unknown annotation directive."));
+        copyRequest.tagging(request.getHeader(AwsHttpHeaders.TAGGING));
         // A lock on a copy is the destination's: it names how long the new
         // object is kept, whatever the source was under.
         copyRequest.objectLockMode(
@@ -6191,7 +6330,8 @@ public class S3ProxyHandler {
                 .key(blobName)
                 .contentLength(contentLength)
                 .ifMatch(ifMatch)
-                .ifNoneMatch(ifNoneMatch);
+                .ifNoneMatch(ifNoneMatch)
+                .tagging(request.getHeader(AwsHttpHeaders.TAGGING));
         if (access == ObjectCannedACL.PUBLIC_READ) {
             putRequest.acl(ObjectCannedACL.PUBLIC_READ);
         }
@@ -6556,6 +6696,11 @@ public class S3ProxyHandler {
             if (field.startsWith("x-amz-object-lock-")) {
                 throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
                         "Object lock is not supported on a browser upload.");
+            }
+            // A form's tags are an XML document, which nothing here reads.
+            if (field.equals("tagging")) {
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                        "Tagging is not supported on a browser upload.");
             }
         }
 
@@ -7013,6 +7158,7 @@ public class S3ProxyHandler {
         var createRequest = CreateMultipartUploadRequest.builder()
                 .bucket(containerName)
                 .key(blobName)
+                .tagging(request.getHeader(AwsHttpHeaders.TAGGING))
                 .cacheControl(contentHeaders.cacheControl())
                 .contentDisposition(contentHeaders.contentDisposition())
                 .contentEncoding(contentHeaders.contentEncoding())

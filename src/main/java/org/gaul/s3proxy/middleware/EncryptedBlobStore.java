@@ -81,6 +81,8 @@ import software.amazon.awssdk.services.s3.model.CopyObjectResult;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -97,8 +99,11 @@ import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.s3.model.TaggingDirective;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 
@@ -961,6 +966,20 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                         .contentType(metadata.contentType())
                         .expires(metadata.expires());
             }
+            // The copy's tags, which a backend copy would have carried and
+            // a write of the bytes does not unless told.
+            if (request.taggingDirective() == TaggingDirective.REPLACE) {
+                putRequest.tagging(request.tagging());
+            } else if (delegate().supportsTagging()) {
+                putRequest.tagging(SdkRequests.taggingHeader(
+                        delegate().getObjectTagging(
+                                GetObjectTaggingRequest.builder()
+                                        .bucket(request.sourceBucket())
+                                        .key(request.sourceKey())
+                                        .versionId(request.sourceVersionId())
+                                        .build())
+                                .tagSet()));
+            }
 
             PutObjectResponse result = putBlob(putRequest.build(), source);
             return CopyObjectResponse.builder()
@@ -1065,6 +1084,22 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
     public GetObjectTaggingResponse getObjectTagging(
             GetObjectTaggingRequest request) {
         return delegate().getObjectTagging(request.toBuilder()
+                .key(blobNameWithSuffix(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        return delegate().putObjectTagging(request.toBuilder()
+                .key(blobNameWithSuffix(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        return delegate().deleteObjectTagging(request.toBuilder()
                 .key(blobNameWithSuffix(request.bucket(), request.key()))
                 .build());
     }

@@ -141,6 +141,9 @@ public final class Session {
                     null) {
                 requireObject("s3:PutObjectLegalHold", bucket, key);
             }
+            if (request.getHeader(AwsHttpHeaders.TAGGING) != null) {
+                requireObject("s3:PutObjectTagging", bucket, key);
+            }
         }
         case UPLOAD_PART, UPLOAD_PART_COPY, COMPLETE_MULTIPART_UPLOAD ->
             requireObject("s3:PutObject", bucket, key);
@@ -174,8 +177,18 @@ public final class Session {
         case GET_OBJECT_TAGGING -> requireObject(
                 versioned ? "s3:GetObjectVersionTagging" :
                         "s3:GetObjectTagging", bucket, key);
+        case PUT_OBJECT_TAGGING -> requireObject(
+                versioned ? "s3:PutObjectVersionTagging" :
+                        "s3:PutObjectTagging", bucket, key);
+        case DELETE_OBJECT_TAGGING -> requireObject(
+                versioned ? "s3:DeleteObjectVersionTagging" :
+                        "s3:DeleteObjectTagging", bucket, key);
         case GET_BUCKET_TAGGING -> requireBucket("s3:GetBucketTagging",
                 bucket, Map.of());
+        // S3 has no s3:DeleteBucketTagging: removing the tags is putting
+        // none.
+        case PUT_BUCKET_TAGGING, DELETE_BUCKET_TAGGING -> requireBucket(
+                "s3:PutBucketTagging", bucket, Map.of());
         case GET_OBJECT_LEGAL_HOLD -> requireObject("s3:GetObjectLegalHold",
                 bucket, key);
         case PUT_OBJECT_LEGAL_HOLD -> requireObject("s3:PutObjectLegalHold",

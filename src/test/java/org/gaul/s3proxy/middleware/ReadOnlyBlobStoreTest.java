@@ -165,7 +165,8 @@ public final class ReadOnlyBlobStoreTest {
                 "supportsBlobAccessControls", "supportsBucketAccessControls",
                 "supportsBucketEncryption", "supportsCopyMultipartPart",
                 "supportsObjectLock",
-                "supportsServerSideEncryption", "supportsVersioning");
+                "supportsServerSideEncryption", "supportsTagging",
+                "supportsVersioning");
 
         var missing = new ArrayList<String>();
         for (Method method : ForwardingBlobStore.class.getDeclaredMethods()) {

@@ -93,6 +93,7 @@ public final class AwsHttpHeaders {
     public static final String SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5 =
             "x-amz-server-side-encryption-customer-key-md5";
     public static final String STORAGE_CLASS = "x-amz-storage-class";
+    public static final String TAGGING = "x-amz-tagging";
     public static final String TAGGING_DIRECTIVE = "x-amz-tagging-directive";
     public static final String TRAILER = "x-amz-trailer";
     public static final String TRANSFER_ENCODING = "x-amz-te";

@@ -4432,18 +4432,107 @@ public final class AwsSdkTest {
                 .bucket(containerName + "-missing")))
                 .isInstanceOf(NoSuchBucketException.class);
 
-        assertThatThrownBy(() -> client.putObjectTagging(b -> b
-                .bucket(containerName).key("untagged")
-                .tagging(Tagging.builder().tagSet(Tag.builder()
-                        .key("k").value("v").build()).build())))
-                .isInstanceOfSatisfying(S3Exception.class, e ->
-                        assertThat(e.statusCode()).isEqualTo(501));
-        assertThatThrownBy(() -> client.deleteObjectTagging(b -> b
-                .bucket(containerName).key("untagged")))
-                .isInstanceOfSatisfying(S3Exception.class, e ->
-                        assertThat(e.statusCode()).isEqualTo(501));
+        if (blobStore.supportsTagging()) {
+            return;
+        }
+        // A store that keeps no tags refuses every write of them rather
+        // than drop them: on the object, the bucket, or a write's own.
+        var tagging = Tagging.builder().tagSet(Tag.builder()
+                .key("k").value("v").build()).build();
+        List<ThrowableAssert.ThrowingCallable> writes = List.of(
+                () -> client.putObjectTagging(b -> b.bucket(containerName)
+                        .key("untagged").tagging(tagging)),
+                () -> client.deleteObjectTagging(b -> b
+                        .bucket(containerName).key("untagged")),
+                () -> client.putBucketTagging(b -> b.bucket(containerName)
+                        .tagging(tagging)),
+                () -> client.deleteBucketTagging(b -> b
+                        .bucket(containerName)),
+                () -> client.putObject(b -> b.bucket(containerName)
+                        .key("untagged").tagging("k=v"),
+                        RequestBody.fromString("replaced")),
+                () -> client.copyObject(b -> b.sourceBucket(containerName)
+                        .sourceKey("untagged")
+                        .destinationBucket(containerName)
+                        .destinationKey("untagged-copy")
+                        .taggingDirective("REPLACE").tagging("k=v")),
+                () -> client.createMultipartUpload(b -> b
+                        .bucket(containerName).key("untagged-upload")
+                        .tagging("k=v")));
+        for (var write : writes) {
+            assertThatThrownBy(write)
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+        }
         assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
                 .key("untagged")).asUtf8String()).isEqualTo("content");
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName))
+                .contents()).hasSize(1);
+        assertThat(client.listMultipartUploads(b -> b.bucket(containerName))
+                .uploads()).isEmpty();
+    }
+
+    /**
+     * A store that keeps tags, aws-s3, is handed every write of them: a
+     * put's, a multipart upload's and a copy's own, and the object's and
+     * the bucket's tag sets.  See issue #1279.
+     */
+    @Test
+    public void testTaggingWrites() throws Exception {
+        assumeTrue(blobStore.supportsTagging());
+
+        client.putObject(b -> b.bucket(containerName).key("put")
+                .tagging("a=1&b=two%20words"),
+                RequestBody.fromString("content"));
+        assertThat(objectTags("put")).containsExactlyInAnyOrder(
+                Map.entry("a", "1"), Map.entry("b", "two words"));
+
+        client.putObjectTagging(b -> b.bucket(containerName).key("put")
+                .tagging(Tagging.builder().tagSet(Tag.builder().key("c")
+                        .value("3").build()).build()));
+        assertThat(objectTags("put")).containsExactly(Map.entry("c", "3"));
+        client.deleteObjectTagging(b -> b.bucket(containerName).key("put"));
+        assertThat(objectTags("put")).isEmpty();
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("upload").tagging("d=4"))
+                .uploadId();
+        var part = client.uploadPart(b -> b.bucket(containerName)
+                .key("upload").uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("content"));
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key("upload").uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part.eTag()).build())
+                        .build()));
+        assertThat(objectTags("upload")).containsExactly(Map.entry("d", "4"));
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("upload").destinationBucket(containerName)
+                .destinationKey("copy").taggingDirective("REPLACE")
+                .tagging("e=5"));
+        assertThat(objectTags("copy")).containsExactly(Map.entry("e", "5"));
+
+        client.putBucketTagging(b -> b.bucket(containerName)
+                .tagging(Tagging.builder().tagSet(Tag.builder().key("f")
+                        .value("6").build()).build()));
+        assertThat(client.getBucketTagging(b -> b.bucket(containerName))
+                .tagSet()).containsExactly(Tag.builder().key("f").value("6")
+                        .build());
+        client.deleteBucketTagging(b -> b.bucket(containerName));
+        assertThatThrownBy(() -> client.getBucketTagging(b -> b
+                .bucket(containerName)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("NoSuchTagSet"));
+    }
+
+    private List<Map.Entry<String, String>> objectTags(String key) {
+        return client.getObjectTagging(b -> b.bucket(containerName).key(key))
+                .tagSet().stream()
+                .map(tag -> Map.entry(tag.key(), tag.value()))
+                .toList();
     }
 
     /**
@@ -5948,9 +6037,11 @@ public final class AwsSdkTest {
     public void testUnknownHeader() throws Exception {
         String blobName = "test-unknown-header";
         try {
+            // An x-amz- header S3Proxy does not know names a feature it
+            // lacks, so it is refused rather than ignored.
             client.putObject(b -> b.bucket(containerName).key(blobName)
-                            .tagging(Tagging.builder().tagSet(List.of())
-                                    .build()),
+                            .overrideConfiguration(o -> o.putHeader(
+                                    "x-amz-s3proxy-unknown", "value")),
                     RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
                             BYTE_SOURCE.size()));
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);

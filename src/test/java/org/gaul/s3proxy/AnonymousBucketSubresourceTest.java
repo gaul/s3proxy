@@ -284,10 +284,12 @@ public final class AnonymousBucketSubresourceTest {
                 BucketCannedACL.PUBLIC_READ_WRITE);
         String object = publicBucket + "/" + KEY;
 
+        // Writing tags answers to s3:PutObjectTagging, which no ACL grants,
+        // whether or not the store keeps tags.
         assertThat(send("DELETE", object + "?tagging", "").statusCode())
-                .isEqualTo(501);
+                .isEqualTo(403);
         assertThat(send("PUT", object + "?tagging",
-                "<Tagging><TagSet/></Tagging>").statusCode()).isEqualTo(501);
+                "<Tagging><TagSet/></Tagging>").statusCode()).isEqualTo(403);
         // S3's object annotations, which did the same until refused
         assertThat(send("DELETE", object + "?annotation&annotationName=n",
                 "").statusCode()).isEqualTo(501);
@@ -295,6 +297,14 @@ public final class AnonymousBucketSubresourceTest {
                 "payload").statusCode()).isEqualTo(501);
         assertThat(send("PUT", object + "?renameObject", "").statusCode())
                 .isEqualTo(501);
+        // and a put naming tags answers to the same permission
+        assertThat(httpClient.send(HttpRequest.newBuilder(
+                        URI.create(baseUri + object))
+                        .header("x-amz-tagging", "k=v")
+                        .PUT(HttpRequest.BodyPublishers.ofString("replaced"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()).statusCode())
+                .isEqualTo(403);
         assertThat(get(object).body()).isEqualTo(CONTENT);
     }
 
