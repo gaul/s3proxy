@@ -83,10 +83,14 @@ import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -483,6 +487,22 @@ final class ShardedBlobStore extends ForwardingBlobStore {
         throw new UnsupportedOperationException("sharded bucket");
     }
 
+    /**
+     * A sharded bucket is many buckets beneath, with no one tag set to
+     * answer, so it answers as one never tagged.
+     */
+    @Override
+    public GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().getBucketTagging(request);
+        }
+        var unused = this.headBucket(HeadBucketRequest.builder()
+                .bucket(request.bucket())
+                .build());
+        throw S3Exceptions.noSuchTagSet(request.bucket());
+    }
+
     @Override
     public PutBucketEncryptionResponse putBucketEncryption(
             PutBucketEncryptionRequest request) {
@@ -670,6 +690,14 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     @Override
     public GetObjectAclResponse getBlobAcl(GetObjectAclRequest request) {
         return this.delegate().getBlobAcl(request.toBuilder()
+                .bucket(this.getShard(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        return this.delegate().getObjectTagging(request.toBuilder()
                 .bucket(this.getShard(request.bucket(), request.key()))
                 .build());
     }

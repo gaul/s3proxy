@@ -66,10 +66,14 @@ import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -236,6 +240,14 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        return delegate().getBucketTagging(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
     public PutBucketEncryptionResponse putBucketEncryption(
             PutBucketEncryptionRequest request) {
         return delegate().putBucketEncryption(request.toBuilder()
@@ -316,6 +328,14 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     @Override
     public GetObjectAclResponse getBlobAcl(GetObjectAclRequest request) {
         return delegate().getBlobAcl(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        return delegate().getObjectTagging(request.toBuilder()
                 .bucket(getContainer(request.bucket()))
                 .build());
     }

@@ -56,6 +56,8 @@ import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
@@ -68,6 +70,8 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRetentionRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -369,6 +373,12 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     }
 
     @Override
+    public GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        return delegate().getBucketTagging(request);
+    }
+
+    @Override
     public PutBucketEncryptionResponse putBucketEncryption(
             PutBucketEncryptionRequest request) {
         return delegate().putBucketEncryption(request);
@@ -394,6 +404,12 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     @Override
     public GetObjectAclResponse getBlobAcl(GetObjectAclRequest request) {
         return delegate().getBlobAcl(request);
+    }
+
+    @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        return delegate().getObjectTagging(request);
     }
 
     @Override

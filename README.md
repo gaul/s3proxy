@@ -337,7 +337,7 @@ S3Proxy has broad compatibility with the S3 API, however, it does not support:
 * bucket replication
 * [CORS bucket operations](https://docs.aws.amazon.com/AmazonS3/latest/dev/cors.html#how-do-i-enable-cors) like getting or setting the CORS configuration for a bucket. S3Proxy only supports a static configuration, see [CORS](#cors).
 * hosting static websites
-* object and bucket tagging, other than reading the tags of an object, which are always empty, and of a bucket, which are always absent
+* writing object and bucket tags; reading them answers that there are none, except on the aws-s3 backend, which relays the tags S3 holds
 * paginating ListParts with `part-number-marker`
 * reading a single part of a multipart object with `partNumber`, unless the object has only one part
 * requester pays buckets

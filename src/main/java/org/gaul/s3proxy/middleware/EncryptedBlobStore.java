@@ -85,6 +85,8 @@ import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
@@ -1055,6 +1057,14 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
     @Override
     public GetObjectAclResponse getBlobAcl(GetObjectAclRequest request) {
         return delegate().getBlobAcl(request.toBuilder()
+                .key(blobNameWithSuffix(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        return delegate().getObjectTagging(request.toBuilder()
                 .key(blobNameWithSuffix(request.bucket(), request.key()))
                 .build());
     }

@@ -84,6 +84,8 @@ import software.amazon.awssdk.services.s3.model.GetBucketLocationRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketLocationResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
@@ -96,6 +98,8 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRetentionRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.Grant;
@@ -337,6 +341,16 @@ public final class AwsS3SdkBlobStore implements BlobStore {
             GetBucketLocationRequest request) {
         try {
             return s3Client.getBucketLocation(request);
+        } catch (S3Exception e) {
+            throw propagate(e, request.bucket(), /*key=*/ null);
+        }
+    }
+
+    @Override
+    public GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        try {
+            return s3Client.getBucketTagging(request);
         } catch (S3Exception e) {
             throw propagate(e, request.bucket(), /*key=*/ null);
         }
@@ -978,6 +992,20 @@ public final class AwsS3SdkBlobStore implements BlobStore {
                 throw translateAclNotFound(request.bucket(), request.key(), e);
             }
             throw e;
+        }
+    }
+
+    /**
+     * The object's tags as S3 holds them.  The default's empty set would
+     * have the AWS CLI drop them from every object it copies in parts.
+     */
+    @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        try {
+            return s3Client.getObjectTagging(request);
+        } catch (S3Exception e) {
+            throw propagate(e, request.bucket(), request.key());
         }
     }
 

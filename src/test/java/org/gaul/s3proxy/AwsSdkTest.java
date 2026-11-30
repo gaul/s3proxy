@@ -4342,6 +4342,40 @@ public final class AwsSdkTest {
     }
 
     /**
+     * aws-s3 relays the tags S3 holds rather than the empty set the stores
+     * without tags answer, so the AWS CLI carries them to a copy it makes
+     * in parts instead of dropping them.  A copy keeps them, as S3's does,
+     * unless the copy replaces them.  See issue #1279.
+     */
+    @Test
+    public void testGetObjectTaggingRelaysAwsS3Tags() throws Exception {
+        assumeTrue(blobStoreType.equals("aws-s3"));
+        // S3Proxy refuses to write tags, so the store writes them itself.
+        var content = ByteSource.wrap("content".getBytes(
+                StandardCharsets.UTF_8));
+        blobStore.putBlob(TestUtils.putRequest(containerName, "tagged",
+                content).toBuilder()
+                .tagging("color=blue")
+                .build(), content.openStream());
+        var expected = List.of(Tag.builder().key("color").value("blue")
+                .build());
+
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("tagged")).tagSet()).isEqualTo(expected);
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("tagged").destinationBucket(containerName)
+                .destinationKey("copied"));
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("copied")).tagSet()).isEqualTo(expected);
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("tagged").destinationBucket(containerName)
+                .destinationKey("replaced").taggingDirective("REPLACE"));
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("replaced")).tagSet()).isEmpty();
+    }
+
+    /**
      * S3Proxy keeps no annotations.  Before ?annotation was refused, putting
      * one replaced the object with it, deleting one deleted the object, and
      * listing them answered the object's bytes as a 500.

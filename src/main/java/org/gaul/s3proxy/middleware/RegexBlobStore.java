@@ -59,6 +59,8 @@ import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -229,6 +231,14 @@ public final class RegexBlobStore extends ForwardingBlobStore {
     @Override
     public GetObjectAclResponse getBlobAcl(GetObjectAclRequest request) {
         return super.getBlobAcl(request.toBuilder()
+                .key(replaceBlobName(request.key()))
+                .build());
+    }
+
+    @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        return super.getObjectTagging(request.toBuilder()
                 .key(replaceBlobName(request.key()))
                 .build());
     }
