@@ -200,6 +200,22 @@ public final class AnonymousBucketSubresourceTest {
         assertThat(response.body()).doesNotContain(CONTENT);
     }
 
+    /**
+     * GetObjectTagging answers to s3:GetObjectTagging, which no ACL grant
+     * carries, and GetBucketTagging to s3:GetBucketTagging.  Both were 501
+     * before S3Proxy answered them.
+     */
+    @Test
+    public void testTaggingIsRefused() throws Exception {
+        HttpResponse<String> response = get(
+                publicBucket + "/" + KEY + "?tagging");
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).doesNotContain(CONTENT);
+        response = get(publicBucket + "?tagging");
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).doesNotContain("<ListBucketResult");
+    }
+
     /** ListParts answers to s3:ListMultipartUploadParts. */
     @Test
     public void testObjectListPartsIsRefused() throws Exception {
@@ -222,7 +238,7 @@ public final class AnonymousBucketSubresourceTest {
     public void testPrivateBucketRefusesEveryListing() throws Exception {
         String[] queries = {
             "", "?versions", "?uploads", "?versioning", "?encryption",
-            "?acl", "?location", "?policy",
+            "?acl", "?location", "?policy", "?tagging",
         };
         for (String query : queries) {
             HttpResponse<String> response = get(privateBucket + query);
@@ -239,7 +255,7 @@ public final class AnonymousBucketSubresourceTest {
      */
     @Test
     public void testUnsupportedSubresourceIsNotTheObject() throws Exception {
-        assertThat(get(publicBucket + "/" + KEY + "?tagging").statusCode())
+        assertThat(get(publicBucket + "/" + KEY + "?torrent").statusCode())
                 .isEqualTo(501);
         // The object lock subresources answer to permissions no ACL
         // grants, so an unsigned request is refused them outright, whether

@@ -61,6 +61,8 @@ public enum S3Operation {
     PUT_OBJECT_RETENTION("PutObjectRetention"),
     GET_OBJECT_LEGAL_HOLD("GetObjectLegalHold"),
     PUT_OBJECT_LEGAL_HOLD("PutObjectLegalHold"),
+    GET_OBJECT_TAGGING("GetObjectTagging"),
+    GET_BUCKET_TAGGING("GetBucketTagging"),
     OPTIONS_OBJECT("OptionsObject"),
     GET_FEDERATION_TOKEN("GetFederationToken"),
     UNKNOWN("Unknown");

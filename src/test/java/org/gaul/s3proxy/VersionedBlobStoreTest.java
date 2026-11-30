@@ -346,6 +346,33 @@ public final class VersionedBlobStoreTest {
     }
 
     /**
+     * The tags of a version are that version's, named in x-amz-version-id,
+     * and a version that does not exist has none to read.
+     */
+    @Test
+    public void testGetObjectTaggingOfAVersion() {
+        enableVersioning();
+        String first = put("blob", FIRST);
+        String second = put("blob", SECOND);
+
+        var current = client.getObjectTagging(b -> b.bucket(containerName)
+                .key("blob"));
+        assertThat(current.tagSet()).isEmpty();
+        assertThat(current.versionId()).isEqualTo(second);
+        var named = client.getObjectTagging(b -> b.bucket(containerName)
+                .key("blob").versionId(first));
+        assertThat(named.tagSet()).isEmpty();
+        assertThat(named.versionId()).isEqualTo(first);
+
+        client.deleteObject(b -> b.bucket(containerName).key("blob")
+                .versionId(first));
+        assertThatThrownBy(() -> client.getObjectTagging(b -> b
+                .bucket(containerName).key("blob").versionId(first)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(404));
+    }
+
+    /**
      * A key whose current version is a delete marker holds no object, so an
      * If-Match write to it is NoSuchKey, whatever ETag it names -- even the
      * one of the version the marker hides -- and leaves the marker there.

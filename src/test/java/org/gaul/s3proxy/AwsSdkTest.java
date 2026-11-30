@@ -123,6 +123,7 @@ import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.StorageClass;
+import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.Tagging;
 import software.amazon.awssdk.services.s3.model.Type;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
@@ -4338,6 +4339,47 @@ public final class AwsSdkTest {
                     assertThat(e.awsErrorDetails().errorCode())
                             .isEqualTo("InvalidArgument");
                 });
+    }
+
+    /**
+     * S3Proxy keeps no tags, so an object's are the empty set S3 answers for
+     * one never tagged, which is all the AWS CLI needs to copy it in parts,
+     * and a bucket's are S3's NoSuchTagSet.  Writing either is still
+     * refused.  See issue #1279.
+     */
+    @Test
+    public void testGetTaggingOfUntaggedObjectAndBucket() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("untagged"),
+                RequestBody.fromString("content"));
+
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("untagged")).tagSet()).isEmpty();
+        assertThatThrownBy(() -> client.getObjectTagging(b -> b
+                .bucket(containerName).key("missing")))
+                .isInstanceOf(NoSuchKeyException.class);
+        assertThatThrownBy(() -> client.getBucketTagging(b -> b
+                .bucket(containerName)))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(404);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("NoSuchTagSet");
+                });
+        assertThatThrownBy(() -> client.getBucketTagging(b -> b
+                .bucket(containerName + "-missing")))
+                .isInstanceOf(NoSuchBucketException.class);
+
+        assertThatThrownBy(() -> client.putObjectTagging(b -> b
+                .bucket(containerName).key("untagged")
+                .tagging(Tagging.builder().tagSet(Tag.builder()
+                        .key("k").value("v").build()).build())))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThatThrownBy(() -> client.deleteObjectTagging(b -> b
+                .bucket(containerName).key("untagged")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("untagged")).asUtf8String()).isEqualTo("content");
     }
 
     /**

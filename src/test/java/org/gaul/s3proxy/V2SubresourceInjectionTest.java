@@ -127,6 +127,24 @@ public final class V2SubresourceInjectionTest {
     }
 
     /**
+     * A URL signed to read an object, replayed with "?tagging" appended,
+     * would answer GetObjectTagging instead -- and on aws-s3 the tags
+     * would be the object's real ones.  Signed, it is answered.
+     */
+    @Test
+    public void testTaggingInjectionRejected() throws Exception {
+        String object = "/" + container + "/" + KEY;
+        HttpResponse<String> response = get(presign(object,
+                /*subresource=*/ null) + "&tagging");
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).contains("SignatureDoesNotMatch");
+
+        response = get(presign(object, "tagging") + "&tagging");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("<TagSet");
+    }
+
+    /**
      * The same injection at the bucket level: a URL signed to list a bucket
      * would answer GetBucketEncryption instead.
      */

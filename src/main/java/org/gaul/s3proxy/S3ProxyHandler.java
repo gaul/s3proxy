@@ -161,6 +161,7 @@ import software.amazon.awssdk.services.s3.model.GetBucketAclResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketLocationRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
@@ -170,6 +171,7 @@ import software.amazon.awssdk.services.s3.model.GetObjectLockConfigurationReques
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRetentionRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.Grant;
 import software.amazon.awssdk.services.s3.model.Grantee;
@@ -222,6 +224,7 @@ import software.amazon.awssdk.services.s3.model.ServerSideEncryptionByDefault;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryptionConfiguration;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryptionRule;
 import software.amazon.awssdk.services.s3.model.StorageClass;
+import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.Type;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
@@ -357,7 +360,6 @@ public class S3ProxyHandler {
             "replication",
             "requestPayment",
             "restore",
-            "tagging",
             "torrent",
             "website"
     );
@@ -367,7 +369,8 @@ public class S3ProxyHandler {
      * DeleteBucket, so these must be rejected before that happens.
      */
     private static final Set<String> UNSUPPORTED_WRITE_PARAMETERS = Set.of(
-            "policy"
+            "policy",
+            "tagging"
     );
     /** The parameters that replace response headers on a read. */
     private static final Set<String> RESPONSE_HEADER_OVERRIDES = Set.of(
@@ -1590,6 +1593,12 @@ public class S3ProxyHandler {
                             S3Operation.GET_BUCKET_POLICY);
                     handleBucketPolicy(blobStore, path[1]);
                     return;
+                } else if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_TAGGING);
+                    handleGetBucketTagging(request, response, blobStore,
+                            path[1]);
+                    return;
                 } else if (request.getParameter("uploads") != null) {
                     authorize(ctx, session, request, path,
                             S3Operation.LIST_MULTIPART_UPLOADS);
@@ -1636,6 +1645,12 @@ public class S3ProxyHandler {
                     authorize(ctx, session, request, path,
                             S3Operation.GET_OBJECT_RETENTION);
                     handleGetObjectRetention(request, response, blobStore,
+                            path[1], path[2]);
+                    return;
+                } else if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_OBJECT_TAGGING);
+                    handleGetObjectTagging(request, response, blobStore,
                             path[1], path[2]);
                     return;
                 } else if (uploadId != null) {
@@ -2387,6 +2402,10 @@ public class S3ProxyHandler {
                     setOperation(ctx, S3Operation.GET_BUCKET_POLICY);
                     throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
                 }
+                if (request.getParameter("tagging") != null) {
+                    setOperation(ctx, S3Operation.GET_BUCKET_TAGGING);
+                    throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+                }
                 if (request.getParameter("uploads") != null) {
                     setOperation(ctx, S3Operation.LIST_MULTIPART_UPLOADS);
                     handleListMultipartUploads(request, response, blobStore,
@@ -2426,11 +2445,11 @@ public class S3ProxyHandler {
                 // GetObjectVersion, and public-read grants nothing else.
                 // Each subresource below answers to a permission beyond
                 // those -- the ACL to READ_ACP, the attributes to
-                // s3:GetObjectAttributes, the parts to
-                // s3:ListMultipartUploadParts, none of which an ACL grant
-                // carries -- so each is refused rather than left to fall
-                // through, which answered the object itself to a request
-                // that asked about it instead.  Ordered as the
+                // s3:GetObjectAttributes, the tags to s3:GetObjectTagging,
+                // the parts to s3:ListMultipartUploadParts, none of which
+                // an ACL grant carries -- so each is refused rather than
+                // left to fall through, which answered the object itself to
+                // a request that asked about it instead.  Ordered as the
                 // authenticated path orders them.
                 if (request.getParameter("acl") != null) {
                     setOperation(ctx, S3Operation.GET_OBJECT_ACL);
@@ -2438,6 +2457,10 @@ public class S3ProxyHandler {
                 }
                 if (request.getParameter("attributes") != null) {
                     setOperation(ctx, S3Operation.GET_OBJECT_ATTRIBUTES);
+                    throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+                }
+                if (request.getParameter("tagging") != null) {
+                    setOperation(ctx, S3Operation.GET_OBJECT_TAGGING);
                     throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
                 }
                 if (request.getParameter("uploadId") != null) {
@@ -3013,6 +3036,69 @@ public class S3ProxyHandler {
             if (constraint != null && !constraint.isEmpty()) {
                 xml.writeCharacters(constraint);
             }
+            xml.writeEndElement();
+            xml.flush();
+        } catch (XMLStreamException xse) {
+            throw new IOException(xse);
+        }
+    }
+
+    /** GetBucketTagging, whose 404 the store must answer before any XML. */
+    private void handleGetBucketTagging(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName) throws IOException {
+        var tagging = blobStore.getBucketTagging(
+                GetBucketTaggingRequest.builder()
+                        .bucket(containerName)
+                        .build());
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        writeTagging(response, tagging.tagSet());
+    }
+
+    /**
+     * GetObjectTagging.  A store that keeps no tags answers the empty set,
+     * as S3 does for an object never tagged; see issue #1279.
+     */
+    private void handleGetObjectTagging(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        // Ignoring a versionId would answer with the wrong version's tags,
+        // so a store that cannot resolve one refuses the request instead.
+        checkVersionId(request, blobStore);
+        var taggingRequest = GetObjectTaggingRequest.builder()
+                .bucket(containerName)
+                .key(blobName);
+        if (blobStore.supportsVersioning()) {
+            taggingRequest.versionId(request.getParameter("versionId"));
+        }
+        var tagging = blobStore.getObjectTagging(taggingRequest.build());
+        if (tagging.versionId() != null) {
+            response.addHeader(AwsHttpHeaders.VERSION_ID,
+                    tagging.versionId());
+        }
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        writeTagging(response, tagging.tagSet());
+    }
+
+    private void writeTagging(HttpServletResponse response, List<Tag> tagSet)
+            throws IOException {
+        try (Writer writer = response.getWriter()) {
+            response.setContentType(XML_CONTENT_TYPE);
+            XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
+                    writer);
+            xml.writeStartDocument();
+            xml.writeStartElement("Tagging");
+            xml.writeDefaultNamespace(AWS_XMLNS);
+            xml.writeStartElement("TagSet");
+            for (Tag tag : tagSet) {
+                xml.writeStartElement("Tag");
+                writeSimpleElement(xml, "Key", tag.key());
+                writeSimpleElement(xml, "Value", tag.value());
+                xml.writeEndElement();
+            }
+            xml.writeEndElement();
             xml.writeEndElement();
             xml.flush();
         } catch (XMLStreamException xse) {

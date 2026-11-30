@@ -171,6 +171,11 @@ public final class Session {
                 "s3:GetBucketObjectLockConfiguration", bucket, Map.of());
         case PUT_OBJECT_LOCK_CONFIGURATION -> requireBucket(
                 "s3:PutBucketObjectLockConfiguration", bucket, Map.of());
+        case GET_OBJECT_TAGGING -> requireObject(
+                versioned ? "s3:GetObjectVersionTagging" :
+                        "s3:GetObjectTagging", bucket, key);
+        case GET_BUCKET_TAGGING -> requireBucket("s3:GetBucketTagging",
+                bucket, Map.of());
         case GET_OBJECT_LEGAL_HOLD -> requireObject("s3:GetObjectLegalHold",
                 bucket, key);
         case PUT_OBJECT_LEGAL_HOLD -> requireObject("s3:PutObjectLegalHold",

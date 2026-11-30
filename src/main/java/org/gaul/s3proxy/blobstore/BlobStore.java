@@ -71,6 +71,8 @@ import software.amazon.awssdk.services.s3.model.GetBucketLocationRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketLocationResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
@@ -83,6 +85,8 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRetentionRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -615,6 +619,19 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * GetBucketTagging.  The default is S3's answer for a bucket that has
+     * never been tagged, NoSuchTagSet, for a store that keeps no tags;
+     * absence of the bucket is NoSuchBucket, as HeadBucket gives it.
+     */
+    default GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        var unused = headBucket(HeadBucketRequest.builder()
+                .bucket(request.bucket())
+                .build());
+        throw S3Exceptions.noSuchTagSet(request.bucket());
+    }
+
+    /**
      * Whether this store supports object versioning.  Only a store that
      * reports true honors the read and copy requests' versionIds, the
      * versioned removeBlob overload, and the operations below; the default
@@ -1042,6 +1059,28 @@ public interface BlobStore extends AutoCloseable {
                 getBlobAccess(request.bucket(), request.key()) :
                 getBlobAccess(request.bucket(), request.key(),
                         request.versionId()));
+    }
+
+    /**
+     * GetObjectTagging: the tag set of the version named, or of the current
+     * version when the versionId is null.  The default is the empty set S3
+     * answers for an object that has never been tagged, for a store that
+     * keeps no tags, and the object's absence is the 404 {@link
+     * #blobMetadata} throws for it.  The AWS CLI reads the tags of every
+     * object it copies in parts, to carry them to the copy.  See issue
+     * #1279.
+     */
+    default GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        var head = blobMetadata(HeadObjectRequest.builder()
+                .bucket(request.bucket())
+                .key(request.key())
+                .versionId(request.versionId())
+                .build());
+        return GetObjectTaggingResponse.builder()
+                .versionId(head.versionId())
+                .tagSet(List.of())
+                .build();
     }
 
     void setBlobAccess(String container, String name, ObjectCannedACL access);

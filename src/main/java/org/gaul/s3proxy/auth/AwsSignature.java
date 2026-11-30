@@ -103,6 +103,7 @@ public final class AwsSignature {
             "response-content-type",
             "response-expires",
             "retention",
+            "tagging",
             "torrent",
             "uploadId",
             "uploads",

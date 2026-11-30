@@ -177,6 +177,16 @@ public final class S3Exceptions {
                 .build();
     }
 
+    /** The 404 a bucket answers ?tagging with before it has been tagged. */
+    public static S3Exception noSuchTagSet(String container) {
+        return (S3Exception) S3Exception.builder()
+                .message("no tag set on container %s".formatted(container))
+                .statusCode(404)
+                .awsErrorDetails(details(404, "NoSuchTagSet",
+                        "The TagSet does not exist", Map.of()))
+                .build();
+    }
+
     /** S3's answer to an upload ID that names no upload in progress. */
     public static S3Exception noSuchUpload(String uploadId) {
         String message = "The specified upload does not exist. The upload" +
