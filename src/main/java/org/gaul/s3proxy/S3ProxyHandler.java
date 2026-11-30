@@ -392,6 +392,22 @@ public class S3ProxyHandler {
     private static final Set<String> UNSUPPORTED_WRITE_PARAMETERS = Set.of(
             "policy"
     );
+    /**
+     * The query parameters each write dispatches on, by its method and by
+     * whether it names a bucket or an object; see checkWriteParameters.
+     */
+    private static final Map<String, Set<String>> WRITE_PARAMETERS = Map.of(
+            "PUT bucket", Set.of("acl", "encryption", "object-lock",
+                    "ownershipControls", "publicAccessBlock", "tagging",
+                    "versioning"),
+            "PUT object", Set.of("acl", "legal-hold", "partNumber",
+                    "retention", "tagging", "uploadId", "versionId"),
+            // A bucket's uploads are refused there with 405, as S3 does.
+            "POST bucket", Set.of("delete", "uploadId", "uploads"),
+            "POST object", Set.of("uploadId", "uploads"),
+            "DELETE bucket", Set.of("encryption", "ownershipControls",
+                    "publicAccessBlock", "tagging"),
+            "DELETE object", Set.of("tagging", "uploadId", "versionId"));
     /** The parameters that replace response headers on a read. */
     private static final Set<String> RESPONSE_HEADER_OVERRIDES = Set.of(
             "response-cache-control",
@@ -1491,6 +1507,7 @@ public class S3ProxyHandler {
         checkTagging(request, blobStore, /*anonymous=*/ false);
         checkBucketAccessControls(request, blobStore, path,
                 /*anonymous=*/ false);
+        checkWriteParameters(request, path);
 
         if (path.length > 2) {
             checkReservedBlobName(path[2]);
@@ -1545,20 +1562,8 @@ public class S3ProxyHandler {
                     response.setStatus(HttpServletResponse.SC_NO_CONTENT);
                     return;
                 }
-                // Bucket subresources that cannot be deleted must not fall
-                // through to DeleteBucket, which ignores the parameter and
-                // would remove the bucket itself.  S3 keeps adding them, so
-                // rather than name each one, DeleteBucket is what a request
-                // is only when nothing but its signature is in the query.
-                for (String parameter : Collections.list(
-                        request.getParameterNames())) {
-                    if (!isSigningParameter(parameter)) {
-                        logger.error("Unknown parameter {} deleting bucket {}",
-                                parameter, path[1]);
-                        throw new S3ProxyException(
-                                S3ErrorCode.NOT_IMPLEMENTED);
-                    }
-                }
+                // Anything else in the query was refused by
+                // checkWriteParameters, so this is DeleteBucket.
                 authorize(ctx, session, request, path,
                         S3Operation.DELETE_BUCKET);
                 handleContainerDelete(request, response, blobStore, path[1]);
@@ -2405,6 +2410,7 @@ public class S3ProxyHandler {
         checkTagging(request, blobStore, /*anonymous=*/ true);
         checkBucketAccessControls(request, blobStore, path,
                 /*anonymous=*/ true);
+        checkWriteParameters(request, path);
 
         if (path.length > 2) {
             checkReservedBlobName(path[2]);
@@ -4899,6 +4905,40 @@ public class S3ProxyHandler {
                                         .build())
                         .build());
         addCorsResponseHeader(request, response);
+    }
+
+    /**
+     * Refuse a write naming a query parameter its operation does not take.
+     * Every write dispatches on the subresource in its query and falls
+     * through to the plain operation when it finds none it knows, so a
+     * parameter it does not take was performed as a PutObject, a
+     * DeleteObject or a DeleteBucket: ?annotation replaced and deleted
+     * objects, and so did ?attributes and ?versioning, which belong to other
+     * operations.  S3 keeps adding subresources, so rather than refuse each
+     * by name, a write is what it is only when nothing but the parameters
+     * it takes and its signature are in the query.  A read is left alone,
+     * since one answered as the plain read changes nothing, and clients add
+     * parameters of their own to a GET, which S3 ignores.
+     */
+    private static void checkWriteParameters(HttpServletRequest request,
+            String[] path) {
+        String method = request.getMethod();
+        if (path.length < 2 || path[1].isEmpty() ||
+                !(method.equals("PUT") || method.equals("POST") ||
+                        method.equals("DELETE"))) {
+            return;
+        }
+        boolean object = path.length > 2 && !path[2].isEmpty();
+        Set<String> taken = requireNonNull(WRITE_PARAMETERS.get(
+                method + (object ? " object" : " bucket")));
+        for (String parameter : Collections.list(
+                request.getParameterNames())) {
+            if (!taken.contains(parameter) && !isSigningParameter(parameter)) {
+                logger.error("Unknown parameter {} with {} {}", parameter,
+                        method, request.getRequestURI());
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+            }
+        }
     }
 
     /**

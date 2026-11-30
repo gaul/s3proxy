@@ -291,12 +291,14 @@ public final class PresignedContentSha256Test {
      */
     @Test
     public void testRepeatedQueryParameterIsSigned() throws Exception {
+        // x-id, the operation name the AWS SDKs add, since a write refuses
+        // a parameter it does not take; it sorts after the X-Amz- ones.
         HttpResponse<String> response = put(presign(null, UNSIGNED,
-                "&zz=1&zz=2", "&zz=2&zz=1"), null);
+                "&x-id=1&x-id=2", "&x-id=2&x-id=1"), null);
         assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
 
-        response = put(presign(null, UNSIGNED, "&zz=1&zz=2", "&zz=1&zz=3"),
-                null);
+        response = put(presign(null, UNSIGNED, "&x-id=1&x-id=2",
+                "&x-id=1&x-id=3"), null);
         assertThat(response.statusCode()).isEqualTo(403);
     }
 

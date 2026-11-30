@@ -4376,6 +4376,66 @@ public final class AwsSdkTest {
     }
 
     /**
+     * A write naming a query parameter its operation does not take is
+     * refused rather than performed as the plain write.  S3 keeps adding
+     * subresources -- ?annotation replaced and deleted objects before it was
+     * refused by name -- so one S3Proxy has never heard of must not
+     * overwrite or delete anything, and neither may one S3Proxy knows from
+     * another operation, such as ?acl on a DELETE.
+     */
+    @Test
+    public void testUnknownWriteParameterIsRefused() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("kept"),
+                RequestBody.fromString("content"));
+
+        for (String parameter : List.of("s3-feature-from-the-future",
+                "acl", "attributes")) {
+            assertThatThrownBy(() -> client.deleteObject(b -> b
+                    .bucket(containerName).key("kept")
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            parameter, ""))))
+                    .as(parameter)
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+        }
+        for (String parameter : List.of("s3-feature-from-the-future",
+                "attributes", "versioning")) {
+            assertThatThrownBy(() -> client.putObject(b -> b
+                    .bucket(containerName).key("kept")
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            parameter, "")),
+                    RequestBody.fromString("replaced")))
+                    .as(parameter)
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+        }
+        assertThatThrownBy(() -> client.createMultipartUpload(b -> b
+                .bucket(containerName).key("kept")
+                .overrideConfiguration(o -> o.putRawQueryParameter(
+                        "s3-feature-from-the-future", ""))))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThatThrownBy(() -> client.deleteBucket(b -> b
+                .bucket(containerName)
+                .overrideConfiguration(o -> o.putRawQueryParameter(
+                        "acl", ""))))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("kept")).asUtf8String()).isEqualTo("content");
+        assertThat(client.listMultipartUploads(b -> b.bucket(containerName))
+                .uploads()).isEmpty();
+
+        // A read is answered as it was: clients add parameters of their
+        // own to a GET, a cache buster for one, and S3 ignores them.
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("kept").overrideConfiguration(o -> o
+                        .putRawQueryParameter("v", "123")))
+                .asUtf8String()).isEqualTo("content");
+    }
+
+    /**
      * S3Proxy keeps no annotations.  Before ?annotation was refused, putting
      * one replaced the object with it, deleting one deleted the object, and
      * listing them answered the object's bytes as a 500.

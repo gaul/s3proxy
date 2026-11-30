@@ -23,6 +23,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Random;
 
 import com.google.common.io.ByteSource;
@@ -297,6 +298,17 @@ public final class AnonymousBucketSubresourceTest {
                 "payload").statusCode()).isEqualTo(501);
         assertThat(send("PUT", object + "?renameObject", "").statusCode())
                 .isEqualTo(501);
+        // nor one S3Proxy has never heard of, or one another operation takes
+        for (String query : List.of("?s3-feature-from-the-future", "?acl",
+                "?attributes")) {
+            assertThat(send("DELETE", object + query, "").statusCode())
+                    .as(query).isEqualTo(501);
+        }
+        for (String query : List.of("?s3-feature-from-the-future",
+                "?attributes", "?versioning")) {
+            assertThat(send("PUT", object + query, "replaced").statusCode())
+                    .as(query).isEqualTo(501);
+        }
         // and a put naming tags answers to the same permission
         assertThat(httpClient.send(HttpRequest.newBuilder(
                         URI.create(baseUri + object))
