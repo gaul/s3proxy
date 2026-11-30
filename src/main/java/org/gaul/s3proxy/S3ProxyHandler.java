@@ -7823,17 +7823,11 @@ public class S3ProxyHandler {
             writeSimpleElement(xml, "PartNumberMarker", String.valueOf(
                     page.partNumberMarker() == null ? partNumberMarker :
                             page.partNumberMarker()));
-            // A backend that leaves the next marker out of a last page,
-            // as MiniStack 1.5.45 does, still gets S3's: the page's last
-            // part.
             Integer nextPartNumberMarker = page.nextPartNumberMarker();
-            if (nextPartNumberMarker == null) {
-                nextPartNumberMarker = page.parts().isEmpty() ? 0 :
-                        page.parts().get(page.parts().size() - 1)
-                                .partNumber();
+            if (nextPartNumberMarker != null) {
+                writeSimpleElement(xml, "NextPartNumberMarker",
+                        String.valueOf(nextPartNumberMarker));
             }
-            writeSimpleElement(xml, "NextPartNumberMarker",
-                    String.valueOf(nextPartNumberMarker));
             writeSimpleElement(xml, "MaxParts", String.valueOf(
                     page.maxParts() == null ? maxParts : page.maxParts()));
             writeSimpleElement(xml, "IsTruncated", String.valueOf(

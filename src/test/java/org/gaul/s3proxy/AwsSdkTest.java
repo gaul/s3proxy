@@ -4246,10 +4246,6 @@ public final class AwsSdkTest {
         // Azure and Swift grant read at the container
         assumeTrue(!blobStoreType.equals("azureblob") &&
                 !blobStoreType.equals("openstack-swift"));
-        // MiniStack 1.5.45, which the aws-s3 lane runs against, checks the
-        // ACL a CreateMultipartUpload names and then drops it, where S3
-        // documents it as the ACL of the object the upload completes.
-        assumeTrue(!blobStoreType.equals("aws-s3"));
         TestUtils.allowAcls(blobStore, containerName);
 
         // The access an upload is created with is the access the object it
