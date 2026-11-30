@@ -180,6 +180,11 @@ jobs:
       - name: Run STS tests with the AWS CLI
         run: |
           ./src/test/resources/run-sts-cli-tests.sh
+      # The stock CLI, whatever version the runner has, so that a request a
+      # new release starts sending shows up here first.
+      - name: Run aws s3 commands with the AWS CLI
+        run: |
+          ./src/test/resources/run-aws-cli-tests.sh s3proxy-filesystem.conf
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
@@ -384,6 +389,9 @@ jobs:
         with:
           name: surefire-reports-ministack
           path: target/surefire-reports/
+      - name: Run aws s3 commands with the AWS CLI on MiniStack
+        run: |
+          ./src/test/resources/run-aws-cli-tests.sh s3proxy-ministack.conf
 
       - name: Install s3-tests
         run: |
