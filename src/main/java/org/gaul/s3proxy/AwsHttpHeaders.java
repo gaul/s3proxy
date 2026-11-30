@@ -65,6 +65,8 @@ public final class AwsHttpHeaders {
     public static final String METADATA_DIRECTIVE = "x-amz-metadata-directive";
     public static final String MFA = "x-amz-mfa";
     public static final String MP_OBJECT_SIZE = "x-amz-mp-object-size";
+    public static final String OBJECT_ANNOTATION_DIRECTIVE =
+            "x-amz-object-annotation-directive";
     public static final String OBJECT_ATTRIBUTES = "x-amz-object-attributes";
     public static final String OBJECT_OWNERSHIP = "x-amz-object-ownership";
     public static final String OBJECT_LOCK_LEGAL_HOLD =
@@ -91,6 +93,7 @@ public final class AwsHttpHeaders {
     public static final String SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5 =
             "x-amz-server-side-encryption-customer-key-md5";
     public static final String STORAGE_CLASS = "x-amz-storage-class";
+    public static final String TAGGING_DIRECTIVE = "x-amz-tagging-directive";
     public static final String TRAILER = "x-amz-trailer";
     public static final String TRANSFER_ENCODING = "x-amz-te";
     public static final String USER_AGENT = "x-amz-user-agent";

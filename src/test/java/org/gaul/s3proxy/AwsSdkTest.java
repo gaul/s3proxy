@@ -4296,6 +4296,51 @@ public final class AwsSdkTest {
     }
 
     /**
+     * The AWS CLI names how a copy treats tags and annotations on every
+     * copy it makes, so S3's values for either must copy, and a value S3
+     * does not know is InvalidArgument.  See issue #1279.
+     */
+    @Test
+    public void testCopyObjectTaggingAndAnnotationDirectives()
+            throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("source"),
+                RequestBody.fromString("content"));
+
+        for (String tagging : List.of("COPY", "REPLACE")) {
+            for (String annotation : List.of("COPY", "EXCLUDE")) {
+                String key = "copy-" + tagging + "-" + annotation;
+                client.copyObject(b -> b.sourceBucket(containerName)
+                        .sourceKey("source").destinationBucket(containerName)
+                        .destinationKey(key)
+                        .taggingDirective(tagging)
+                        .annotationDirective(annotation));
+                assertThat(client.getObjectAsBytes(b -> b
+                        .bucket(containerName).key(key)).asUtf8String())
+                        .isEqualTo("content");
+            }
+        }
+
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("source")
+                .destinationBucket(containerName).destinationKey("bad")
+                .taggingDirective("MERGE")))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(400);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("InvalidArgument");
+                });
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("source")
+                .destinationBucket(containerName).destinationKey("bad")
+                .annotationDirective("REPLACE")))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(400);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("InvalidArgument");
+                });
+    }
+
+    /**
      * The ownership a CreateBucket naming an ACL needs on a store that keeps
      * S3's setting for it, since a bucket there takes no ACL unless it says
      * so; null elsewhere.  S3 itself also blocks public access on a new

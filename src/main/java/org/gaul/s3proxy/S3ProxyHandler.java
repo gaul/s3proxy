@@ -414,6 +414,7 @@ public class S3ProxyHandler {
             AwsHttpHeaders.METADATA_DIRECTIVE,
             AwsHttpHeaders.MFA,
             AwsHttpHeaders.MP_OBJECT_SIZE,
+            AwsHttpHeaders.OBJECT_ANNOTATION_DIRECTIVE,
             AwsHttpHeaders.OBJECT_ATTRIBUTES,
             AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD,
             AwsHttpHeaders.OBJECT_LOCK_MODE,
@@ -428,10 +429,17 @@ public class S3ProxyHandler {
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
             AwsHttpHeaders.STORAGE_CLASS,
+            AwsHttpHeaders.TAGGING_DIRECTIVE,
             AwsHttpHeaders.TRAILER,
             AwsHttpHeaders.TRANSFER_ENCODING,  // TODO: ignoring header
             AwsHttpHeaders.USER_AGENT
     );
+    /** The values S3 takes for x-amz-tagging-directive on a copy. */
+    private static final Set<String> TAGGING_DIRECTIVES = Set.of(
+            "COPY", "REPLACE");
+    /** The values S3 takes for x-amz-object-annotation-directive. */
+    private static final Set<String> ANNOTATION_DIRECTIVES = Set.of(
+            "COPY", "EXCLUDE");
     /** The bucket subresources S3 gates ACLs behind. */
     private static final Set<String> BUCKET_ACCESS_CONTROL_PARAMETERS = Set.of(
             "ownershipControls",
@@ -5678,6 +5686,19 @@ public class S3ProxyHandler {
         return (Session) request.getAttribute(SESSION_ATTRIBUTE);
     }
 
+    /**
+     * A copy directive header's value, or null when the request leaves it
+     * out; a value S3 does not know is InvalidArgument.
+     */
+    private static @Nullable String copyDirective(HttpServletRequest request,
+            String header, Set<String> values, String message) {
+        String value = request.getHeader(header);
+        if (value != null && !values.contains(value)) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, message);
+        }
+        return value;
+    }
+
     private void handleCopyBlob(HttpServletRequest request,
             HttpServletResponse response, BlobStore blobStore,
             @Nullable String requestIdentity,
@@ -5736,6 +5757,18 @@ public class S3ProxyHandler {
                 .sourceVersionId(sourceVersionId)
                 .destinationBucket(destContainerName)
                 .destinationKey(destBlobName);
+        // The copy's tags and annotations.  A store that keeps neither gives
+        // the copy none whichever way these go -- copying nothing, replacing
+        // with nothing, excluding nothing -- and one that keeps them, aws-s3,
+        // is told what the caller asked.  The AWS CLI sends both on every
+        // copy, so refusing them refused the CLI's copies.  A tag set to
+        // replace with arrives in x-amz-tagging, which is still refused.
+        copyRequest.taggingDirective(copyDirective(request,
+                AwsHttpHeaders.TAGGING_DIRECTIVE, TAGGING_DIRECTIVES,
+                "Unknown tagging directive."));
+        copyRequest.annotationDirective(copyDirective(request,
+                AwsHttpHeaders.OBJECT_ANNOTATION_DIRECTIVE,
+                ANNOTATION_DIRECTIVES, "Unknown annotation directive."));
         // A lock on a copy is the destination's: it names how long the new
         // object is kept, whatever the source was under.
         copyRequest.objectLockMode(
