@@ -4342,6 +4342,36 @@ public final class AwsSdkTest {
     }
 
     /**
+     * S3Proxy keeps no annotations.  Before ?annotation was refused, putting
+     * one replaced the object with it, deleting one deleted the object, and
+     * listing them answered the object's bytes as a 500.
+     */
+    @Test
+    public void testAnnotationsAreRefusedAndLeaveTheObject() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("annotated"),
+                RequestBody.fromString("content"));
+
+        assertThatThrownBy(() -> client.putObjectAnnotation(b -> b
+                .bucket(containerName).key("annotated")
+                .annotationName("name"),
+                RequestBody.fromString("payload")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThatThrownBy(() -> client.listObjectAnnotations(b -> b
+                .bucket(containerName).key("annotated")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThatThrownBy(() -> client.deleteObjectAnnotation(b -> b
+                .bucket(containerName).key("annotated")
+                .annotationName("name")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("annotated")).asUtf8String()).isEqualTo("content");
+    }
+
+    /**
      * S3Proxy keeps no tags, so an object's are the empty set S3 answers for
      * one never tagged, which is all the AWS CLI needs to copy it in parts,
      * and a bucket's are S3's NoSuchTagSet.  Writing either is still

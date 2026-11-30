@@ -344,22 +344,38 @@ public class S3ProxyHandler {
     /** An S3 composite ETag: the parts' MD5s hashed, then the part count. */
     private static final Pattern COMPOSITE_ETAG = Pattern.compile(
             "[0-9a-fA-F]{32}-([0-9]+)");
+    /**
+     * The subresources S3 names an operation with that S3Proxy does not
+     * implement, refused by {@link #checkSupportedParameters}.  One missing
+     * here is not refused but read as the plain operation on the object or
+     * bucket beside it: a PutObjectAnnotation replaced the object with the
+     * annotation and a DeleteObjectAnnotation deleted it.  So every name in
+     * S3's API that S3Proxy does not dispatch on belongs here.
+     */
     private static final Set<String> UNSUPPORTED_PARAMETERS = Set.of(
+            "abac",
             "accelerate",
             "analytics",
+            "annotation",
             "cors",
             "intelligent-tiering",
             "inventory",
             "lifecycle",
             "logging",
+            "metadataAnnotationTable",
             "metadataConfiguration",
+            "metadataInventoryTable",
+            "metadataJournalTable",
             "metadataTable",
             "metrics",
             "notification",
             "policyStatus",
+            "renameObject",
             "replication",
             "requestPayment",
             "restore",
+            "select",
+            "session",
             "torrent",
             "website"
     );

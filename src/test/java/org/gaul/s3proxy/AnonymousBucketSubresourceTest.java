@@ -288,6 +288,13 @@ public final class AnonymousBucketSubresourceTest {
                 .isEqualTo(501);
         assertThat(send("PUT", object + "?tagging",
                 "<Tagging><TagSet/></Tagging>").statusCode()).isEqualTo(501);
+        // S3's object annotations, which did the same until refused
+        assertThat(send("DELETE", object + "?annotation&annotationName=n",
+                "").statusCode()).isEqualTo(501);
+        assertThat(send("PUT", object + "?annotation&annotationName=n",
+                "payload").statusCode()).isEqualTo(501);
+        assertThat(send("PUT", object + "?renameObject", "").statusCode())
+                .isEqualTo(501);
         assertThat(get(object).body()).isEqualTo(CONTENT);
     }
 
