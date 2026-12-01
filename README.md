@@ -134,12 +134,13 @@ an identity and a credential, and `default` otherwise.  The wiki covers
 in more depth, including what a bearer token needs and how to move from
 S3Proxy 3.x's `jclouds.azureblob.auth=azureAd`.
 
-Three credentials are read only when the store is built, because nothing
-about them expires: an Azure account key, which the client copies out when it
-is created; a Google service account key, which mints and renews access
-tokens of its own; and the `sftp` password, presented once when the
-connection opens.  `openstack-swift` re-reads the supplier whenever the
-Keystone token it holds nears its expiry.
+An Azure account key does not expire, but it is rotated, so `azureblob`
+reads it from the supplier for every request too; the account itself stays
+the one the store was built for.  Two credentials are read only when the
+store is built, because nothing about them expires: a Google service account
+key, which mints and renews access tokens of its own, and the `sftp`
+password, presented once when the connection opens.  `openstack-swift`
+re-reads the supplier whenever the Keystone token it holds nears its expiry.
 
 ## Backend settings
 

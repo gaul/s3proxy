@@ -319,6 +319,8 @@ public final class AzureBlobStore implements BlobStore {
     private final Auth auth;
     /** The signature the client presents, under {@link Auth#SAS} only. */
     private final @Nullable AzureSasCredential sasCredential;
+    /** Keeps the client's key the supplier's, under {@link Auth#KEY}. */
+    private final @Nullable SharedKeyRefreshPolicy sharedKeyRefresh;
     /**
      * Report the ETag Azure mints under {@link #OPAQUE_ETAG_SUFFIX} rather
      * than bare.  S3 SDKs decode a dashless ETag as hex and abort the request
@@ -442,6 +444,7 @@ public final class AzureBlobStore implements BlobStore {
         }
         this.auth = auth == null ? Auth.infer(cred) : Auth.parse(auth, cred);
         AzureSasCredential sasCredential = null;
+        SharedKeyRefreshPolicy sharedKeyRefresh = null;
         if (this.auth == Auth.BEARER) {
             // The client sends the token as a bearer token, over TLS only,
             // and reads it from the supplier through SuppliedTokenCredential.
@@ -457,12 +460,17 @@ public final class AzureBlobStore implements BlobStore {
                     .credential(sasCredential)
                     .addPolicy(new SasRefreshPolicy(creds, sasCredential));
         } else if (this.auth == Auth.KEY) {
-            // An account key does not expire, and the builder copies it out
-            // of the credential rather than reading it again, so a supplier
-            // that rotates one is followed no further than here.
-            blobServiceClientBuilder.credential(
-                new AzureNamedKeyCredential(cred.identity(),
-                        cred.credential()));
+            // The client signs with the key the credential holds at the
+            // moment it signs, so SharedKeyRefreshPolicy keeps that key the
+            // one the supplier names: a rotated key takes effect without the
+            // client being rebuilt.
+            var keyCredential = new AzureNamedKeyCredential(cred.identity(),
+                    cred.credential());
+            sharedKeyRefresh = new SharedKeyRefreshPolicy(creds,
+                    keyCredential);
+            blobServiceClientBuilder
+                    .credential(keyCredential)
+                    .addPolicy(sharedKeyRefresh);
         } else {
             // DefaultAzureCredential checks the environment, the workload
             // identity token file, managed identity and the developer tools.
@@ -470,6 +478,7 @@ public final class AzureBlobStore implements BlobStore {
                 new DefaultAzureCredentialBuilder().build());
         }
         this.sasCredential = sasCredential;
+        this.sharedKeyRefresh = sharedKeyRefresh;
         // Build the sync and async clients once from a single builder so they
         // share one credential instance.  Rebuilding the credential per request
         // would defeat token caching and, for DefaultAzureCredential, trigger a
@@ -532,7 +541,12 @@ public final class AzureBlobStore implements BlobStore {
                 .setStartTime(OffsetDateTime.now());
         String token = switch (auth) {
         case SAS -> requireNonNull(sasCredential).getSignature();
-        case KEY -> fromClient.generateSas(values);
+        case KEY -> {
+            // Signed with the client's key, so with the supplier's latest
+            // rather than the one the last request happened to carry.
+            requireNonNull(sharedKeyRefresh).refresh();
+            yield fromClient.generateSas(values);
+        }
         case BEARER, DEFAULT -> {
             var userDelegationKey = blobServiceClient.getUserDelegationKey(
                     OffsetDateTime.now().minusMinutes(5), expiryTime);
@@ -4313,6 +4327,45 @@ public final class AzureBlobStore implements BlobStore {
             String sessionToken = creds.get().sessionToken();
             if (!Strings.isNullOrEmpty(sessionToken)) {
                 credential.update(sasToken(sessionToken));
+            }
+        }
+    }
+
+    /**
+     * Re-reads the account key from the credential supplier before each
+     * request, so that a rotated key takes effect without the client being
+     * rebuilt.  The client's shared key policy reads the key from the
+     * credential each time it signs.  The account stays the one the store
+     * was built for, since its endpoint names it; only the key follows the
+     * supplier.
+     */
+    private static final class SharedKeyRefreshPolicy
+            extends HttpPipelineSyncPolicy {
+        private final Supplier<Credentials> creds;
+        private final AzureNamedKeyCredential credential;
+
+        SharedKeyRefreshPolicy(Supplier<Credentials> creds,
+                AzureNamedKeyCredential credential) {
+            this.creds = creds;
+            this.credential = credential;
+        }
+
+        @Override
+        public HttpPipelinePosition getPipelinePosition() {
+            return HttpPipelinePosition.PER_CALL;
+        }
+
+        @Override
+        protected void beforeSendingRequest(HttpPipelineCallContext context) {
+            refresh();
+        }
+
+        /** Takes up the supplier's key, if it names one and it is new. */
+        void refresh() {
+            String key = creds.get().credential();
+            var current = credential.getAzureNamedKey();
+            if (!key.isEmpty() && !key.equals(current.getKey())) {
+                credential.update(current.getName(), key);
             }
         }
     }
