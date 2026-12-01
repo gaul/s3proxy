@@ -18,6 +18,23 @@ and *proxies* requests, enabling several use cases:
 [Docker Hub](https://hub.docker.com/r/andrewgaul/s3proxy/) hosts a Docker image
 and has instructions on how to run it.
 
+Configure the image with the same properties file as
+[without Docker](#usage-without-docker), mounted at
+`/etc/s3proxy/s3proxy.properties`:
+
+```
+docker run --publish 8080:80 \
+    --volume "$PWD/s3proxy.properties:/etc/s3proxy/s3proxy.properties:ro" \
+    andrewgaul/s3proxy
+```
+
+The file configures S3Proxy by itself: the image's `S3PROXY_*` and `JCLOUDS_*`
+variables are not read, so the file must set `s3proxy.endpoint` to an address
+the container listens on, e.g., `http://0.0.0.0:80`.  `LOG_LEVEL` and
+`S3PROXY_JAVA_OPTS` still apply.  Without a mounted file the image builds its
+configuration from the environment variables in the [Dockerfile](Dockerfile),
+which cover only some properties.
+
 ## Usage with Kubernetes
 
 [Reference manifests](examples/kubernetes/) show how to wire the Docker image
