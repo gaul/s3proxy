@@ -661,6 +661,29 @@ jobs:
             http://127.0.0.1:8080/smoke-bucket/payload | grep smoke-payload
           docker rm --force smoke-fs
 
+          # A mounted properties file configures the proxy in place of the
+          # environment variables: the image's default authorization is
+          # aws-v4, so an unsigned request succeeds only if the file is read.
+          mkdir smoke-conf
+          printf '%s\n' \
+            's3proxy.authorization=none' \
+            's3proxy.endpoint=http://0.0.0.0:80' \
+            'jclouds.provider=filesystem' \
+            'jclouds.filesystem.basedir=/data' \
+            > smoke-conf/s3proxy.properties
+          docker run --detach --name smoke-file \
+            --publish 127.0.0.1:8082:80 \
+            --volume "$PWD/smoke-conf:/etc/s3proxy:ro" s3proxy-smoke
+          for i in $(seq 30); do
+            if curl --silent --output /dev/null http://127.0.0.1:8082/; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent --show-error --request PUT \
+            http://127.0.0.1:8082/smoke-bucket
+          docker rm --force smoke-file
+
           # One HTTPS request to a real backend: a 403 AccessDenied proves
           # that the TLS handshake and CA trust validation succeeded and
           # that AWS rejected the bogus credentials; a missing crypto
@@ -689,6 +712,7 @@ jobs:
         if: failure()
         run: |
           docker logs smoke-fs || true
+          docker logs smoke-file || true
           docker logs smoke-tls || true
 
       - name: Login to DockerHub

@@ -21,9 +21,8 @@ done
 # credentials do not appear in the java command line, which is readable via
 # ps or /proc by anything sharing the pid namespace.  System properties
 # override the file, so S3PROXY_JAVA_OPTS -D flags still win.
-umask 077
-PROPERTIES_FILE=/tmp/s3proxy.properties
-awk 'function esc(s) {
+properties_from_environment() {
+    awk 'function esc(s) {
     gsub(/\\/, "\\\\", s);
     gsub(/\n/, "\\n", s);
     return s
@@ -81,7 +80,20 @@ BEGIN {
     prop("jclouds.endpoint", "JCLOUDS_ENDPOINT")
     prop("jclouds.region", "JCLOUDS_REGION")
     prop("jclouds.filesystem.basedir", "JCLOUDS_FILESYSTEM_BASEDIR")
-}' > "$PROPERTIES_FILE"
+}'
+}
+
+# A properties file mounted at /etc/s3proxy/s3proxy.properties configures
+# the proxy by itself and the environment variables above are not read, so
+# every property is available and none has two sources.  Kubernetes can mount
+# a ConfigMap or Secret holding that key at /etc/s3proxy.
+if [ -f /etc/s3proxy/s3proxy.properties ]; then
+    PROPERTIES_FILE=/etc/s3proxy/s3proxy.properties
+else
+    umask 077
+    PROPERTIES_FILE=/tmp/s3proxy.properties
+    properties_from_environment > "$PROPERTIES_FILE"
+fi
 
 # Defaults precede S3PROXY_JAVA_OPTS so callers can override them: the last
 # occurrence of an -XX flag wins and an explicit -Xmx beats MaxRAMPercentage.
