@@ -25,6 +25,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import org.gaul.s3proxy.auth.AuthenticationType;
 import org.gaul.s3proxy.blobstore.BlobStore;
@@ -63,6 +65,36 @@ public final class S3ProxyMetricsEndpointTest {
         return HttpClient.newHttpClient().send(
                 HttpRequest.newBuilder(URI.create(url)).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * The metrics, once {@code recorded} holds of them.  A request is
+     * counted after its response is complete -- the handler closes the
+     * writer, and the count follows in the servlet's finally -- so a scrape
+     * sent as soon as that response arrives can be answered before it.
+     */
+    private static String metricsOnce(String base,
+            Predicate<String> recorded) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            String metrics = get(base + "/metrics").body();
+            if (recorded.test(metrics) || System.nanoTime() > deadline) {
+                return metrics;
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    /** How many requests of one S3 operation the metrics have counted. */
+    private static long count(String metrics, String operation) {
+        return metrics.lines()
+                .filter(line -> line.startsWith(
+                        "http_server_request_duration_seconds_count{"))
+                .filter(line -> line.contains(
+                        "s3_operation=\"" + operation + "\""))
+                .mapToLong(line -> Long.parseLong(
+                        line.substring(line.lastIndexOf(' ') + 1)))
+                .sum();
     }
 
     @Test
@@ -141,7 +173,8 @@ public final class S3ProxyMetricsEndpointTest {
                     .hasSize(content.length);
         }
 
-        String metrics = get(base + "/metrics").body();
+        String metrics = metricsOnce(base, m ->
+                count(m, "PutObject") == 1 && count(m, "GetObject") == 2);
         assertThat(sum(metrics, "http_server_request_body_size_bytes",
                 "PutObject")).isEqualTo(1000);
         assertThat(sum(metrics, "http_server_response_body_size_bytes",
@@ -199,8 +232,9 @@ public final class S3ProxyMetricsEndpointTest {
         assertThat(get("http://127.0.0.1:" + s3Proxy.getPort() +
                 "/public-bucket").statusCode()).isEqualTo(200);
 
-        String metrics = get("http://127.0.0.1:" + s3Proxy.getPort() +
-                "/metrics").body();
+        String metrics = metricsOnce("http://127.0.0.1:" +
+                s3Proxy.getPort(),
+                m -> m.contains("s3_bucket=\"public-bucket\""));
         assertThat(metrics).contains("s3_operation=\"DeleteObject\"");
         assertThat(metrics).contains("url_scheme=\"http\"");
         assertThat(metrics).doesNotContain("chosen-scheme");
