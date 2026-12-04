@@ -118,6 +118,7 @@ import org.gaul.s3proxy.blobstore.MD5;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
+import org.gaul.s3proxy.blobstore.TrailingChecksum;
 import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.MultipartListing;
@@ -3315,10 +3316,17 @@ public final class AzureBlobStore implements BlobStore {
      * to the ID of an upload begun for another key than the request's.
      */
     private String openUploadNonce(MultipartUpload mpu) {
-        if (findStub(mpu) == null) {
+        openUpload(mpu);
+        return mpu.id();
+    }
+
+    /** The properties of the stub of an upload that is open. */
+    private BlobProperties openUpload(MultipartUpload mpu) {
+        BlobProperties stub = findStub(mpu);
+        if (stub == null) {
             throw S3Exceptions.noSuchUpload(mpu.id());
         }
-        return mpu.id();
+        return stub;
     }
 
     /**
@@ -3580,7 +3588,8 @@ public final class AzureBlobStore implements BlobStore {
                     MAXIMUM_MULTIPART_PART_SIZE + " bytes.", /*cause=*/ null);
         }
 
-        String nonce = openUploadNonce(mpu);
+        String nonce = mpu.id();
+        BlobProperties stub = openUpload(mpu);
         var asyncClient = createNonRetryingBlockBlobAsyncClient(
                 mpu.containerName(), mpu.blobName());
 
@@ -3604,6 +3613,19 @@ public final class AzureBlobStore implements BlobStore {
         }
         String blockId = PartBlocks.contentId(nonce, partNumber,
                 crcAlgorithm, crc);
+        // A CRC sent as a trailer arrives once the block's ID has gone to
+        // Azure, so the part is staged under an ID of this attempt's own,
+        // and a marker naming that ID records the CRC once the part is in.
+        // Only an upload whose checksum is made from it pays the marker.
+        UploadChecksum recorded = UploadChecksum.of(stub.getMetadata());
+        TrailingChecksum trailing = crcAlgorithm == null &&
+                is instanceof TrailingChecksum t && recorded != null &&
+                t.trailingAlgorithm() == recorded.algorithm() ? t : null;
+        String attempt = null;
+        if (trailing != null) {
+            attempt = PartBlocks.newAttempt();
+            blockId = PartBlocks.pendingId(nonce, partNumber, attempt);
+        }
 
         byte[] md5Hash;
         var digest = MD5.newDigest();
@@ -3626,6 +3648,17 @@ public final class AzureBlobStore implements BlobStore {
                     // not reached unless the service skipped the check
                     throw S3Exceptions.badDigest(/*cause=*/ null);
                 }
+            }
+
+            String trailingValue = trailing == null ? null :
+                    trailing.trailingValue();
+            byte[] trailingCrc = trailingValue == null ? null :
+                    decodeBase64(trailingValue);
+            if (trailing != null && trailingCrc != null) {
+                asyncClient.stageBlock(PartBlocks.markerId(nonce, partNumber,
+                        requireNonNull(attempt), trailing.trailingAlgorithm(),
+                        trailingCrc),
+                        Flux.just(ByteBuffer.wrap(new byte[1])), 1).block();
             }
 
         } catch (BlobStorageException bse) {
@@ -3872,12 +3905,14 @@ public final class AzureBlobStore implements BlobStore {
 
     /**
      * The block a completion's part names.  A part sent again replaces its
-     * block only when the new one has the same ID -- the same CRC, or none
-     * known either time.  Otherwise both stay staged, with nothing to say
-     * which came last, and the part's checksum in the completion picks
-     * between them: it names the one S3 would hold the part to.  Blocks of
-     * the form uploads used before are older than any of this one, and so
-     * are passed over when there are any.
+     * block only when the new one has the same ID -- the same header CRC,
+     * or none known either time; a part whose CRC came as a trailer has an
+     * ID of each attempt's own.  Otherwise both stay staged, with nothing
+     * to say which came last.  Blocks of the same bytes are one part, and
+     * otherwise the part's checksum in the completion picks between them:
+     * it names the one S3 would hold the part to.  Blocks of the form
+     * uploads used before are older than any of this one, and so are
+     * passed over when there are any.
      */
     private static PartBlocks.Block chooseBlock(int partNumber,
             CompletedPart part, List<PartBlocks.Block> staged) {
@@ -3918,9 +3953,10 @@ public final class AzureBlobStore implements BlobStore {
                                 block.crc(assertedAlgorithm)))
                         .toList();
         PartBlocks.Block chosen;
-        if (candidates.size() == 1) {
+        if (candidates.size() == 1 || sameContent(candidates)) {
             chosen = candidates.get(0);
-        } else if (matching.size() == 1) {
+        } else if (!matching.isEmpty()) {
+            // more than one only when they are the same bytes sent again
             chosen = matching.get(0);
         } else if (assertedAlgorithm != null && candidates.stream().allMatch(
                 block -> block.crc(assertedAlgorithm) != null)) {
@@ -3943,6 +3979,24 @@ public final class AzureBlobStore implements BlobStore {
             }
         }
         return chosen;
+    }
+
+    /**
+     * Whether a part's blocks are the same bytes staged more than once, a
+     * retry of a part whose CRC came as a trailer, say, which stages under
+     * an ID of each attempt's own: every one of the same length and the
+     * same known CRC.
+     */
+    private static boolean sameContent(List<PartBlocks.Block> blocks) {
+        PartBlocks.Block first = blocks.get(0);
+        FlexChecksum algorithm = first.algorithm();
+        byte[] crc = first.recordedCrc();
+        if (first.empty() || algorithm == null || crc == null) {
+            return false;
+        }
+        return blocks.stream().allMatch(block -> !block.empty() &&
+                block.length() == first.length() &&
+                Arrays.equals(crc, block.crc(algorithm)));
     }
 
     private static byte @Nullable [] decodeBase64(String value) {
@@ -3988,14 +4042,14 @@ public final class AzureBlobStore implements BlobStore {
 
         // by part number, since a part may have been staged under more
         // than one block ID; see chooseBlock
-        var blocks = new java.util.TreeMap<Integer, List<PartBlocks.Block>>();
+        var sizes = new java.util.HashMap<String, Long>();
         for (var properties : staged) {
-            var block = PartBlocks.parse(nonce, properties.getName(),
-                    properties.getSizeLong());
-            if (block != null) {
-                blocks.computeIfAbsent(block.partNumber(),
-                        partNumber -> new ArrayList<>()).add(block);
-            }
+            sizes.put(properties.getName(), properties.getSizeLong());
+        }
+        var blocks = new java.util.TreeMap<Integer, List<PartBlocks.Block>>();
+        for (var block : PartBlocks.parseAll(nonce, sizes)) {
+            blocks.computeIfAbsent(block.partNumber(),
+                    partNumber -> new ArrayList<>()).add(block);
         }
 
         // the block ids carry the part number zero-padded, but they are

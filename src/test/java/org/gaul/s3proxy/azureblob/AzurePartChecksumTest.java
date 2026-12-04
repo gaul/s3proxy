@@ -40,6 +40,7 @@ import org.gaul.s3proxy.TestUtils;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.TrailingChecksum;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
@@ -273,6 +274,115 @@ public final class AzurePartChecksumTest {
         blobStore.completeMultipartUpload(mpu, complete(part(1), part(2)));
         try (var is = blobStore.getBlob(container, KEY)) {
             assertThat(is.readAllBytes()).isEqualTo(Bytes.concat(part1, part2));
+        }
+    }
+
+    /**
+     * A CRC sent as a trailer is recorded once the part is in, and a part
+     * sent again with the same bytes is the same part.
+     */
+    @Test
+    public void testTrailerCrcIsKept() throws Exception {
+        var mpu = initiate(ChecksumAlgorithm.CRC64_NVME,
+                ChecksumType.FULL_OBJECT);
+        byte[] part1 = bytes("first part");
+        byte[] part2 = bytes("second");
+        uploadPartWithTrailer(mpu, 1, part1, FlexChecksum.CRC64NVME);
+        uploadPartWithTrailer(mpu, 1, part1, FlexChecksum.CRC64NVME);
+        uploadPartWithTrailer(mpu, 2, part2, FlexChecksum.CRC64NVME);
+
+        String whole = crc(FlexChecksum.CRC64NVME,
+                Bytes.concat(part1, part2));
+        var response = blobStore.completeMultipartUpload(mpu,
+                complete(part(1), part(2)).toBuilder()
+                        .checksumCRC64NVME(whole).build());
+        assertThat(response.checksumCRC64NVME()).isEqualTo(whole);
+        assertThat(blobStore.blobMetadata(container, KEY).metadata())
+                .containsEntry(FlexChecksum.CRC64NVME.metadataKey(), whole);
+        try (var is = blobStore.getBlob(container, KEY)) {
+            assertThat(is.readAllBytes()).isEqualTo(
+                    Bytes.concat(part1, part2));
+        }
+    }
+
+    /** Trailer and header CRCs mix within one upload. */
+    @Test
+    public void testTrailerAndHeaderCrcsMix() throws Exception {
+        var mpu = initiate(ChecksumAlgorithm.CRC32_C,
+                ChecksumType.FULL_OBJECT);
+        byte[] part1 = bytes("first part");
+        byte[] part2 = bytes("second");
+        uploadPart(mpu, 1, part1, FlexChecksum.CRC32C);
+        uploadPartWithTrailer(mpu, 2, part2, FlexChecksum.CRC32C);
+
+        var response = blobStore.completeMultipartUpload(mpu,
+                complete(part(1), part(2, FlexChecksum.CRC32C,
+                        crc(FlexChecksum.CRC32C, part2))));
+        assertThat(response.checksumCRC32C()).isEqualTo(
+                crc(FlexChecksum.CRC32C, Bytes.concat(part1, part2)));
+    }
+
+    /**
+     * A part sent again with other bytes, each time with a trailer, is
+     * picked by the checksum the completion names, as with headers.
+     */
+    @Test
+    public void testTrailerPartSentAgainIsPickedByItsChecksum()
+            throws Exception {
+        var mpu = initiate(ChecksumAlgorithm.CRC64_NVME,
+                ChecksumType.FULL_OBJECT);
+        byte[] first = bytes("first try");
+        byte[] second = bytes("second try");
+        uploadPartWithTrailer(mpu, 1, first, FlexChecksum.CRC64NVME);
+        uploadPartWithTrailer(mpu, 1, second, FlexChecksum.CRC64NVME);
+
+        assertThatThrownBy(() -> blobStore.completeMultipartUpload(mpu,
+                complete(part(1))))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("InvalidRequest"));
+        var response = blobStore.completeMultipartUpload(mpu,
+                complete(part(1, FlexChecksum.CRC64NVME,
+                        crc(FlexChecksum.CRC64NVME, second))));
+        assertThat(response.checksumCRC64NVME()).isEqualTo(
+                crc(FlexChecksum.CRC64NVME, second));
+        try (var is = blobStore.getBlob(container, KEY)) {
+            assertThat(is.readAllBytes()).isEqualTo(second);
+        }
+    }
+
+    private void uploadPartWithTrailer(MultipartUpload mpu, int partNumber,
+            byte[] content, FlexChecksum algorithm) {
+        blobStore.uploadMultipartPart(mpu, UploadPartRequest.builder()
+                .bucket(container).key(KEY).uploadId(mpu.id())
+                .partNumber(partNumber)
+                .contentLength((long) content.length).build(),
+                new Trailed(content, algorithm, crc(algorithm, content)));
+    }
+
+    /**
+     * A body whose CRC, like an aws-chunked trailer, is known only once it
+     * has been read to its end.
+     */
+    private static final class Trailed extends ByteArrayInputStream
+            implements TrailingChecksum {
+        private final FlexChecksum algorithm;
+        private final String value;
+
+        Trailed(byte[] content, FlexChecksum algorithm, String value) {
+            super(content);
+            this.algorithm = algorithm;
+            this.value = value;
+        }
+
+        @Override
+        public FlexChecksum trailingAlgorithm() {
+            return algorithm;
+        }
+
+        @Override
+        public synchronized @Nullable String trailingValue() {
+            return available() == 0 ? value : null;
         }
     }
 

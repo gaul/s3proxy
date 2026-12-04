@@ -16,10 +16,17 @@
 
 package org.gaul.s3proxy.azureblob;
 
+import static java.util.Objects.requireNonNull;
+
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 
 import com.google.common.hash.Hashing;
 
@@ -44,11 +51,21 @@ import org.jspecify.annotations.Nullable;
  * on the same blob.  The kind is {@code e} for a part of no bytes, which
  * Azure stages no block of and so is kept as a one-byte placeholder,
  * {@code -} for a part whose CRC is not known, and otherwise names the
- * algorithm of the CRC that follows.  The CRC is known only when the
- * client sent it as a header; one sent as a trailer arrives after the ID
- * was sent to Azure.  The CRC was checked against the part as it was
- * staged: a part that does not match it is refused before its last bytes
- * reach Azure, which stages no block from a short body.
+ * algorithm of the CRC that follows.  The CRC was checked against the part
+ * as it was staged: a part that does not match it is refused before its
+ * last bytes reach Azure, which stages no block from a short body.
+ *
+ * <p>A CRC the client sends as a header is known before the part is
+ * staged, and goes in its ID.  One sent as an aws-chunked trailer arrives
+ * after the ID has gone to Azure, so the part is staged as {@code p},
+ * pending, under 16 random hex digits of its own, and once the trailer has
+ * been checked a one-byte marker block records the CRC: its tag is that of
+ * the upload ID and those digits, and the rest is the part number, kind and
+ * CRC as above.  Each attempt at the part has its own digits, so a marker
+ * names the bytes it was checked against and no other; a pending part
+ * without one, its upload cut short after the part was staged, has no
+ * known CRC.  Markers are never committed, and Azure discards them, like
+ * every other uncommitted block, when the blob is next committed.
  *
  * <p>Azure refuses a block whose ID is not as long as the IDs of the blocks
  * already staged on the blob, so the length is that of the IDs uploads used
@@ -65,6 +82,8 @@ final class PartBlocks {
             CRC_LENGTH;
     private static final char EMPTY = 'e';
     private static final char UNKNOWN = '-';
+    private static final char PENDING = 'p';
+    private static final SecureRandom RANDOM = new SecureRandom();
     private static final String LEGACY_CONTENT_SEPARATOR = ":";
     private static final String LEGACY_EMPTY_SEPARATOR = ";";
 
@@ -113,6 +132,81 @@ final class PartBlocks {
         return encode(uploadId, partNumber, kind(algorithm), toLong(crc));
     }
 
+    /** Fresh digits naming one attempt at a part whose CRC is pending. */
+    static String newAttempt() {
+        return HexFormat.of().toHexDigits(RANDOM.nextLong());
+    }
+
+    /**
+     * The ID of a part with content whose CRC will arrive after it, staged
+     * under the digits of this attempt at it.
+     */
+    static String pendingId(String uploadId, int partNumber, String attempt) {
+        return encode(tag(uploadId), partNumber, PENDING, attempt);
+    }
+
+    /**
+     * The ID of the marker recording the CRC of the part staged under
+     * {@link #pendingId} with the same attempt.
+     */
+    static String markerId(String uploadId, int partNumber, String attempt,
+            FlexChecksum algorithm, byte[] crc) {
+        return encode(tag(uploadId + "/" + attempt), partNumber,
+                kind(algorithm), HexFormat.of().toHexDigits(toLong(crc)));
+    }
+
+    /**
+     * The blocks of this upload among those staged on the blob, by ID and
+     * size, each pending part with the CRC its marker records.  The
+     * markers, and anything else staged there, are left out.
+     */
+    static List<Block> parseAll(String uploadId, Map<String, Long> staged) {
+        // every 42-byte ID by its tag and part number, where a marker is
+        // looked up
+        var byPrefix = new HashMap<String, String>();
+        for (String id : staged.keySet()) {
+            String raw = decode(id);
+            if (raw != null && raw.length() == LENGTH) {
+                byPrefix.put(raw.substring(0, TAG_LENGTH + PART_NUMBER_LENGTH),
+                        raw);
+            }
+        }
+        var blocks = new ArrayList<Block>();
+        for (var entry : staged.entrySet()) {
+            Block block = parse(uploadId, entry.getKey(), entry.getValue());
+            if (block == null) {
+                continue;
+            }
+            String raw = requireNonNull(decode(entry.getKey()));
+            if (!block.legacy() && raw.charAt(TAG_LENGTH +
+                    PART_NUMBER_LENGTH) == PENDING) {
+                String attempt = raw.substring(LENGTH - CRC_LENGTH);
+                String marker = byPrefix.get(tag(uploadId + "/" + attempt) +
+                        raw.substring(TAG_LENGTH,
+                                TAG_LENGTH + PART_NUMBER_LENGTH));
+                if (marker != null) {
+                    block = withCrc(block, marker);
+                }
+            }
+            blocks.add(block);
+        }
+        return blocks;
+    }
+
+    /** The pending block with the CRC its marker records, if it can. */
+    private static Block withCrc(Block block, String marker) {
+        FlexChecksum algorithm = algorithm(marker.charAt(
+                TAG_LENGTH + PART_NUMBER_LENGTH));
+        Long value = hexValue(marker.substring(LENGTH - CRC_LENGTH));
+        if (algorithm == null || value == null) {
+            return block;
+        }
+        return new Block(block.id(), block.partNumber(), block.size(),
+                /*empty=*/ false, algorithm, toBytes(value,
+                        algorithm.newChecksum().getChecksumBytes().length),
+                /*legacy=*/ false);
+    }
+
     /** The ID of the placeholder of a part of no bytes. */
     static String emptyId(String uploadId, int partNumber) {
         return encode(uploadId, partNumber, EMPTY, 0);
@@ -124,14 +218,8 @@ final class PartBlocks {
      * blocks among them.
      */
     static @Nullable Block parse(String uploadId, String id, long size) {
-        String raw;
-        try {
-            raw = new String(Base64.getDecoder().decode(id),
-                    StandardCharsets.UTF_8);
-        } catch (IllegalArgumentException iae) {
-            return null;
-        }
-        if (raw.length() != LENGTH) {
+        String raw = decode(id);
+        if (raw == null || raw.length() != LENGTH) {
             return null;
         }
         String legacyContent = uploadId + LEGACY_CONTENT_SEPARATOR;
@@ -155,14 +243,11 @@ final class PartBlocks {
             return null;
         }
         char kind = raw.charAt(TAG_LENGTH + PART_NUMBER_LENGTH);
-        String hex = raw.substring(TAG_LENGTH + PART_NUMBER_LENGTH + 1);
-        long value;
-        try {
-            value = HexFormat.fromHexDigitsToLong(hex);
-        } catch (IllegalArgumentException iae) {
+        Long value = hexValue(raw.substring(LENGTH - CRC_LENGTH));
+        if (value == null) {
             return null;
         }
-        if (kind == EMPTY || kind == UNKNOWN) {
+        if (kind == EMPTY || kind == UNKNOWN || kind == PENDING) {
             return new Block(id, partNumber, size, kind == EMPTY,
                     /*algorithm=*/ null, /*recordedCrc=*/ null,
                     /*legacy=*/ false);
@@ -179,10 +264,35 @@ final class PartBlocks {
 
     private static String encode(String uploadId, int partNumber, char kind,
             long crc) {
-        String raw = tag(uploadId) + "%05d".formatted(partNumber) + kind +
-                HexFormat.of().toHexDigits(crc);
+        return encode(tag(uploadId), partNumber, kind,
+                HexFormat.of().toHexDigits(crc));
+    }
+
+    private static String encode(String tag, int partNumber, char kind,
+            String digits) {
+        String raw = tag + "%05d".formatted(partNumber) + kind + digits;
         return Base64.getEncoder().encodeToString(
                 raw.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static @Nullable String decode(String id) {
+        try {
+            return new String(Base64.getDecoder().decode(id),
+                    StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException iae) {
+            return null;
+        }
+    }
+
+    private static @Nullable Long hexValue(String hex) {
+        if (hex.length() != CRC_LENGTH) {
+            return null;
+        }
+        try {
+            return HexFormat.fromHexDigitsToLong(hex);
+        } catch (IllegalArgumentException iae) {
+            return null;
+        }
     }
 
     private static String tag(String uploadId) {

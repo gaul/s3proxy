@@ -120,6 +120,7 @@ import org.gaul.s3proxy.checksum.ChecksumValidatingInputStream;
 import org.gaul.s3proxy.checksum.ChunkedInputStream;
 import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.gaul.s3proxy.checksum.MpuChecksums;
+import org.gaul.s3proxy.checksum.TrailingChecksumInputStream;
 import org.gaul.s3proxy.sts.Session;
 import org.gaul.s3proxy.sts.SessionPolicy;
 import org.gaul.s3proxy.sts.SessionToken;
@@ -8619,6 +8620,13 @@ public class S3ProxyHandler {
         if (checksum != null) {
             checksumValue = request.getHeader(checksum.header());
             is = checksum.wrapValidator(is, checksumValue, contentLength);
+        } else if (chunked != null && decodedContentLengthString != null &&
+                chunked.trailerAlgorithm() != null) {
+            // The limit above reads the trailer, and checks the part against
+            // it, before it hands the store the last byte, so a store that
+            // has stored the part may record the trailer as its checksum.
+            is = new TrailingChecksumInputStream(is, chunked,
+                    chunked.trailerAlgorithm());
         }
 
         String partNumberString = request.getParameter("partNumber");

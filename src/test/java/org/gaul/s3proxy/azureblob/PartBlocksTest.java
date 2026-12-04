@@ -21,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 
 import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.checksum.FlexChecksum;
@@ -108,6 +109,44 @@ public final class PartBlocksTest {
         assertThat(empty).isNotNull();
         assertThat(empty.legacy()).isTrue();
         assertThat(empty.empty()).isTrue();
+    }
+
+    /**
+     * A part whose CRC came as a trailer is staged under an ID of its
+     * attempt's own, and a marker naming that attempt records the CRC.
+     */
+    @Test
+    public void testMarkerRecordsPendingCrc() {
+        byte[] crc = crc(FlexChecksum.CRC64NVME, "content");
+        String attempt = PartBlocks.newAttempt();
+        String pending = PartBlocks.pendingId(uploadId, 5, attempt);
+        String marker = PartBlocks.markerId(uploadId, 5, attempt,
+                FlexChecksum.CRC64NVME, crc);
+        assertThat(Base64.getDecoder().decode(pending))
+                .hasSize(PartBlocks.LENGTH);
+        assertThat(Base64.getDecoder().decode(marker))
+                .hasSize(PartBlocks.LENGTH);
+
+        // another attempt at the part, cut short before its marker, and
+        // the marker of an attempt at another part
+        String unmarked = PartBlocks.pendingId(uploadId, 5,
+                PartBlocks.newAttempt());
+        String otherPart = PartBlocks.markerId(uploadId, 6, attempt,
+                FlexChecksum.CRC64NVME, crc(FlexChecksum.CRC64NVME, "x"));
+
+        var blocks = PartBlocks.parseAll(uploadId, Map.of(pending, 7L,
+                marker, 1L, unmarked, 9L, otherPart, 1L));
+        assertThat(blocks).hasSize(2);
+        var marked = blocks.stream()
+                .filter(block -> block.id().equals(pending)).findFirst()
+                .orElseThrow();
+        assertThat(marked.partNumber()).isEqualTo(5);
+        assertThat(marked.length()).isEqualTo(7);
+        assertThat(marked.crc(FlexChecksum.CRC64NVME)).isEqualTo(crc);
+        var cutShort = blocks.stream()
+                .filter(block -> block.id().equals(unmarked)).findFirst()
+                .orElseThrow();
+        assertThat(cutShort.crc(FlexChecksum.CRC64NVME)).isNull();
     }
 
     /** Every upload to a key stages its blocks on the same blob. */

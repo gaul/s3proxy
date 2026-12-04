@@ -1141,6 +1141,73 @@ public final class AwsSdkTest {
         assertThat(headResponse.checksumCRC64NVME()).isEqualTo(wholeChecksum);
     }
 
+    /**
+     * The SDK computes a part's CRC as it sends the part and sends it as an
+     * aws-chunked trailer, which arrives after the part.  The object's
+     * checksum is still made from the parts' and kept.
+     */
+    @Test
+    public void testMultipartUploadTrailerChecksumIsKept() throws Exception {
+        assumeTrue(blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum());
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+        // ministackorg/ministack#2867: FULL_OBJECT completes as COMPOSITE
+        assumeTrue(!blobStoreType.equals("aws-s3") ||
+                backendEndpoint.isEmpty());
+
+        var key = "testMultipartUploadTrailerChecksumIsKept";
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+        var wholeChecksum = crc32cWireForm(whole);
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.CRC32_C)
+                .checksumType(ChecksumType.FULL_OBJECT)).uploadId();
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1)
+                        .checksumAlgorithm(ChecksumAlgorithm.CRC32_C),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2)
+                        .checksumAlgorithm(ChecksumAlgorithm.CRC32_C),
+                RequestBody.fromBytes(part2));
+        assertThat(partResponse1.checksumCRC32C()).isEqualTo(
+                crc32cWireForm(part1));
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .multipartUpload(CompletedMultipartUpload.builder()
+                                .parts(
+                                        CompletedPart.builder().partNumber(1)
+                                                .eTag(partResponse1.eTag())
+                                                .checksumCRC32C(partResponse1
+                                                        .checksumCRC32C())
+                                                .build(),
+                                        CompletedPart.builder().partNumber(2)
+                                                .eTag(partResponse2.eTag())
+                                                .checksumCRC32C(partResponse2
+                                                        .checksumCRC32C())
+                                                .build())
+                                .build()));
+        assertThat(completeResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(completeResponse.checksumCRC32C()).isEqualTo(wholeChecksum);
+
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumMode(ChecksumMode.ENABLED));
+        assertThat(headResponse.checksumCRC32C()).isEqualTo(wholeChecksum);
+    }
+
     private static String crc64NvmeWireForm(byte[] content) {
         var checksum = FlexChecksum.CRC64NVME.newChecksum();
         checksum.update(content, 0, content.length);
