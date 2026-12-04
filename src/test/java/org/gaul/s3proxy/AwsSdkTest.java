@@ -1271,8 +1271,9 @@ public final class AwsSdkTest {
             assertThat(listParts.checksumType()).isNull();
             assertThat(listParts.parts()).hasSize(1);
             // aws-s3 lists what the backend does, and MiniStack 1.5.46 lists
-            // the part's checksum, where S3 lists none.  S3 itself has no
-            // endpoint in the configuration.
+            // the part's checksum, where S3 lists none
+            // (ministackorg/ministack#2869).  S3 itself has no endpoint in
+            // the configuration.
             if (!blobStoreType.equals("aws-s3") || backendEndpoint.isEmpty()) {
                 assertThat(listParts.parts().get(0).checksumCRC32C())
                         .isNull();
