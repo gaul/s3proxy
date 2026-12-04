@@ -1049,8 +1049,10 @@ public final class AwsSdkTest {
         assertThat(completeResponse.checksumCRC64NVME()).isEqualTo(
                 wholeChecksum);
 
-        // only the stores whose parts S3Proxy reads back keep it
-        if (blobStore.readsMultipartParts() &&
+        // kept by the stores whose parts S3Proxy reads back, and by those
+        // that make it from the part checksums they recorded
+        if ((blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum()) &&
                 !Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
             HeadObjectResponse headResponse = client.headObject(
                     b -> b.bucket(containerName).key(key)
@@ -1060,6 +1062,83 @@ public final class AwsSdkTest {
             assertThat(headResponse.checksumCRC64NVME()).isEqualTo(
                     wholeChecksum);
         }
+    }
+
+    /**
+     * The completion aws s3 cp makes: each part sent its CRC64NVME as a
+     * header, and the completion names none of them, only, when asked to,
+     * the checksum of the whole object, which is held to the parts.
+     */
+    @Test
+    public void testMultipartUploadCrc64NvmeObjectChecksumOnly()
+            throws Exception {
+        assumeTrue(blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum());
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+        // ministackorg/ministack#2867, as above
+        assumeTrue(!blobStoreType.equals("aws-s3") ||
+                backendEndpoint.isEmpty());
+
+        var key = "testMultipartUploadCrc64NvmeObjectChecksumOnly";
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+        var wholeChecksum = crc64NvmeWireForm(whole);
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.CRC64_NVME)).uploadId();
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part1)),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part2)),
+                RequestBody.fromBytes(part2));
+        var parts = CompletedMultipartUpload.builder()
+                .parts(
+                        CompletedPart.builder().partNumber(1)
+                                .eTag(partResponse1.eTag()).build(),
+                        CompletedPart.builder().partNumber(2)
+                                .eTag(partResponse2.eTag()).build())
+                .build();
+
+        try {
+            client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .checksumType(ChecksumType.FULL_OBJECT)
+                    .checksumCRC64NVME(crc64NvmeWireForm(part1))
+                    .multipartUpload(parts));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "BadDigest");
+        }
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .checksumType(ChecksumType.FULL_OBJECT)
+                        .checksumCRC64NVME(wholeChecksum)
+                        .multipartUpload(parts));
+        assertThat(completeResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(completeResponse.checksumCRC64NVME()).isEqualTo(
+                wholeChecksum);
+
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumMode(ChecksumMode.ENABLED));
+        assertThat(headResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(headResponse.checksumCRC64NVME()).isEqualTo(wholeChecksum);
     }
 
     private static String crc64NvmeWireForm(byte[] content) {

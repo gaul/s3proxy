@@ -31,6 +31,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
@@ -121,6 +122,8 @@ import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
+import org.gaul.s3proxy.checksum.MpuChecksums;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -135,6 +138,7 @@ import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -226,6 +230,14 @@ public final class AzureBlobStore implements BlobStore {
     private static final String TARGET_BLOB_NAME_METADATA =
             "s3proxy_target_blob_name";
     /**
+     * Metadata entry on a stub blob recording the checksum the upload was
+     * created with, as its algorithm and type -- "CRC64NVME FULL_OBJECT" --
+     * which S3 holds the completion to and the request completing it need
+     * not restate.
+     */
+    private static final String UPLOAD_CHECKSUM_METADATA =
+            "s3proxy_upload_checksum";
+    /**
      * The suffix S3 gives the ETag of an object assembled from parts, and with
      * it the standing signal that the value is not a hash of the content: a
      * client seeing a dash skips its integrity check instead of decoding the
@@ -234,8 +246,6 @@ public final class AzureBlobStore implements BlobStore {
      * suffix and arrives at a condition wearing it.
      */
     private static final String OPAQUE_ETAG_SUFFIX = "-1";
-    /** In a block ID, between the nonce and the number of an empty part. */
-    private static final String EMPTY_PART_SEPARATOR = ";";
     private static final int STATUS_NOT_FOUND = 404;
     /** S3's name for the version of an object written while unversioned. */
     private static final String NULL_VERSION_ID = "null";
@@ -919,7 +929,8 @@ public final class AzureBlobStore implements BlobStore {
 
     private static boolean isReservedMetadataKey(String key) {
         return key.equalsIgnoreCase(DELETE_MARKER_KEY) ||
-                key.equalsIgnoreCase(TARGET_BLOB_NAME_METADATA);
+                key.equalsIgnoreCase(TARGET_BLOB_NAME_METADATA) ||
+                key.equalsIgnoreCase(UPLOAD_CHECKSUM_METADATA);
     }
 
     /** The entries of a listing page and the marker onward from it. */
@@ -2995,6 +3006,14 @@ public final class AzureBlobStore implements BlobStore {
         stubMetadata.putAll(userMetadata);
         stubMetadata.put(TARGET_BLOB_NAME_METADATA,
                 encodeTargetBlobName(targetBlobName));
+        FlexChecksum checksumAlgorithm = request.checksumAlgorithm() == null ?
+                null : FlexChecksum.fromAlgorithmName(
+                        request.checksumAlgorithmAsString());
+        if (checksumAlgorithm != null && request.checksumType() != null) {
+            stubMetadata.put(UPLOAD_CHECKSUM_METADATA,
+                    checksumAlgorithm.name() + " " +
+                    request.checksumTypeAsString());
+        }
         uploadOptions.setMetadata(stubMetadata);
         if (request.storageClass() != null && request.storageClass() != StorageClass.STANDARD) {
             uploadOptions.setTier(toAccessTier(request.storageClass()));
@@ -3132,18 +3151,20 @@ public final class AzureBlobStore implements BlobStore {
     }
 
     /**
-     * The stub carries the caller's metadata alongside our own entry, and
+     * The stub carries the caller's metadata alongside our own entries, and
      * completeMultipartUpload copies that map onto the finished blob.  Drop the
-     * internal entry so it does not surface as caller metadata.
+     * internal entries so they do not surface as caller metadata.
      */
-    private static Map<String, String> withoutTargetBlobName(
+    private static Map<String, String> withoutUploadState(
             @Nullable Map<String, String> metadata) {
         if (metadata == null) {
             return Map.of();
         }
         var result = new java.util.LinkedHashMap<String, String>();
         for (var entry : metadata.entrySet()) {
-            if (!entry.getKey().equalsIgnoreCase(TARGET_BLOB_NAME_METADATA)) {
+            if (!entry.getKey().equalsIgnoreCase(TARGET_BLOB_NAME_METADATA) &&
+                    !entry.getKey().equalsIgnoreCase(
+                            UPLOAD_CHECKSUM_METADATA)) {
                 result.put(entry.getKey(), entry.getValue());
             }
         }
@@ -3379,7 +3400,7 @@ public final class AzureBlobStore implements BlobStore {
         var stubMetadata = stubProperties.getMetadata();
         String targetBlobName = mpu.blobName();
 
-        var userMetadata = withoutTargetBlobName(stubMetadata);
+        var userMetadata = withoutUploadState(stubMetadata);
         var contentMetadata = toContentMetadata(stubProperties);
         var tier = stubProperties.getAccessTier();
 
@@ -3406,47 +3427,61 @@ public final class AzureBlobStore implements BlobStore {
                 .getBlobClient(targetBlobName)
                 .getBlockBlobClient();
 
-        var blockMap = staged.blocks();
-
+        UploadChecksum recorded = UploadChecksum.of(stubMetadata);
         var blockIds = ImmutableList.<String>builder();
+        // the part checksums the object's is made from, while every part
+        // has one recorded
+        var partChecksums = recorded == null ? null :
+                new ArrayList<MpuChecksums.PartChecksum>();
 
-        for (int i = 0; i < parts.size(); i++) {
-            var part = parts.get(i);
+        for (var part : parts) {
             int partNumber = part.partNumber();
+            PartBlocks.Block block = chooseBlock(partNumber, part,
+                    staged.blocks().getOrDefault(partNumber, List.of()));
+            if (!block.empty()) {
+                blockIds.add(block.id());
+            }
+            // An empty part contributes no bytes, and so no block, but
+            // the CRC of nothing.
+            byte[] crc = recorded == null ? null :
+                    block.crc(recorded.algorithm());
+            if (crc == null) {
+                partChecksums = null;
+            } else if (partChecksums != null) {
+                partChecksums.add(new MpuChecksums.PartChecksum(crc,
+                        block.length()));
+            }
+        }
 
-            String blockId = makeBlockId(nonce, partNumber);
-            boolean empty = blockMap.containsKey(
-                    makeEmptyPartBlockId(nonce, partNumber));
-            if (empty && blockMap.containsKey(blockId)) {
-                // A staged block cannot be withdrawn, so a part sent once
-                // with content and once without leaves both behind and
-                // nothing to say which came last.
-                throw S3Exceptions.invalidRequest("Part " + partNumber +
-                        " was uploaded both empty and with content, which" +
-                        " this store cannot tell apart; start the upload" +
-                        " again.");
+        // The object's checksum, from the CRCs the parts were uploaded with,
+        // as S3 makes it.  A part whose CRC was not recorded -- one sent as
+        // a trailer, a copied part, a part of an upload begun before the
+        // CRCs were kept -- leaves the object without one, and a checksum
+        // the completion states for it cannot be held to anything.
+        String checksum = recorded == null || partChecksums == null ? null :
+                MpuChecksums.fromRecordedParts(recorded.algorithm(),
+                        recorded.fullObject(), partChecksums);
+        for (FlexChecksum algorithm : FlexChecksum.values()) {
+            String provided = algorithm.value(request);
+            if (provided != null && (checksum == null ||
+                    algorithm != requireNonNull(recorded).algorithm())) {
+                throw S3Exceptions.notImplemented(
+                        "This storage backend cannot verify " +
+                        algorithm.header() + " on CompleteMultipartUpload" +
+                        " unless every part sent its " +
+                        algorithm.lower() + " as a header.");
+            } else if (provided != null &&
+                    !MpuChecksums.matches(provided, requireNonNull(checksum))) {
+                throw S3Exceptions.withCode(400, "BadDigest",
+                        "The " + algorithm.lower() + " you specified did" +
+                        " not match the calculated checksum.",
+                        /*cause=*/ null);
             }
-            if (empty) {
-                // contributes no bytes, and so no block
-                continue;
-            }
-            blockIds.add(blockId);
-
-            if (!blockMap.containsKey(blockId)) {
-                // Either a part never uploaded, or one Azure has since
-                // discarded: the uploads to one key stage their blocks on
-                // the same blob, and committing any of them -- another
-                // upload completing, or a plain PUT of the key -- removes
-                // every block left uncommitted.  S3 has a name for a part
-                // that is not there; an IllegalArgumentException reached
-                // the client as a bare 400, or as InternalError.
-                throw S3Exceptions.withCode(400, "InvalidPart",
-                        "One or more of the specified parts could not be" +
-                        " found.  Part " + partNumber + " is not among" +
-                        " the upload's staged blocks; completing another" +
-                        " upload to the same key, or overwriting the key," +
-                        " discards them.", /*cause=*/ null);
-            }
+        }
+        if (checksum != null) {
+            userMetadata = new java.util.LinkedHashMap<>(userMetadata);
+            userMetadata.put(requireNonNull(recorded).algorithm()
+                    .metadataKey(), checksum);
         }
 
         BlobHttpHeaders blobHttpHeaders = new BlobHttpHeaders();
@@ -3481,12 +3516,17 @@ public final class AzureBlobStore implements BlobStore {
 
             var committed = response.getValue();
             String finalETag = reportETag(committed.getETag());
-            return SdkResponses.completeResponse(finalETag)
+            var completed = SdkResponses.completeResponse(finalETag)
                     .toBuilder()
                     .serverSideEncryption(
                             reportedSse(committed.isServerEncrypted()))
-                    .versionId(committed.getVersionId())
-                    .build();
+                    .versionId(committed.getVersionId());
+            if (checksum != null) {
+                requireNonNull(recorded).algorithm().setOn(completed,
+                        checksum);
+                completed.checksumType(MpuChecksums.checksumType(checksum));
+            }
+            return completed.build();
         } catch (BlobStorageException bse) {
             if (isAbsent(bse)) {
                 // The stub was there a moment ago, so the container has gone
@@ -3541,7 +3581,6 @@ public final class AzureBlobStore implements BlobStore {
         }
 
         String nonce = openUploadNonce(mpu);
-        String blockId = makeBlockId(nonce, partNumber);
         var asyncClient = createNonRetryingBlockBlobAsyncClient(
                 mpu.containerName(), mpu.blobName());
 
@@ -3550,6 +3589,22 @@ public final class AzureBlobStore implements BlobStore {
                     contentMD5 == null ? null : contentMD5.asBytes());
         }
 
+        // A CRC sent as a header names the block, which completing the
+        // upload reads it back from; the frontend holds the part to it as
+        // it streams, and refuses one that does not match before its last
+        // bytes leave, so no block is staged under a CRC it does not have.
+        FlexChecksum crcAlgorithm = null;
+        byte[] crc = null;
+        for (FlexChecksum algorithm : FlexChecksum.values()) {
+            String value = algorithm.value(request);
+            if (value != null && PartBlocks.records(algorithm)) {
+                crcAlgorithm = algorithm;
+                crc = algorithm.decodeValue(value);
+            }
+        }
+        String blockId = PartBlocks.contentId(nonce, partNumber,
+                crcAlgorithm, crc);
+
         byte[] md5Hash;
         var digest = MD5.newDigest();
         try (var dis = new DigestInputStream(is, digest)) {
@@ -3557,8 +3612,9 @@ public final class AzureBlobStore implements BlobStore {
 
             // Azure judges the Content-MD5 itself and stages nothing when
             // it does not match.  Comparing only after the block was staged
-            // refused the part too late: a block ID is the part number, so
-            // the bad block had already replaced the good part it retried.
+            // refused the part too late: a block ID is the part number and
+            // its CRC, so the bad block had already replaced the good part
+            // it retried.
             asyncClient.stageBlockWithResponse(blockId, body, contentLength,
                     contentMD5 == null ? null : contentMD5.asBytes(),
                     /*leaseId=*/ null).block();
@@ -3600,7 +3656,7 @@ public final class AzureBlobStore implements BlobStore {
             throw S3Exceptions.badDigest(/*cause=*/ null);
         }
         try {
-            asyncClient.stageBlock(makeEmptyPartBlockId(nonce, partNumber),
+            asyncClient.stageBlock(PartBlocks.emptyId(nonce, partNumber),
                     Flux.just(ByteBuffer.wrap(new byte[1])), 1).block();
         } catch (BlobStorageException bse) {
             throw translate(bse, mpu.containerName(), mpu.blobName());
@@ -3610,6 +3666,14 @@ public final class AzureBlobStore implements BlobStore {
 
     @Override
     public boolean supportsCopyMultipartPart() {
+        return true;
+    }
+
+    // Completing an upload makes the object's checksum from the CRCs its
+    // parts' block IDs record, and holds a stated one to it; where they do
+    // not record one, it refuses the stated checksum itself.
+    @Override
+    public boolean judgesCompletionChecksum() {
         return true;
     }
 
@@ -3641,7 +3705,9 @@ public final class AzureBlobStore implements BlobStore {
         Instant ifUnmodifiedSince = request.copySourceIfUnmodifiedSince();
 
         String nonce = openUploadNonce(mpu);
-        String blockId = makeBlockId(nonce, partNumber);
+        // The copy's CRC is not known before Azure has made it.
+        String blockId = PartBlocks.contentId(nonce, partNumber,
+                /*algorithm=*/ null, /*crc=*/ null);
 
         // The service fetches the source itself, authorized by a read SAS
         // as in copyBlob.
@@ -3763,12 +3829,127 @@ public final class AzureBlobStore implements BlobStore {
      * both, and {@link #completeListedMultipartUpload} completes from them.
      */
     private record StagedUpload(String uploadId, String container,
-            String key, BlobProperties stub, Map<String, Long> blocks,
+            String key, BlobProperties stub,
+            Map<Integer, List<PartBlocks.Block>> blocks,
             List<Part> parts) implements MultipartListing {
         boolean isOf(MultipartUpload mpu) {
             return uploadId.equals(mpu.id()) &&
                     container.equals(mpu.containerName()) &&
                     key.equals(mpu.blobName());
+        }
+
+        @Override
+        public @Nullable ChecksumType checksumType() {
+            UploadChecksum recorded = UploadChecksum.of(stub.getMetadata());
+            return recorded == null ? null : recorded.fullObject() ?
+                    ChecksumType.FULL_OBJECT : ChecksumType.COMPOSITE;
+        }
+    }
+
+    /**
+     * The checksum an upload was created with, as its stub records it, when
+     * its algorithm is a CRC its parts' block IDs can record.
+     */
+    private record UploadChecksum(FlexChecksum algorithm,
+            boolean fullObject) {
+        static @Nullable UploadChecksum of(
+                @Nullable Map<String, String> metadata) {
+            String value = metadata == null ? null :
+                    metadata.get(UPLOAD_CHECKSUM_METADATA);
+            if (value == null) {
+                return null;
+            }
+            int space = value.indexOf(' ');
+            FlexChecksum algorithm = space < 0 ? null :
+                    FlexChecksum.fromAlgorithmName(value.substring(0, space));
+            if (algorithm == null || !PartBlocks.records(algorithm)) {
+                return null;
+            }
+            return new UploadChecksum(algorithm, value.substring(space + 1)
+                    .equals(ChecksumType.FULL_OBJECT.toString()));
+        }
+    }
+
+    /**
+     * The block a completion's part names.  A part sent again replaces its
+     * block only when the new one has the same ID -- the same CRC, or none
+     * known either time.  Otherwise both stay staged, with nothing to say
+     * which came last, and the part's checksum in the completion picks
+     * between them: it names the one S3 would hold the part to.  Blocks of
+     * the form uploads used before are older than any of this one, and so
+     * are passed over when there are any.
+     */
+    private static PartBlocks.Block chooseBlock(int partNumber,
+            CompletedPart part, List<PartBlocks.Block> staged) {
+        List<PartBlocks.Block> candidates = staged.stream()
+                .filter(block -> !block.legacy()).toList();
+        if (candidates.isEmpty()) {
+            candidates = staged;
+        }
+        if (candidates.isEmpty()) {
+            // Either a part never uploaded, or one Azure has since
+            // discarded: the uploads to one key stage their blocks on the
+            // same blob, and committing any of them -- another upload
+            // completing, or a plain PUT of the key -- removes every block
+            // left uncommitted.  S3 has a name for a part that is not
+            // there; an IllegalArgumentException reached the client as a
+            // bare 400, or as InternalError.
+            throw S3Exceptions.withCode(400, "InvalidPart",
+                    "One or more of the specified parts could not be" +
+                    " found.  Part " + partNumber + " is not among" +
+                    " the upload's staged blocks; completing another" +
+                    " upload to the same key, or overwriting the key," +
+                    " discards them.", /*cause=*/ null);
+        }
+        FlexChecksum algorithm = null;
+        byte[] asserted = null;
+        for (FlexChecksum candidate : FlexChecksum.values()) {
+            String value = candidate.value(part);
+            if (value != null) {
+                algorithm = candidate;
+                asserted = decodeBase64(value);
+            }
+        }
+        final FlexChecksum assertedAlgorithm = algorithm;
+        final byte[] assertedCrc = asserted;
+        List<PartBlocks.Block> matching = assertedAlgorithm == null ?
+                List.of() : candidates.stream()
+                        .filter(block -> Arrays.equals(assertedCrc,
+                                block.crc(assertedAlgorithm)))
+                        .toList();
+        PartBlocks.Block chosen;
+        if (candidates.size() == 1) {
+            chosen = candidates.get(0);
+        } else if (matching.size() == 1) {
+            chosen = matching.get(0);
+        } else if (assertedAlgorithm != null && candidates.stream().allMatch(
+                block -> block.crc(assertedAlgorithm) != null)) {
+            throw S3Exceptions.invalidPart(partNumber);
+        } else {
+            // A staged block cannot be withdrawn, so a part sent again
+            // with other content, or once empty and once not, leaves both
+            // behind.
+            throw S3Exceptions.invalidRequest("Part " + partNumber +
+                    " was uploaded more than once with different content," +
+                    " and this store cannot tell which came last; start" +
+                    " the upload again.");
+        }
+        // S3 holds a part to the checksum the completion names for it, as
+        // it does to the ETag.
+        if (assertedAlgorithm != null) {
+            byte[] crc = chosen.crc(assertedAlgorithm);
+            if (crc != null && !Arrays.equals(crc, assertedCrc)) {
+                throw S3Exceptions.invalidPart(partNumber);
+            }
+        }
+        return chosen;
+    }
+
+    private static byte @Nullable [] decodeBase64(String value) {
+        try {
+            return Base64.getDecoder().decode(value);
+        } catch (IllegalArgumentException iae) {
+            return null;
         }
     }
 
@@ -3805,54 +3986,55 @@ public final class AzureBlobStore implements BlobStore {
             staged = List.of();
         }
 
-        var blocks = new java.util.HashMap<String, Long>();
-        // by part number, since a part may be listed under both forms of
-        // block ID; see complete
-        var parts = new java.util.TreeMap<Integer, Part>();
-
-        String noncePrefix = nonce + ":";
-        String emptyPrefix = nonce + EMPTY_PART_SEPARATOR;
-
+        // by part number, since a part may have been staged under more
+        // than one block ID; see chooseBlock
+        var blocks = new java.util.TreeMap<Integer, List<PartBlocks.Block>>();
         for (var properties : staged) {
-            String encodedBlockId = properties.getName();
-            blocks.put(encodedBlockId, properties.getSizeLong());
-            String blockId;
-            try {
-                blockId = new String(Base64.getDecoder().decode(encodedBlockId),
-                        StandardCharsets.UTF_8);
-            } catch (IllegalArgumentException e) {
-                continue;
-            }
-
-            boolean empty = blockId.startsWith(emptyPrefix);
-            if (!empty && !blockId.startsWith(noncePrefix)) {
-                continue;
-            }
-
-            int partNumber;
-            try {
-                String partNumberStr = blockId.substring(noncePrefix.length());
-                partNumber = Integer.parseInt(partNumberStr);
-            } catch (NumberFormatException e) {
-                continue;
-            }
-
-            String eTag = "";  // listBlocks does not return ETag
-            Instant lastModified = null; // listBlocks does not return LastModified
-            if (empty) {
-                // the placeholder of a part of no bytes
-                parts.putIfAbsent(partNumber, SdkResponses.part(partNumber,
-                        0L, eTag, lastModified));
-            } else {
-                parts.put(partNumber, SdkResponses.part(partNumber,
-                        properties.getSizeLong(), eTag, lastModified));
+            var block = PartBlocks.parse(nonce, properties.getName(),
+                    properties.getSizeLong());
+            if (block != null) {
+                blocks.computeIfAbsent(block.partNumber(),
+                        partNumber -> new ArrayList<>()).add(block);
             }
         }
+
         // the block ids carry the part number zero-padded, but they are
         // listed under their base64 spelling, whose alphabet does not sort
         // in the order of the bytes it stands for
+        var parts = ImmutableList.<Part>builder();
+        for (var entry : blocks.entrySet()) {
+            PartBlocks.Block listed = listedBlock(entry.getValue());
+            // listBlocks returns neither an ETag nor a LastModified
+            var part = SdkResponses.part(entry.getKey(), listed.length(),
+                    /*eTag=*/ "", /*lastModified=*/ null).toBuilder();
+            FlexChecksum algorithm = listed.algorithm();
+            byte[] crc = listed.recordedCrc();
+            if (algorithm != null && crc != null) {
+                algorithm.setOn(part, algorithm.encodeRaw(crc));
+            }
+            parts.add(part.build());
+        }
+        var copies = new java.util.TreeMap<Integer, List<PartBlocks.Block>>();
+        blocks.forEach((partNumber, list) ->
+                copies.put(partNumber, List.copyOf(list)));
         return new StagedUpload(nonce, mpu.containerName(), targetBlobName,
-                stub, Map.copyOf(blocks), ImmutableList.copyOf(parts.values()));
+                stub, Collections.unmodifiableSortedMap(copies),
+                parts.build());
+    }
+
+    /**
+     * Which of a part's blocks a listing reports: one of the current form
+     * over one uploads used before, one whose CRC is recorded, so that a
+     * completion naming the part's checksum is held to it, and one with
+     * content over the placeholder of an empty part.
+     */
+    private static PartBlocks.Block listedBlock(
+            List<PartBlocks.Block> blocks) {
+        return blocks.stream()
+                .min(Comparator.comparing(PartBlocks.Block::legacy)
+                        .thenComparing(block -> block.recordedCrc() == null)
+                        .thenComparing(PartBlocks.Block::empty))
+                .orElseThrow();
     }
 
     @Override
@@ -4043,37 +4225,6 @@ public final class AzureBlobStore implements BlobStore {
                 .contentType(properties.getContentType())
                 .expires(expires != null ? expires.toInstant() : null)
                 .build();
-    }
-
-    /**
-     * The block ID standing for a part of no bytes: the part's own with
-     * another separator, so that it is as long as every other block ID of
-     * the blob, which Azure requires, and names no part with content.
-     */
-    private static String makeEmptyPartBlockId(String nonce, int partNumber) {
-        String rawId = "%s%s%05d".formatted(nonce, EMPTY_PART_SEPARATOR,
-                partNumber);
-        return Base64.getEncoder().encodeToString(
-                rawId.getBytes(StandardCharsets.UTF_8));
-    }
-
-    /**
-     * Creates a deterministic Base64-encoded block ID using the upload nonce
-     * and padded part number.
-     *
-     * "Block IDs are strings of equal length within a blob. Block client code usually uses base-64 encoding to normalize strings into equal lengths."
-     * Source: https://learn.microsoft.com/en-us/rest/api/storageservices/understanding-block-blobs--append-blobs--and-page-blobs
-     *
-     * Format: nonce + ":" + 5-digit padded part number (e.g., "nonce:00001")
-     *
-     * @param nonce The upload session nonce from the uploadId context
-     * @param partNumber The part number (1-10,000)
-     * @return Base64-encoded block ID
-     */
-    private static String makeBlockId(String nonce, int partNumber) {
-        String rawId = "%s:%05d".formatted(nonce, partNumber);
-        return Base64.getEncoder().encodeToString(
-                rawId.getBytes(StandardCharsets.UTF_8));
     }
 
     /**

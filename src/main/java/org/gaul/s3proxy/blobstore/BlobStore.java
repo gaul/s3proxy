@@ -1237,7 +1237,10 @@ public interface BlobStore extends AutoCloseable {
      * the checksum the request carries, from part checksums it recorded
      * itself.  S3Proxy cannot vouch for that checksum on a store that keeps
      * none and cannot show it its parts, so a completion stating one is
-     * refused there rather than accepted unverified.
+     * refused there rather than accepted unverified.  A store that records
+     * them for only some uploads refuses the rest itself, and answers the
+     * checksum it made in its response, which the frontend prefers to the
+     * one it made from the part checksums the request names.
      */
     default boolean judgesCompletionChecksum() {
         return false;

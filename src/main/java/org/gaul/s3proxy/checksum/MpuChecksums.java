@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.security.MessageDigest;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -370,13 +371,49 @@ public final class MpuChecksums {
         // takes a composite with the "-<partCount>" suffix left off, which
         // is how minio-go spells it.
         String provided = request.getHeader(algorithm.header());
-        if (provided != null && !provided.equals(computed) &&
-                !(!fullObject && provided.equals(
-                        computed.substring(0, computed.lastIndexOf('-'))))) {
+        if (provided != null && !matches(provided, computed)) {
             throw new S3ProxyException(S3ErrorCode.BAD_DIGEST);
         }
 
         return new Result(algorithm, computed);
+    }
+
+    /**
+     * Whether the checksum a completion states for the object is the one
+     * computed for it.  S3 takes a composite with its "-&lt;partCount&gt;"
+     * suffix left off, which is how minio-go spells it.
+     */
+    public static boolean matches(String provided, String computed) {
+        int dash = computed.lastIndexOf('-');
+        return provided.equals(computed) ||
+                (dash >= 0 && provided.equals(computed.substring(0, dash)));
+    }
+
+    /**
+     * The checksum of an upload made from the CRCs its store recorded for
+     * the parts as they were uploaded, in part-number order: the CRC of the
+     * whole object folded from them, or the composite hashed from them with
+     * its "-&lt;partCount&gt;" suffix.  Only valid when the algorithm
+     * {@link FlexChecksum#supportsFullObject}.
+     */
+    public static String fromRecordedParts(FlexChecksum algorithm,
+            boolean fullObject, List<PartChecksum> parts) {
+        if (fullObject) {
+            byte[] combined = null;
+            for (PartChecksum part : parts) {
+                combined = combined == null ? part.digest() :
+                        algorithm.combine(combined, part.digest(),
+                                part.length());
+            }
+            return algorithm.encodeRaw(combined != null ? combined :
+                    algorithm.newChecksum().getChecksumBytes());
+        }
+        SdkChecksum composite = algorithm.newChecksum();
+        for (PartChecksum part : parts) {
+            composite.update(part.digest());
+        }
+        return algorithm.encodeRaw(composite.getChecksumBytes()) + "-" +
+                parts.size();
     }
 
     /** The computed checksum of a completed multipart object. */

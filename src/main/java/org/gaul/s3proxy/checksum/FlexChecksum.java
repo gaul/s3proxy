@@ -237,6 +237,86 @@ public enum FlexChecksum {
     }
 
     /**
+     * The value a part's upload request carries for this algorithm, sent as
+     * a header and checked against the part on its way to the store, or
+     * null.
+     */
+    @Nullable
+    public String value(UploadPartRequest request) {
+        return switch (this) {
+        case CRC32 -> request.checksumCRC32();
+        case CRC32C -> request.checksumCRC32C();
+        case CRC64NVME -> request.checksumCRC64NVME();
+        case SHA1 -> request.checksumSHA1();
+        case SHA256 -> request.checksumSHA256();
+        case SHA512 -> request.checksumSHA512();
+        case MD5 -> request.checksumMD5();
+        };
+    }
+
+    /** The value a part named by a completion carries, or null. */
+    @Nullable
+    public String value(CompletedPart part) {
+        return switch (this) {
+        case CRC32 -> part.checksumCRC32();
+        case CRC32C -> part.checksumCRC32C();
+        case CRC64NVME -> part.checksumCRC64NVME();
+        case SHA1 -> part.checksumSHA1();
+        case SHA256 -> part.checksumSHA256();
+        case SHA512 -> part.checksumSHA512();
+        case MD5 -> part.checksumMD5();
+        };
+    }
+
+    /**
+     * The finished object's checksum a completion handed to the store
+     * states, or null.
+     */
+    @Nullable
+    public String value(software.amazon.awssdk.services.s3.model
+            .CompleteMultipartUploadRequest request) {
+        return switch (this) {
+        case CRC32 -> request.checksumCRC32();
+        case CRC32C -> request.checksumCRC32C();
+        case CRC64NVME -> request.checksumCRC64NVME();
+        case SHA1 -> request.checksumSHA1();
+        case SHA256 -> request.checksumSHA256();
+        case SHA512 -> request.checksumSHA512();
+        case MD5 -> request.checksumMD5();
+        };
+    }
+
+    /** Report a part's recorded checksum in a listing of the parts. */
+    public Part.Builder setOn(Part.Builder builder, String value) {
+        return switch (this) {
+        case CRC32 -> builder.checksumCRC32(value);
+        case CRC32C -> builder.checksumCRC32C(value);
+        case CRC64NVME -> builder.checksumCRC64NVME(value);
+        case SHA1 -> builder.checksumSHA1(value);
+        case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
+        };
+    }
+
+    /**
+     * Answer the finished object's checksum from a store that made it from
+     * the part checksums it recorded.
+     */
+    public CompleteMultipartUploadResponse.Builder setOn(
+            CompleteMultipartUploadResponse.Builder builder, String value) {
+        return switch (this) {
+        case CRC32 -> builder.checksumCRC32(value);
+        case CRC32C -> builder.checksumCRC32C(value);
+        case CRC64NVME -> builder.checksumCRC64NVME(value);
+        case SHA1 -> builder.checksumSHA1(value);
+        case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
+        };
+    }
+
+    /**
      * Carry a whole object's checksum to the store on the request that
      * writes it, so a store that judges one refuses a body that does not
      * match instead of keeping it.  S3Proxy checks the same value as it
@@ -342,7 +422,7 @@ public enum FlexChecksum {
     }
 
     /** Base64 of a digest already in AWS wire form. */
-    String encodeRaw(byte[] digest) {
+    public String encodeRaw(byte[] digest) {
         return Base64.getEncoder().encodeToString(digest);
     }
 

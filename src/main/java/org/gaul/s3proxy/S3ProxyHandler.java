@@ -7324,7 +7324,7 @@ public class S3ProxyHandler {
 
         // The header states the finished object's checksum, and may be all
         // of a presigned completion that its signer pinned.  A store that
-        // keeps no part checksums and cannot show S3Proxy its parts -- azure,
+        // keeps no part checksums and cannot show S3Proxy its parts --
         // google-cloud-storage, openstack-swift -- could only be compared
         // with the digests the request's own XML names, which hold the object
         // to nothing, so the header is refused there rather than accepted
@@ -7569,9 +7569,12 @@ public class S3ProxyHandler {
             // backends fall back to the asserted values and to the
             // part sizes the backend reports, and a header is only taken
             // where the store judges it too.
+            ChecksumType recordedType = listing != null ?
+                    listing.checksumType() : null;
             boolean fullObject = MpuChecksums.fullObjectUpload(
-                    blobStore.multipartChecksumType(mpu), request,
-                    mpuAlgorithm);
+                    recordedType != null ? recordedType :
+                            blobStore.multipartChecksumType(mpu),
+                    request, mpuAlgorithm);
             // What the request alone refuses is refused before the parts
             // are read: the pass that hashes them costs the whole upload,
             // on a request that was bound to fail.
@@ -7638,17 +7641,24 @@ public class S3ProxyHandler {
         // less than answering 412 where S3 answers 412.  A versioning store
         // completes synchronously for the same reason: the version it mints
         // is a response header, unsendable once the prolog is out.
-        // So does a store that judges the parts, since that is where a
-        // completion naming the wrong ones is refused, and the checksum it
-        // answers with is a response header.
+        // So does a store that judges the parts, or the object's checksum,
+        // since that is where a completion naming the wrong ones is
+        // refused, and the checksum it answers with is a response header.
         final MultipartListing completeListing = listing;
         CompleteMultipartUploadResponse syncResult = null;
+        boolean storeJudgesChecksum = blobStore.judgesCompletionChecksum();
         if (completeIfMatch != null || completeIfNoneMatch != null ||
-                blobStore.supportsVersioning() || storeJudgesParts) {
+                blobStore.supportsVersioning() || storeJudgesParts ||
+                storeJudgesChecksum) {
             syncResult = complete(blobStore, completeMpu, sdkComplete,
                     completeListing);
+            MpuChecksums.Result answered = completionChecksum(syncResult);
             if (storeJudgesParts) {
-                mpuChecksum = completionChecksum(syncResult);
+                mpuChecksum = answered;
+            } else if (storeJudgesChecksum && answered != null) {
+                // made from the part checksums the store recorded, where
+                // the one above trusts those the request names
+                mpuChecksum = answered;
             }
         }
         final CompleteMultipartUploadResponse completedResult =
