@@ -245,6 +245,8 @@ public final class MpuChecksums {
             HttpServletRequest request, FlexChecksum algorithm) {
         if (!algorithm.supportsFullObject()) {
             return false;
+        } else if (!algorithm.supportsComposite()) {
+            return true;
         }
         if (recorded == ChecksumType.FULL_OBJECT) {
             return true;

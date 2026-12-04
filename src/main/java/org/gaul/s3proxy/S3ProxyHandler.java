@@ -7177,7 +7177,10 @@ public class S3ProxyHandler {
             }
         }
         String checksumType = request.getHeader(AwsHttpHeaders.CHECKSUM_TYPE);
-        boolean fullObject = false;
+        // An algorithm with no composite form, CRC64NVME, defaults to
+        // describing the whole object.
+        boolean fullObject = mpuAlgorithm != null &&
+                !mpuAlgorithm.supportsComposite();
         if (checksumType != null) {
             if (checksumType.equalsIgnoreCase("FULL_OBJECT")) {
                 if (mpuAlgorithm == null || !mpuAlgorithm.supportsFullObject()) {
@@ -7191,6 +7194,12 @@ public class S3ProxyHandler {
             } else if (!checksumType.equalsIgnoreCase("COMPOSITE")) {
                 throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
                         "Checksum type provided is unsupported.");
+            } else if (mpuAlgorithm != null &&
+                    !mpuAlgorithm.supportsComposite()) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                        "The COMPOSITE checksum type cannot be used with" +
+                        " the " + mpuAlgorithm.lower() +
+                        " checksum algorithm.");
             }
         }
 

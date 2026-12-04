@@ -114,6 +114,16 @@ public enum FlexChecksum {
     }
 
     /**
+     * Whether S3 allows this algorithm's multipart checksum to be a
+     * composite of the parts' checksums.  CRC64NVME describes only the
+     * whole object: S3 defaults its uploads to FULL_OBJECT and refuses
+     * COMPOSITE.
+     */
+    public boolean supportsComposite() {
+        return this != CRC64NVME;
+    }
+
+    /**
      * The digest of a || b, given their digests and the length of b.
      * Only valid when {@link #supportsFullObject}.
      */
