@@ -96,10 +96,13 @@ import org.gaul.s3proxy.blobstore.ReservedNames;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
+import org.gaul.s3proxy.blobstore.TrailingChecksum;
+import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.domain.Blob;
 import org.gaul.s3proxy.blobstore.domain.BlobMetadata;
 import org.gaul.s3proxy.blobstore.domain.Encryption;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -144,6 +147,8 @@ import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -3385,6 +3390,9 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         var stub = Blob.builder(multipartStubName(uploadId, request.key()))
                 .payload(ByteSource.wrap(UploadRecord.encode(
                         SdkRequests.aclOrPrivate(request.acl()),
+                        request.checksumAlgorithm() == null ? null :
+                                FlexChecksum.fromAlgorithmName(
+                                        request.checksumAlgorithmAsString()),
                         request.checksumType())))
                 .userMetadata(request.metadata())
                 .cacheControl(request.cacheControl())
@@ -3420,20 +3428,27 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
     /**
      * What an upload's stub records beyond its headers and user metadata:
-     * the access the finished object takes and the checksum type the upload
-     * named.  They are this store's bookkeeping rather than the stub's own,
+     * the access the finished object takes and the checksum algorithm and
+     * type the upload named.  They are this store's bookkeeping rather than the stub's own,
      * so they ride in its payload.  The stub itself stays private, since its
      * name can be read like any other key, and its user metadata is the
      * client's to choose; SFTP, which keeps no attributes, keeps the payload.
      */
     private record UploadRecord(BlobMetadata stub, ObjectCannedACL acl,
+            @Nullable FlexChecksum checksumAlgorithm,
             @Nullable ChecksumType checksumType) {
         private static final String ACL = "acl=";
+        private static final String CHECKSUM_ALGORITHM = "checksum-algorithm=";
         private static final String CHECKSUM_TYPE = "checksum-type=";
 
         static byte[] encode(ObjectCannedACL acl,
+                @Nullable FlexChecksum checksumAlgorithm,
                 @Nullable ChecksumType checksumType) {
             var record = new StringBuilder(ACL).append(acl).append('\n');
+            if (checksumAlgorithm != null) {
+                record.append(CHECKSUM_ALGORITHM)
+                        .append(checksumAlgorithm.name()).append('\n');
+            }
             if (checksumType != null) {
                 record.append(CHECKSUM_TYPE).append(checksumType)
                         .append('\n');
@@ -3442,23 +3457,28 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         }
 
         /**
-         * The record of a stub, private and of no checksum type where the
+         * The record of a stub, private and of no checksum where the
          * payload says nothing: one written before uploads kept a record.
          */
         static UploadRecord decode(BlobMetadata stub, byte[] payload) {
             var acl = ObjectCannedACL.PRIVATE;
+            FlexChecksum checksumAlgorithm = null;
             ChecksumType checksumType = null;
             for (String line : Splitter.on('\n').split(
                     new String(payload, StandardCharsets.UTF_8))) {
                 if (line.startsWith(ACL)) {
                     acl = ObjectCannedACL.fromValue(
                             line.substring(ACL.length()));
+                } else if (line.startsWith(CHECKSUM_ALGORITHM)) {
+                    checksumAlgorithm = FlexChecksum.fromAlgorithmName(
+                            line.substring(CHECKSUM_ALGORITHM.length()));
                 } else if (line.startsWith(CHECKSUM_TYPE)) {
                     checksumType = ChecksumType.fromValue(
                             line.substring(CHECKSUM_TYPE.length()));
                 }
             }
-            return new UploadRecord(stub, acl, checksumType);
+            return new UploadRecord(stub, acl, checksumAlgorithm,
+                    checksumType);
         }
     }
 
@@ -3672,10 +3692,18 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // upload that is not open before taking them at all.  publish judges
         // that again as the part lands, against a completion or an abort
         // that ends the upload in between.
-        var encryption = uploadEncryption(openUpload(mpu));
+        var upload = openUpload(mpu);
+        var encryption = uploadEncryption(upload);
         enforceUploadCustomerKey(encryption, request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
         var partName = multipartPartName(mpu.id(), mpu.blobName(), request.partNumber());
+        // The part's checksum under the upload's algorithm, which ListParts
+        // reports as S3 does, rides on the part as user metadata.  One sent
+        // as a header is known now; one sent as a trailer once the part has
+        // been read, and is attached to it then.
+        FlexChecksum algorithm = upload.checksumAlgorithm();
+        String headerChecksum = algorithm == null ? null :
+                algorithm.value(request);
         // The part rests under the upload's encryption as the stub and the
         // assembled object do.  Its name can be read like any other key, and
         // a read is judged against the customer key the blob records; under
@@ -3687,11 +3715,23 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 .contentLength(requireNonNull(request.contentLength()))
                 .contentMD5(SdkRequests.contentMD5(request))
                 .encryption(encryption)
+                .userMetadata(headerChecksum == null ? Map.of() :
+                        Map.of(requireNonNull(algorithm).metadataKey(),
+                                headerChecksum))
                 .build();
         var partETag = putBlob(mpu.containerName(), blob,
                 ObjectCannedACL.PRIVATE, /*ifMatch=*/ null,
                 /*ifNoneMatch=*/ null, /*parts=*/ null, mpu)
                 .eTag();
+        if (headerChecksum == null && algorithm != null &&
+                is instanceof TrailingChecksum trailing &&
+                trailing.trailingAlgorithm() == algorithm) {
+            String value = trailing.trailingValue();
+            if (value != null) {
+                labelPart(mpu.containerName(), partName, partETag,
+                        algorithm.metadataKey(), value);
+            }
+        }
         if (encryption == null) {
             return SdkResponses.uploadedPart(partETag);
         }
@@ -3710,7 +3750,98 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         if (!isOpenUpload(mpu)) {
             throw S3Exceptions.noSuchUpload(mpu.id());
         }
-        return uploadedParts(mpu);
+        return withPartChecksums(mpu, openUpload(mpu), uploadedParts(mpu));
+    }
+
+    /**
+     * A page of the parts, each with its checksum, and the algorithm and
+     * type the upload was created with, as S3 lists them.
+     */
+    @Override
+    public final ListPartsResponse listParts(MultipartUpload mpu,
+            ListPartsRequest request) {
+        if (!isOpenUpload(mpu)) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
+        var upload = openUpload(mpu);
+        var page = UploadListings.partsPage(
+                withPartChecksums(mpu, upload, uploadedParts(mpu)), request)
+                .toBuilder();
+        FlexChecksum algorithm = upload.checksumAlgorithm();
+        if (algorithm != null) {
+            page.checksumAlgorithm(algorithm.name())
+                    .checksumType(upload.checksumType());
+        }
+        return page.build();
+    }
+
+    /**
+     * The parts with the checksum each was uploaded with under the
+     * upload's algorithm, which rides on the part as user metadata.  An
+     * upload created with none lists none, as on S3.
+     */
+    private List<Part> withPartChecksums(MultipartUpload mpu,
+            UploadRecord upload, List<Part> parts) {
+        FlexChecksum algorithm = upload.checksumAlgorithm();
+        if (algorithm == null) {
+            return parts;
+        }
+        var containerPath = requireContainerPath(mpu.containerName());
+        String attribute = XATTR_USER_METADATA_PREFIX + algorithm.metadataKey();
+        var result = new ArrayList<Part>(parts.size());
+        for (Part part : parts) {
+            String value = null;
+            var view = getXattrView(resolveBlobPath(containerPath,
+                    multipartPartName(mpu.id(), mpu.blobName(),
+                            part.partNumber())));
+            if (view != null) {
+                try {
+                    value = readStringAttributeIfPresent(view,
+                            Set.copyOf(view.list()), attribute);
+                } catch (IOException | UnsupportedOperationException e) {
+                    // a part replaced or removed meanwhile, or a filesystem
+                    // that keeps no attributes: no checksum to list
+                    logger.debug("no checksum for part {}: {}",
+                            part.partNumber(), e.toString());
+                }
+            }
+            result.add(value == null ? part :
+                    algorithm.setOn(part.toBuilder(), value).build());
+        }
+        return result;
+    }
+
+    /**
+     * Attach a part's checksum that arrived after it, as an aws-chunked
+     * trailer, to the part just written, unless another upload of the part
+     * has replaced it since: the ETag tells them apart, and publishing a
+     * part holds versionLock, as every write does.
+     */
+    private void labelPart(String container, String partName, String eTag,
+            String metadataKey, String value) {
+        versionLock.lock();
+        try {
+            var current = blobMetadataIfPresent(container, partName);
+            if (current == null || current.eTag() == null ||
+                    !maybeQuoteETag(eTag).equals(
+                            maybeQuoteETag(current.eTag()))) {
+                return;
+            }
+            var view = getXattrView(resolveBlobPath(
+                    requireContainerPath(container), partName));
+            if (view == null) {
+                return;
+            }
+            try {
+                writeStringAttributeIfPresent(view,
+                        XATTR_USER_METADATA_PREFIX + metadataKey, value);
+            } catch (IOException | UnsupportedOperationException e) {
+                logger.debug("cannot record the checksum of {}: {}",
+                        partName, e.toString());
+            }
+        } finally {
+            versionLock.unlock();
+        }
     }
 
     /** The parts an upload has, open or not. */

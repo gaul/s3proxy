@@ -174,6 +174,8 @@ import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -3602,22 +3604,23 @@ public final class AzureBlobStore implements BlobStore {
         // upload reads it back from; the frontend holds the part to it as
         // it streams, and refuses one that does not match before its last
         // bytes leave, so no block is staged under a CRC it does not have.
+        // Only the CRC of the upload's own algorithm is kept, as S3 keeps
+        // it: an upload created with none keeps no part checksums, and a
+        // part sent again replaces the block it had.
+        UploadChecksum recorded = UploadChecksum.of(stub.getMetadata());
         FlexChecksum crcAlgorithm = null;
         byte[] crc = null;
-        for (FlexChecksum algorithm : FlexChecksum.values()) {
-            String value = algorithm.value(request);
-            if (value != null && PartBlocks.records(algorithm)) {
-                crcAlgorithm = algorithm;
-                crc = algorithm.decodeValue(value);
-            }
+        String headerValue = recorded == null ? null :
+                recorded.algorithm().value(request);
+        if (headerValue != null) {
+            crcAlgorithm = requireNonNull(recorded).algorithm();
+            crc = crcAlgorithm.decodeValue(headerValue);
         }
         String blockId = PartBlocks.contentId(nonce, partNumber,
                 crcAlgorithm, crc);
         // A CRC sent as a trailer arrives once the block's ID has gone to
         // Azure, so the part is staged under an ID of this attempt's own,
         // and a marker naming that ID records the CRC once the part is in.
-        // Only an upload whose checksum is made from it pays the marker.
-        UploadChecksum recorded = UploadChecksum.of(stub.getMetadata());
         TrailingChecksum trailing = crcAlgorithm == null &&
                 is instanceof TrailingChecksum t && recorded != null &&
                 t.trailingAlgorithm() == recorded.algorithm() ? t : null;
@@ -3856,6 +3859,28 @@ public final class AzureBlobStore implements BlobStore {
     }
 
     /**
+     * A page of the parts, with the algorithm and type the upload was
+     * created with, which its stub records.
+     */
+    @Override
+    public ListPartsResponse listParts(MultipartUpload mpu,
+            ListPartsRequest request) {
+        StagedUpload staged = readUpload(mpu);
+        var page = UploadListings.partsPage(staged.parts(), request)
+                .toBuilder();
+        Map<String, String> metadata = staged.stub().getMetadata();
+        String value = metadata == null ? null :
+                metadata.get(UPLOAD_CHECKSUM_METADATA);
+        int space = value == null ? -1 : value.indexOf(' ');
+        if (value != null && space >= 0) {
+            // an algorithm whose part checksums no block ID records too
+            page.checksumAlgorithm(value.substring(0, space))
+                    .checksumType(value.substring(space + 1));
+        }
+        return page.build();
+    }
+
+    /**
      * An upload as listing it reads it: its stub, whose properties the
      * finished blob takes, and the blocks staged for the key, by encoded ID
      * with their sizes, from which its parts are read.  Completing needs
@@ -4055,16 +4080,20 @@ public final class AzureBlobStore implements BlobStore {
         // the block ids carry the part number zero-padded, but they are
         // listed under their base64 spelling, whose alphabet does not sort
         // in the order of the bytes it stands for
+        // A part's checksum is listed under the upload's algorithm, as S3
+        // lists it, and only there.
+        UploadChecksum recorded = UploadChecksum.of(stub.getMetadata());
         var parts = ImmutableList.<Part>builder();
         for (var entry : blocks.entrySet()) {
             PartBlocks.Block listed = listedBlock(entry.getValue());
             // listBlocks returns neither an ETag nor a LastModified
             var part = SdkResponses.part(entry.getKey(), listed.length(),
                     /*eTag=*/ "", /*lastModified=*/ null).toBuilder();
-            FlexChecksum algorithm = listed.algorithm();
-            byte[] crc = listed.recordedCrc();
-            if (algorithm != null && crc != null) {
-                algorithm.setOn(part, algorithm.encodeRaw(crc));
+            byte[] crc = recorded == null ? null :
+                    listed.crc(recorded.algorithm());
+            if (crc != null) {
+                requireNonNull(recorded).algorithm().setOn(part,
+                        recorded.algorithm().encodeRaw(crc));
             }
             parts.add(part.build());
         }

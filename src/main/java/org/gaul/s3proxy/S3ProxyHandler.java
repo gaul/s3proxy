@@ -8174,11 +8174,48 @@ public class S3ProxyHandler {
             writeSimpleElement(xml, "IsTruncated", String.valueOf(
                     Boolean.TRUE.equals(page.isTruncated())));
 
+            // S3 names the algorithm and type the upload was created with,
+            // and each part's checksum under it, which a client resuming
+            // the upload names again in its completion.  A store that keeps
+            // them reports them.  Behind a wrapper that pages the parts
+            // itself only the parts' checksums come through, and they name
+            // the algorithm of an upload the store records a type for.
+            String algorithm = page.checksumAlgorithmAsString();
+            String type = page.checksumTypeAsString();
+            if (algorithm == null) {
+                FlexChecksum partAlgorithm = null;
+                for (Part part : page.parts()) {
+                    partAlgorithm = partChecksumAlgorithm(part);
+                    if (partAlgorithm != null) {
+                        break;
+                    }
+                }
+                ChecksumType recorded = partAlgorithm == null ? null :
+                        blobStore.multipartChecksumType(mpu);
+                if (recorded != null) {
+                    algorithm = requireNonNull(partAlgorithm).name();
+                    type = recorded.toString();
+                }
+            }
+            if (algorithm != null) {
+                writeSimpleElement(xml, "ChecksumAlgorithm", algorithm);
+            }
+            if (type != null) {
+                writeSimpleElement(xml, "ChecksumType", type);
+            }
+
             for (Part part : page.parts()) {
                 xml.writeStartElement("Part");
 
                 writeSimpleElement(xml, "PartNumber", String.valueOf(
                         part.partNumber()));
+
+                for (FlexChecksum checksum : FlexChecksum.values()) {
+                    String value = checksum.value(part);
+                    if (value != null) {
+                        writeSimpleElement(xml, checksum.element(), value);
+                    }
+                }
 
                 if (part.lastModified() != null) {
                     writeSimpleElement(xml, "LastModified",
@@ -8202,6 +8239,16 @@ public class S3ProxyHandler {
         } catch (XMLStreamException xse) {
             throw new IOException(xse);
         }
+    }
+
+    /** The algorithm of the checksum a listed part carries, or null. */
+    private static @Nullable FlexChecksum partChecksumAlgorithm(Part part) {
+        for (FlexChecksum checksum : FlexChecksum.values()) {
+            if (checksum.value(part) != null) {
+                return checksum;
+            }
+        }
+        return null;
     }
 
     private void handleCopyPart(HttpServletRequest request,

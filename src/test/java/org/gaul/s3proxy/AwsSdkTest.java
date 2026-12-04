@@ -63,6 +63,7 @@ import org.assertj.core.api.ThrowableAssert;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.gaul.s3proxy.checksum.FlexChecksum;
+import org.gaul.s3proxy.middleware.EncryptedBlobStore;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -107,6 +108,7 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectAttributes;
@@ -1028,6 +1030,19 @@ public final class AwsSdkTest {
                         .partNumber(2).checksumCRC64NVME(part2Checksum),
                 RequestBody.fromBytes(part2));
 
+        // S3 lists the upload's algorithm and type, and each part's checksum
+        if (listsPartChecksums()) {
+            ListPartsResponse listParts = client.listParts(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId));
+            assertThat(listParts.checksumAlgorithm()).isEqualTo(
+                    ChecksumAlgorithm.CRC64_NVME);
+            assertThat(listParts.checksumType()).isEqualTo(
+                    ChecksumType.FULL_OBJECT);
+            assertThat(listParts.parts()).extracting(
+                    Part::checksumCRC64NVME).containsExactly(
+                            part1Checksum, part2Checksum);
+        }
+
         CompleteMultipartUploadResponse completeResponse =
                 client.completeMultipartUpload(b -> b
                         .bucket(containerName).key(key).uploadId(uploadId)
@@ -1182,6 +1197,18 @@ public final class AwsSdkTest {
         assertThat(partResponse1.checksumCRC32C()).isEqualTo(
                 crc32cWireForm(part1));
 
+        if (listsPartChecksums()) {
+            ListPartsResponse listParts = client.listParts(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId));
+            assertThat(listParts.checksumAlgorithm()).isEqualTo(
+                    ChecksumAlgorithm.CRC32_C);
+            assertThat(listParts.checksumType()).isEqualTo(
+                    ChecksumType.FULL_OBJECT);
+            assertThat(listParts.parts()).extracting(Part::checksumCRC32C)
+                    .containsExactly(crc32cWireForm(part1),
+                            crc32cWireForm(part2));
+        }
+
         CompleteMultipartUploadResponse completeResponse =
                 client.completeMultipartUpload(b -> b
                         .bucket(containerName).key(key).uploadId(uploadId)
@@ -1206,6 +1233,54 @@ public final class AwsSdkTest {
                 b -> b.bucket(containerName).key(key)
                         .checksumMode(ChecksumMode.ENABLED));
         assertThat(headResponse.checksumCRC32C()).isEqualTo(wholeChecksum);
+    }
+
+    /**
+     * Whether ListParts reports the checksum each part was uploaded with.
+     * The stores that keep or read back the parts' checksums do, except
+     * behind the encrypting wrapper, which stores ciphertext the client's
+     * checksums do not describe and so passes none down.
+     */
+    private boolean listsPartChecksums() {
+        return (blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum()) &&
+                !Quirks.NO_PERSISTED_METADATA.contains(blobStoreType) &&
+                !(blobStore instanceof EncryptedBlobStore);
+    }
+
+    /**
+     * An upload created with no algorithm keeps no part checksums, even of
+     * parts that sent one, and ListParts names none, as on S3.
+     */
+    @Test
+    public void testListPartsWithoutAlgorithmListsNoChecksums()
+            throws Exception {
+        var key = "testListPartsWithoutAlgorithmListsNoChecksums";
+        var content = TestUtils.randomByteSource().slice(0, 1024).read();
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)).uploadId();
+        try {
+            client.uploadPart(b -> b.bucket(containerName).key(key)
+                            .uploadId(uploadId).partNumber(1)
+                            .checksumCRC32C(crc32cWireForm(content)),
+                    RequestBody.fromBytes(content));
+
+            ListPartsResponse listParts = client.listParts(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId));
+            assertThat(listParts.checksumAlgorithm()).isNull();
+            assertThat(listParts.checksumType()).isNull();
+            assertThat(listParts.parts()).hasSize(1);
+            // aws-s3 lists what the backend does, and MiniStack 1.5.46 lists
+            // the part's checksum, where S3 lists none.  S3 itself has no
+            // endpoint in the configuration.
+            if (!blobStoreType.equals("aws-s3") || backendEndpoint.isEmpty()) {
+                assertThat(listParts.parts().get(0).checksumCRC32C())
+                        .isNull();
+            }
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId));
+        }
     }
 
     private static String crc64NvmeWireForm(byte[] content) {
