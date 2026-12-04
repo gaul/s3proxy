@@ -170,6 +170,11 @@ A few settings change how a backend answers:
 | `s3proxy.azureblob.etag=native` | report Azure's bare ETag, as releases before 4.0.0 did, instead of one that S3 clients accept |
 | `s3proxy.google-cloud-storage.etag=native` | report GCS's bare ETag, as releases before 4.3.0 did, instead of the object's MD5 |
 
+When a version listing spans several pages within the same Azure blob,
+S3Proxy can reuse recently listed versions for up to 10 seconds. Versions
+deleted while paging can still appear during that interval. Each page
+requires a new Azure List Blobs request.
+
 ## Assigning buckets to backends
 
 One S3Proxy can serve several backends, such as two Azure storage accounts or

@@ -100,6 +100,8 @@ import com.azure.storage.common.policy.RequestRetryOptions;
 import com.azure.storage.common.policy.RetryPolicyType;
 import com.google.common.base.Strings;
 import com.google.common.base.Supplier;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterators;
@@ -278,6 +280,7 @@ public final class AzureBlobStore implements BlobStore {
      * page: as many as the first page of the longest listing S3 makes.
      */
     private static final int LATER_ROWS_PAGE_SIZE = 1001;
+    private static final int MAX_CACHED_VERSIONS_PER_KEY = 10_000;
     // Disable retries since client should retry on errors.
     private static final RequestRetryOptions NO_RETRY_OPTIONS = new RequestRetryOptions(
             RetryPolicyType.FIXED, /*maxTries=*/ 1,
@@ -338,6 +341,13 @@ public final class AzureBlobStore implements BlobStore {
      * answered NotImplemented exactly as before.
      */
     private final boolean versioning;
+    private final Cache<VersionListingKey, VersionWindow> versionWindows =
+            CacheBuilder.newBuilder()
+                    .expireAfterWrite(Duration.ofSeconds(10))
+                    .maximumWeight(100_000)
+                    .weigher((VersionListingKey key, VersionWindow window) ->
+                            window.versions().size())
+                    .build();
     /**
      * When each container last logged that its credential cannot remove
      * versions the store cleans up; see {@link #reportCleanupRefusal}.
@@ -1383,9 +1393,9 @@ public final class AzureBlobStore implements BlobStore {
      * continuation token: the listing restarts from the key marker, which
      * Azure's startFrom includes, and drops what the client has already
      * seen.  Azure lists a key's versions oldest first where S3 lists them
-     * newest first, so a key is read to its end before any of it is
-     * reported, and a page that ends inside a key -- even one whose versions
-     * straddle Azure pages -- resumes inside it.
+     * newest first.  Keep a bounded window for subsequent pages that stay
+     * inside the key.  The S3 markers work across processes and after the
+     * window expires, including when versions straddle Azure pages.
      */
     @Override
     public ListObjectVersionsResponse listVersions(
@@ -1393,19 +1403,45 @@ public final class AzureBlobStore implements BlobStore {
         String container = request.bucket();
         var client = blobServiceClient.getBlobContainerClient(container);
         int maxKeys = request.maxKeys() == null ? 1000 : request.maxKeys();
+        String keyMarker = request.keyMarker();
+        String versionIdMarker = request.versionIdMarker();
+        VersionWindow window = keyMarker == null || versionIdMarker == null ||
+                maxKeys <= 0 ? null :
+                versionWindows.getIfPresent(versionListingKey(
+                        request, keyMarker));
+        List<VersionRow> cached = window == null ? List.of() :
+                window.pageAfter(versionIdMarker, maxKeys);
         var options = new ListBlobsOptions()
                 .setPrefix(request.prefix())
-                .setStartFrom(request.keyMarker())
-                .setMaxResultsPerPage(
-                        Math.max(1, Math.min(maxKeys + 1, 5000)))
+                .setStartFrom(keyMarker)
+                .setMaxResultsPerPage(cached.isEmpty() ?
+                        Math.max(1, Math.min(maxKeys + 1, 5000)) : 1)
                 .setDetails(new BlobListDetails()
                         .setRetrieveVersions(true)
                         .setRetrieveMetadata(true));
         try {
-            return versionsPage(Iterators.filter(rows(client.listBlobsByHierarchy(
-                    request.delimiter(), options, /*timeout=*/ null)),
-                    blob -> !isMultipartStub(blob)),
-                    request.keyMarker(), request.versionIdMarker(), maxKeys);
+            var it = Iterators.peekingIterator(Iterators.filter(rows(
+                    client.listBlobsByHierarchy(request.delimiter(), options,
+                            /*timeout=*/ null)), blob -> !isMultipartStub(blob)));
+            // The listing must still be allowed by Azure on every request.
+            if (window != null && !cached.isEmpty() && it.hasNext() &&
+                    keyMarker.equals(it.peek().getName()) &&
+                    !Boolean.TRUE.equals(it.peek().isPrefix())) {
+                var entries = new ArrayList<ObjectVersion>();
+                var markers = new ArrayList<DeleteMarkerEntry>();
+                for (var version : cached) {
+                    addVersion(entries, markers, keyMarker, version,
+                            window.latestId());
+                }
+                return ListObjectVersionsResponse.builder().versions(entries)
+                        .deleteMarkers(markers).commonPrefixes(List.of())
+                        .isTruncated(true)
+                        .nextKeyMarker(keyMarker)
+                        .nextVersionIdMarker(cached.get(maxKeys - 1).versionId())
+                        .build();
+            }
+            return versionsPage(it, keyMarker, versionIdMarker, maxKeys,
+                    request);
         } catch (BlobStorageException bse) {
             throw translate(bse, container, /*key=*/ null);
         }
@@ -1424,6 +1460,12 @@ public final class AzureBlobStore implements BlobStore {
     ListObjectVersionsResponse versionsPage(Iterator<BlobItem> rows,
             @Nullable String keyMarker, @Nullable String versionIdMarker,
             int maxKeys) {
+        return versionsPage(rows, keyMarker, versionIdMarker, maxKeys, null);
+    }
+
+    private ListObjectVersionsResponse versionsPage(Iterator<BlobItem> rows,
+            @Nullable String keyMarker, @Nullable String versionIdMarker,
+            int maxKeys, @Nullable ListObjectVersionsRequest request) {
         var entries = new ArrayList<ObjectVersion>();
         var markers = new ArrayList<DeleteMarkerEntry>();
         var prefixes = ImmutableList.<CommonPrefix>builder();
@@ -1462,6 +1504,9 @@ public final class AzureBlobStore implements BlobStore {
             // the store's own record of an upload is no object
             boolean internal = isMultipartInternal(name, /*prefix=*/ false);
             int room = maxKeys - count;
+            boolean cacheable = request != null && room > 0 &&
+                    room + 1 < MAX_CACHED_VERSIONS_PER_KEY;
+            int capacity = cacheable ? MAX_CACHED_VERSIONS_PER_KEY : room + 1;
             var versions = new ArrayDeque<VersionRow>();
             BlobItem latest = null;
             for (BlobItem version = first; version != null;
@@ -1474,31 +1519,30 @@ public final class AzureBlobStore implements BlobStore {
                 String vid = versionId(version);
                 if (name.equals(keyMarker) && (versionIdMarker == null ||
                         !isOlder(vid, versionIdMarker))) {
+                    // The older rows already prove this page ends inside
+                    // the key.  Later rows cannot change their latest flag.
+                    if (versions.size() > room) {
+                        break;
+                    }
                     continue;
                 }
                 versions.addFirst(versionRow(version, vid));
-                if (versions.size() > room + 1) {
+                if (versions.size() > capacity) {
                     versions.removeLast();
                 }
             }
             String latestId = latest == null ? null : versionId(latest);
+            if (request != null && cacheable && versions.size() > room + 1) {
+                versionWindows.put(versionListingKey(request, name),
+                        new VersionWindow(List.copyOf(versions), latestId));
+            }
             for (var version : versions) {
                 String vid = version.versionId();
                 if (count == maxKeys) {
                     truncated = true;
                     break rows;
                 }
-                if (version.deleteMarker()) {
-                    markers.add(DeleteMarkerEntry.builder()
-                            .key(name)
-                            .versionId(vid)
-                            .isLatest(vid.equals(latestId))
-                            .lastModified(version.lastModified())
-                            .build());
-                } else {
-                    entries.add(objectVersion(name, version,
-                            vid.equals(latestId)));
-                }
+                addVersion(entries, markers, name, version, latestId);
                 ++count;
                 lastKey = name;
                 lastVersionId = vid;
@@ -1517,6 +1561,43 @@ public final class AzureBlobStore implements BlobStore {
                             versionIdMarker);
         }
         return builder.build();
+    }
+
+    private record VersionListingKey(String bucket, @Nullable String prefix,
+            @Nullable String delimiter, String key) {
+    }
+
+    private static VersionListingKey versionListingKey(
+            ListObjectVersionsRequest request, String key) {
+        return new VersionListingKey(request.bucket(), request.prefix(),
+                request.delimiter(), key);
+    }
+
+    private record VersionWindow(List<VersionRow> versions,
+            @Nullable String latestId) {
+        List<VersionRow> pageAfter(@Nullable String marker, int maxKeys) {
+            // Require a lookahead row in this window.  If the page may leave
+            // the key, continue from Azure to find later keys or prefixes.
+            for (int i = 0; i < versions.size() - maxKeys - 1; ++i) {
+                if (versions.get(i).versionId().equals(marker)) {
+                    return versions.subList(i + 1, i + 1 + maxKeys);
+                }
+            }
+            return List.of();
+        }
+    }
+
+    private void addVersion(List<ObjectVersion> entries,
+            List<DeleteMarkerEntry> markers, String name, VersionRow version,
+            @Nullable String latestId) {
+        boolean latest = version.versionId().equals(latestId);
+        if (version.deleteMarker()) {
+            markers.add(DeleteMarkerEntry.builder().key(name)
+                    .versionId(version.versionId()).isLatest(latest)
+                    .lastModified(version.lastModified()).build());
+        } else {
+            entries.add(objectVersion(name, version, latest));
+        }
     }
 
     /** The id S3 knows a version by: Azure's, or "null" where it has none. */
