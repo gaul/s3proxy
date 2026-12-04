@@ -5,11 +5,18 @@
 # runtime glibc identical.
 FROM docker.io/library/ubuntu:26.04 AS jre-build
 
-# binutils provides objcopy for jlink --strip-debug
+# binutils provides objcopy for jlink --strip-debug.  25.0.5.1 fixes
+# CVE-2026-114938; refusing an older JDK keeps a stale mirror from shipping it.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         openjdk-25-jdk-headless binutils && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    jdk_version="$(dpkg-query --show --showformat='${Version}' \
+        openjdk-25-jdk-headless)" && \
+    if ! dpkg --compare-versions "$jdk_version" ge 25.0.5.1; then \
+        echo "openjdk-25-jdk-headless $jdk_version lacks the fix for CVE-2026-114938" >&2; \
+        exit 1; \
+    fi
 
 COPY target/jdeps-modules.txt /tmp/jdeps-modules.txt
 

@@ -622,6 +622,12 @@ jobs:
           context: .
           load: true
           tags: s3proxy-smoke
+          # A release builds every layer afresh, so that apt installs the
+          # packages Ubuntu ships today rather than the ones a cached layer
+          # recorded, which is how s3proxy-4.3.0 kept a JDK that Ubuntu had
+          # already fixed.  The push below does the same.
+          no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
+          pull: true
           cache-from: type=gha
 
       # The jlink-built JRE only contains the modules jdeps discovers
@@ -742,5 +748,7 @@ jobs:
             BUILDTIME=${{ needs.meta.outputs.container_buildtime }}
             VERSION=${{ needs.meta.outputs.container_version }}
             REVISION=${{ needs.meta.outputs.container_revision }}
+          no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
+          pull: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
