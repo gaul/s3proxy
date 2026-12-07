@@ -37,6 +37,7 @@ import software.amazon.awssdk.checksums.SdkChecksum;
 import software.amazon.awssdk.checksums.spi.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
@@ -414,6 +415,24 @@ public enum FlexChecksum {
                 .checksumCRC64NVME(null).checksumSHA1(null)
                 .checksumSHA256(null).checksumSHA512(null)
                 .checksumMD5(null);
+    }
+
+    /** Drop stored checksums when the response body has been transformed. */
+    public static GetObjectResponse.Builder clearOn(
+            GetObjectResponse.Builder builder) {
+        return builder.checksumCRC32(null).checksumCRC32C(null)
+                .checksumCRC64NVME(null).checksumSHA1(null)
+                .checksumSHA256(null).checksumSHA512(null)
+                .checksumMD5(null).checksumType((String) null);
+    }
+
+    /** As {@link #clearOn(GetObjectResponse.Builder)}, for object metadata. */
+    public static HeadObjectResponse.Builder clearOn(
+            HeadObjectResponse.Builder builder) {
+        return builder.checksumCRC32(null).checksumCRC32C(null)
+                .checksumCRC64NVME(null).checksumSHA1(null)
+                .checksumSHA256(null).checksumSHA512(null)
+                .checksumMD5(null).checksumType((String) null);
     }
 
     /** User-metadata key persisting this checksum with the object. */
