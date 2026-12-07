@@ -153,8 +153,6 @@ public final class AwsSdkTest {
     private S3Proxy s3Proxy;
     private BlobStore blobStore;
     private String blobStoreType;
-    /** The backend's endpoint, empty for the provider's own service. */
-    private String backendEndpoint;
     private String containerName;
     private AwsBasicCredentials awsCreds;
     private S3Client client;
@@ -178,8 +176,6 @@ public final class AwsSdkTest {
 
         blobStoreType = info.getProperties().getProperty(
                 Constants.PROPERTY_PROVIDER, "");
-        backendEndpoint = info.getProperties().getProperty(
-                Constants.PROPERTY_ENDPOINT, "");
     }
 
     @AfterEach
@@ -1011,16 +1007,6 @@ public final class AwsSdkTest {
                 ChecksumType.FULL_OBJECT);
         String uploadId = createResponse.uploadId();
 
-        // aws-s3 answers with the backend's checksum.  MiniStack 1.5.46
-        // completes every upload as COMPOSITE, even one created FULL_OBJECT,
-        // where S3 answers FULL_OBJECT (ministackorg/ministack#2867).  S3
-        // itself has no endpoint in the configuration.
-        if (blobStoreType.equals("aws-s3") && !backendEndpoint.isEmpty()) {
-            client.abortMultipartUpload(b -> b.bucket(containerName)
-                    .key(key).uploadId(uploadId));
-            assumeTrue(false, "MiniStack completes CRC64NVME as COMPOSITE");
-        }
-
         UploadPartResponse partResponse1 = client.uploadPart(b -> b
                         .bucket(containerName).key(key).uploadId(uploadId)
                         .partNumber(1).checksumCRC64NVME(part1Checksum),
@@ -1090,9 +1076,6 @@ public final class AwsSdkTest {
         assumeTrue(blobStore.readsMultipartParts() ||
                 blobStore.judgesCompletionChecksum());
         assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
-        // ministackorg/ministack#2867, as above
-        assumeTrue(!blobStoreType.equals("aws-s3") ||
-                backendEndpoint.isEmpty());
 
         var key = "testMultipartUploadCrc64NvmeObjectChecksumOnly";
         var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
@@ -1166,9 +1149,6 @@ public final class AwsSdkTest {
         assumeTrue(blobStore.readsMultipartParts() ||
                 blobStore.judgesCompletionChecksum());
         assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
-        // ministackorg/ministack#2867: FULL_OBJECT completes as COMPOSITE
-        assumeTrue(!blobStoreType.equals("aws-s3") ||
-                backendEndpoint.isEmpty());
 
         var key = "testMultipartUploadTrailerChecksumIsKept";
         var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
@@ -1270,14 +1250,7 @@ public final class AwsSdkTest {
             assertThat(listParts.checksumAlgorithm()).isNull();
             assertThat(listParts.checksumType()).isNull();
             assertThat(listParts.parts()).hasSize(1);
-            // aws-s3 lists what the backend does, and MiniStack 1.5.46 lists
-            // the part's checksum, where S3 lists none
-            // (ministackorg/ministack#2869).  S3 itself has no endpoint in
-            // the configuration.
-            if (!blobStoreType.equals("aws-s3") || backendEndpoint.isEmpty()) {
-                assertThat(listParts.parts().get(0).checksumCRC32C())
-                        .isNull();
-            }
+            assertThat(listParts.parts().get(0).checksumCRC32C()).isNull();
         } finally {
             client.abortMultipartUpload(b -> b.bucket(containerName)
                     .key(key).uploadId(uploadId));
