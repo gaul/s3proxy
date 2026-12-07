@@ -139,8 +139,11 @@ final class NullBlobStore extends ForwardingBlobStore {
         }
 
         try {
+            // the zeros are not what any stored checksum describes: the
+            // store's is of the length stub, the persisted one of what the
+            // client sent
             return SdkResponses.getResponse(
-                    blob.response().toBuilder()
+                    FlexChecksum.withoutChecksums(blob.response())
                             .contentLength(length)
                             .build(),
                     new NullByteSource().slice(0, length).openStream());

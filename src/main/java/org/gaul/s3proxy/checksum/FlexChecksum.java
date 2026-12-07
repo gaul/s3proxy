@@ -19,6 +19,7 @@ package org.gaul.s3proxy.checksum;
 import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Supplier;
 
@@ -433,6 +434,23 @@ public enum FlexChecksum {
                 .checksumCRC64NVME(null).checksumSHA1(null)
                 .checksumSHA256(null).checksumSHA512(null)
                 .checksumMD5(null).checksumType((String) null);
+    }
+
+    /**
+     * A read's response without any checksum, neither the store's own nor
+     * one persisted in user metadata, for a body that is not the bytes
+     * either describes.
+     */
+    public static GetObjectResponse.Builder withoutChecksums(
+            GetObjectResponse response) {
+        var kept = new LinkedHashMap<String, String>();
+        for (var entry : response.metadata().entrySet()) {
+            if (!entry.getKey().regionMatches(/*ignoreCase=*/ true, 0,
+                    METADATA_PREFIX, 0, METADATA_PREFIX.length())) {
+                kept.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return clearOn(response.toBuilder()).metadata(kept);
     }
 
     /** User-metadata key persisting this checksum with the object. */

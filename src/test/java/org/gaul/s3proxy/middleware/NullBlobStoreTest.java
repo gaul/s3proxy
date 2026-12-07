@@ -30,14 +30,20 @@ import com.google.common.net.MediaType;
 
 import org.gaul.s3proxy.TestUtils;
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.MD5;
+import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
@@ -239,6 +245,45 @@ public final class NullBlobStoreTest {
         assertThat(nullBlobStore.list(containerName).contents().stream()
                 .map(S3Object::key))
                 .containsExactly(blobName);
+    }
+
+    /**
+     * The zeros a read returns are not what any stored checksum describes:
+     * the store beneath reports one of the length stub, and the one the
+     * frontend persisted in user metadata is of what the client sent.
+     */
+    @Test
+    public void testGetBlobReportsNoChecksums() throws Exception {
+        var checksummingStore = NullBlobStore.newNullBlobStore(
+                new ForwardingBlobStore(blobStore) {
+                    @Override
+                    public ResponseInputStream<GetObjectResponse> getBlob(
+                            GetObjectRequest request) {
+                        var blob = super.getBlob(request);
+                        return SdkResponses.getResponse(blob.response()
+                                .toBuilder()
+                                .checksumCRC64NVME("c3R1Yg==")
+                                .checksumType(ChecksumType.FULL_OBJECT)
+                                .build(), blob);
+                    }
+                });
+        String blobName = createRandomBlobName();
+        checksummingStore.putBlob(makeRequest(containerName, blobName)
+                .toBuilder()
+                .metadata(Map.of("key", "value",
+                        FlexChecksum.CRC32.metadataKey(), "AAAAAA=="))
+                .build(), BYTE_SOURCE.openStream());
+
+        try (var blob = checksummingStore.getBlob(containerName, blobName)) {
+            assertThat(blob.response().checksumCRC64NVME()).isNull();
+            assertThat(blob.response().checksumTypeAsString()).isNull();
+            assertThat(blob.response().metadata())
+                    .isEqualTo(Map.of("key", "value"));
+        }
+        var head = checksummingStore.blobMetadata(containerName, blobName);
+        assertThat(head.checksumCRC64NVME()).isNull();
+        assertThat(head.checksumTypeAsString()).isNull();
+        assertThat(head.metadata()).isEqualTo(Map.of("key", "value"));
     }
 
     private static String createRandomContainerName() {
