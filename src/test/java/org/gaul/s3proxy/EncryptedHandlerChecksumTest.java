@@ -35,8 +35,9 @@ import software.amazon.awssdk.services.s3.model.ChecksumMode;
 public final class EncryptedHandlerChecksumTest {
     @Test
     public void testPlaintextChecksumSurvivesEncryptedUpload() throws Exception {
-        Assumptions.assumeFalse(TestUtils.testBlobStoreProvider().equals("sftp"),
-                "SFTP does not preserve checksum user metadata");
+        Assumptions.assumeFalse(Quirks.NO_PERSISTED_METADATA.contains(
+                TestUtils.testBlobStoreProvider()),
+                "the store keeps no user metadata, where the checksum is");
         var info = TestUtils.startS3Proxy("s3proxy-encryption.conf");
         var blobStore = info.getBlobStore();
         var container = TestUtils.createRandomContainerName();
