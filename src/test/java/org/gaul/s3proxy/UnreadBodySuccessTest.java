@@ -39,6 +39,7 @@ import org.gaul.s3proxy.blobstore.BlobStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 
 /**
  * A request answered without its body being read -- a copy, which names its
@@ -46,7 +47,12 @@ import org.junit.jupiter.api.Test;
  * still on its way as the response completed, Jetty closed the connection
  * after a 200 that did not say so, and a client that pooled it read EOF
  * for its next request.  These send raw bytes to hold the body back.
+ *
+ * <p>Isolated because two of the tests time their answers, and the tests
+ * running beside them slowed a busy runner past the bound: Windows on CI
+ * took 578 and 624 ms against 500.
  */
+@Isolated
 public final class UnreadBodySuccessTest {
     private static final String CONTAINER = "container";
 
