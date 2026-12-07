@@ -493,7 +493,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <!-- Seconds before a test JVM is killed.  A fuzzing run outlasts it,
          so pass -Dsurefire.timeout=0 with JAZZER_FUZZ. -->
     <surefire.timeout>300</surefire.timeout>
-    <aws-sdkv2.version>2.59.11</aws-sdkv2.version>
+    <aws-sdkv2.version>2.59.16</aws-sdkv2.version>
     <errorprone.checks>-Xep:JavaUtilDate:OFF -Xep:DefaultCharset:OFF -Xep:StringCaseLocaleUsage:OFF -Xep:ProtectedMembersInFinalClass:OFF -Xep:JavaTimeDefaultTimeZone:OFF</errorprone.checks>
     <errorprone.nullchecks>-Xep:EqualsMissingNullable:ERROR -Xep:FieldMissingNullable:ERROR -Xep:JSpecifyUnrecognizedAnnotationLocation:ERROR -Xep:NullArgumentForNonNullParameter:ERROR -Xep:NullableOptional:ERROR -Xep:ParameterMissingNullable:ERROR -Xep:RedundantNullCheck:ERROR -Xep:RequireExplicitNullMarking:ERROR -Xep:ReturnMissingNullable:ERROR -Xep:VoidMissingNullable:ERROR</errorprone.nullchecks>
     <openstack4j.version>3.12</openstack4j.version>
