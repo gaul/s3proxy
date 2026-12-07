@@ -551,8 +551,6 @@ public class S3ProxyHandler {
     private static final String UTF_8 = "UTF-8";
     /** The largest offset a range forwards, with room to add one to it. */
     private static final String MAX_RANGE_OFFSET = "999999999999999999";
-    /** The most of a refused request's body {@link #drainUnreadBody} reads. */
-    private static final long DRAIN_MAX_BYTES = 1024 * 1024;
     /** How long it waits for more of that body once none is arriving. */
     private static final long DRAIN_IDLE_NANOS =
             TimeUnit.SECONDS.toNanos(1);
@@ -8993,20 +8991,23 @@ public class S3ProxyHandler {
      *
      * <p>The wait is short and bounded, since the request was refused and
      * may be anonymous: it ends once nothing has arrived for
-     * {@link #DRAIN_IDLE_NANOS}, after {@link #DRAIN_TOTAL_NANOS} in all, or
-     * past {@link #DRAIN_MAX_BYTES}, and Jetty closes as it did before.  It
-     * polls rather than blocks because a blocking read ends only at Jetty's
-     * idle timeout.  A client still waiting on 100-continue sends nothing
+     * {@link #DRAIN_IDLE_NANOS} or after {@link #DRAIN_TOTAL_NANOS} in all,
+     * and Jetty closes as it did before.  It is bounded in time and not in
+     * bytes, as S3 bounds it: S3 reads a refused body for about two seconds,
+     * whatever its length, so an upload of a few MiB ends in order, where a
+     * limit of 1 MiB reset every refused part of a multipart upload.  What
+     * it reads it discards, so a body costs nothing to hold.  It polls
+     * rather than blocks because a blocking read ends only at Jetty's idle
+     * timeout.  A client still waiting on 100-continue sends nothing
      * after this answer, so there is nothing to wait for.
      */
     private static void drainUnreadBody(HttpServletRequest request) {
-        if (awaitsContinue(request) ||
-                request.getContentLengthLong() > DRAIN_MAX_BYTES) {
+        if (awaitsContinue(request)) {
             return;
         }
         try {
             var is = request.getInputStream();
-            var buffer = new byte[8192];
+            var buffer = new byte[65536];
             // What the operation read counts towards the declared length.
             // A decoder that stops at the end of what it decodes leaves a
             // little behind -- the aws-chunked one leaves the CRLF after its
@@ -9019,7 +9020,7 @@ public class S3ProxyHandler {
             long start = System.nanoTime();
             long lastProgress = start;
             long length = request.getContentLengthLong();
-            while (!is.isFinished() && drained <= DRAIN_MAX_BYTES) {
+            while (!is.isFinished()) {
                 if (length >= 0 && read + drained >= length) {
                     return;
                 }

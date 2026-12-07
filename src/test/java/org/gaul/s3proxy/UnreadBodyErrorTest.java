@@ -161,6 +161,37 @@ public final class UnreadBodyErrorTest {
     }
 
     /**
+     * A refused body of several MiB -- a multipart upload's part, say -- is
+     * read to its end too, as S3 reads one.  Bodies over 1 MiB were left
+     * unread, and the reset that met the rest of the body cost Windows
+     * clients the 403.  On Linux the reset shows as a failed write.
+     */
+    @Test
+    public void testRefusedBeforeLargeBodyEndsInOrder() throws Exception {
+        int length = 8 * 1024 * 1024;
+        try (var socket = connect()) {
+            OutputStream out = socket.getOutputStream();
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            out.write(("PUT /" + containerName + "/key HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1\r\n" +
+                    "Content-Length: " + length + "\r\n" +
+                    "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+            assertThat(readHead(in)).startsWith("HTTP/1.1 403 ");
+
+            var chunk = new byte[64 * 1024];
+            for (int sent = 0; sent < length; sent += chunk.length) {
+                out.write(chunk);
+            }
+            out.flush();
+
+            String body = new String(in.readAllBytes(),
+                    StandardCharsets.UTF_8);
+            assertThat(body).contains("AccessDenied");
+        }
+    }
+
+    /**
      * A request that waits on 100-continue and is refused hears only the
      * refusal.  A 100 sent first told the client to send its body, into a
      * connection the refusal then closed, and the reset that met the body
