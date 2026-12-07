@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.Base64;
 import java.util.zip.CRC32;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -34,6 +35,8 @@ import software.amazon.awssdk.services.s3.model.ChecksumMode;
 public final class EncryptedHandlerChecksumTest {
     @Test
     public void testPlaintextChecksumSurvivesEncryptedUpload() throws Exception {
+        Assumptions.assumeFalse(TestUtils.testBlobStoreProvider().equals("sftp"),
+                "SFTP does not preserve checksum user metadata");
         var info = TestUtils.startS3Proxy("s3proxy-encryption.conf");
         var blobStore = info.getBlobStore();
         var container = TestUtils.createRandomContainerName();
