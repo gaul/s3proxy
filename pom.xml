@@ -497,7 +497,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <errorprone.checks>-Xep:JavaUtilDate:OFF -Xep:DefaultCharset:OFF -Xep:StringCaseLocaleUsage:OFF -Xep:ProtectedMembersInFinalClass:OFF -Xep:JavaTimeDefaultTimeZone:OFF</errorprone.checks>
     <errorprone.nullchecks>-Xep:EqualsMissingNullable:ERROR -Xep:FieldMissingNullable:ERROR -Xep:JSpecifyUnrecognizedAnnotationLocation:ERROR -Xep:NullArgumentForNonNullParameter:ERROR -Xep:NullableOptional:ERROR -Xep:ParameterMissingNullable:ERROR -Xep:RedundantNullCheck:ERROR -Xep:RequireExplicitNullMarking:ERROR -Xep:ReturnMissingNullable:ERROR -Xep:VoidMissingNullable:ERROR</errorprone.nullchecks>
     <openstack4j.version>3.12</openstack4j.version>
-    <jetty.version>12.1.15</jetty.version>
+    <jetty.version>12.1.16</jetty.version>
     <modernizer.version>3.5.0</modernizer.version>
     <njord.version>0.7.5</njord.version>
     <opentelemetry.version>1.68.0</opentelemetry.version>
