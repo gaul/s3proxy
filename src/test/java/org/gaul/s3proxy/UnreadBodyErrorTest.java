@@ -160,6 +160,74 @@ public final class UnreadBodyErrorTest {
         }
     }
 
+    /**
+     * A request that waits on 100-continue and is refused hears only the
+     * refusal.  A 100 sent first told the client to send its body, into a
+     * connection the refusal then closed, and the reset that met the body
+     * took the refusal with it -- the very loss 100-continue is there to
+     * spare an upload.
+     */
+    @Test
+    public void testRefusedBeforeContinueSendsNoContinue() throws Exception {
+        try (var socket = connect()) {
+            OutputStream out = socket.getOutputStream();
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            out.write(("PUT /" + containerName + "/key HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1\r\n" +
+                    "Content-Length: 5242880\r\n" +
+                    "Expect: 100-continue\r\n" +
+                    "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+
+            String head = readHead(in);
+            assertThat(head).startsWith("HTTP/1.1 403 ");
+            assertThat(head).containsIgnoringCase("Connection: close");
+        }
+    }
+
+    /** A request that waits on 100-continue and is accepted gets its 100. */
+    @Test
+    public void testAcceptedGetsContinue() throws Exception {
+        var open = S3Proxy.builder()
+                .stopTimeout(0)
+                .blobStore(TestUtils.createTransientBlobStore())
+                .endpoint(URI.create("http://127.0.0.1:0"))
+                .build();
+        open.start();
+        try {
+            while (!open.getState().equals("STARTED")) {
+                Thread.sleep(10);
+            }
+            try (var socket = new Socket()) {
+                socket.connect(new InetSocketAddress(
+                        InetAddress.getLoopbackAddress(), open.getPort()));
+                socket.setSoTimeout(10_000);
+                OutputStream out = socket.getOutputStream();
+                InputStream in = new BufferedInputStream(
+                        socket.getInputStream());
+                out.write(("PUT /" + containerName + " HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+                assertThat(readHead(in)).startsWith("HTTP/1.1 200 ");
+
+                out.write(("PUT /" + containerName + "/key HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1\r\n" +
+                        "Content-Length: 16\r\n" +
+                        "Expect: 100-continue\r\n" +
+                        "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+                assertThat(readHead(in)).startsWith("HTTP/1.1 100 ");
+                out.write(new byte[16]);
+                out.flush();
+                assertThat(readHead(in)).startsWith("HTTP/1.1 200 ");
+            }
+        } finally {
+            open.stop();
+        }
+    }
+
     /** An error with no request body left unread keeps the connection. */
     @Test
     public void testRefusedWithoutBodyKeepsConnection() throws Exception {

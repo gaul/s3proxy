@@ -83,7 +83,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.escape.Escaper;
 import com.google.common.hash.HashCode;
 import com.google.common.io.ByteStreams;
-import com.google.common.io.CountingInputStream;
 import com.google.common.net.HostAndPort;
 import com.google.common.net.HttpHeaders;
 import com.google.common.net.PercentEscaper;
@@ -248,12 +247,12 @@ import tools.jackson.dataformat.xml.XmlReadFeature;
 /** HTTP server-independent handler for S3 requests. */
 public class S3ProxyHandler {
     /**
-     * The request attribute holding a CountingInputStream over the body, set
-     * by the servlet that hands the body to the operation, so that a drain
-     * knows how much of the body the operation read.
+     * The request attribute holding the {@link RequestBodyInputStream} the
+     * servlet hands the operation, so that what answers the request knows
+     * whether the operation asked for the body and how much of it it read.
      */
-    static final String BODY_BYTES_READ = S3ProxyHandler.class.getName() +
-            ".bodyBytesRead";
+    static final String REQUEST_BODY = S3ProxyHandler.class.getName() +
+            ".requestBody";
     private static final Logger logger = LoggerFactory.getLogger(
             S3ProxyHandler.class);
 
@@ -8962,14 +8961,17 @@ public class S3ProxyHandler {
      * already sitting in its buffer or one read to its length but never to
      * EOF, and so close a connection that could have been kept; that costs a
      * reconnect after an error, where the reverse costs the next request.  A
-     * client waiting on 100-continue gains nothing it did not have: Jetty
-     * already answers a final status sent before the 100 with a close.
+     * client still waiting on 100-continue has a body it will not now send,
+     * and Jetty closes after a final status sent before the 100 anyway.
      */
     private static boolean hasUnreadBody(HttpServletRequest request)
             throws IOException {
         if (request.getContentLengthLong() <= 0 &&
                 request.getHeader(HttpHeaders.TRANSFER_ENCODING) == null) {
             return false;
+        }
+        if (awaitsContinue(request)) {
+            return true;
         }
         try {
             return !request.getInputStream().isFinished();
@@ -8994,11 +8996,11 @@ public class S3ProxyHandler {
      * {@link #DRAIN_IDLE_NANOS}, after {@link #DRAIN_TOTAL_NANOS} in all, or
      * past {@link #DRAIN_MAX_BYTES}, and Jetty closes as it did before.  It
      * polls rather than blocks because a blocking read ends only at Jetty's
-     * idle timeout.  A client that sent Expect: 100-continue is waiting for
-     * this answer before it sends anything, so there is nothing to wait for.
+     * idle timeout.  A client still waiting on 100-continue sends nothing
+     * after this answer, so there is nothing to wait for.
      */
     private static void drainUnreadBody(HttpServletRequest request) {
-        if (request.getHeader(HttpHeaders.EXPECT) != null ||
+        if (awaitsContinue(request) ||
                 request.getContentLengthLong() > DRAIN_MAX_BYTES) {
             return;
         }
@@ -9053,9 +9055,22 @@ public class S3ProxyHandler {
         }
     }
 
+    /**
+     * Whether the client sent Expect: 100-continue and nothing has asked
+     * for its body, so it has sent none and waits for a 100 before it does.
+     * Asking for the input stream at all -- even to call isFinished() on
+     * it -- makes Jetty send that 100, so this must be answered without it.
+     */
+    private static boolean awaitsContinue(HttpServletRequest request) {
+        return "100-continue".equalsIgnoreCase(
+                request.getHeader(HttpHeaders.EXPECT)) &&
+                request.getAttribute(REQUEST_BODY) instanceof
+                        RequestBodyInputStream body && !body.isOpened();
+    }
+
     private static long bodyBytesRead(HttpServletRequest request) {
-        return request.getAttribute(BODY_BYTES_READ) instanceof
-                CountingInputStream counting ? counting.getCount() : 0;
+        return request.getAttribute(REQUEST_BODY) instanceof
+                RequestBodyInputStream body ? body.getCount() : 0;
     }
 
     /**
