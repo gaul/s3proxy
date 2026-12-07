@@ -9,6 +9,14 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+  - package-ecosystem: "npm"
+    directory: "/src/test/js"
+    schedule:
+      interval: "monthly"
+    groups:
+      aws-sdk:
+        patterns:
+          - "@aws-sdk/*"
   - package-ecosystem: "maven"
     directory: "/" # Location of package manifests
     schedule:

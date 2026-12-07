@@ -185,6 +185,11 @@ jobs:
       - name: Run aws s3 commands with the AWS CLI
         run: |
           ./src/test/resources/run-aws-cli-tests.sh s3proxy-filesystem.conf
+      # The JavaScript SDK's own checksum defaults, which the Java tests do
+      # not send; the lockfile pins it and Dependabot moves it.
+      - name: Run the AWS SDK for JavaScript
+        run: |
+          ./src/test/resources/run-js-sdk-tests.sh s3proxy-filesystem.conf
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
