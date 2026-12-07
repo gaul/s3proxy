@@ -49,6 +49,12 @@ import org.junit.jupiter.api.Test;
  */
 public final class UnreadBodySuccessTest {
     private static final String CONTAINER = "container";
+    /**
+     * How soon a prompt answer comes.  The bug these catch held it for the
+     * drain's idle second, so this stays under that, with room left for a
+     * slow runner: Windows on CI has taken 578 ms.
+     */
+    private static final long PROMPT_MILLIS = 800;
 
     private S3Proxy s3Proxy;
     private int port;
@@ -147,7 +153,8 @@ public final class UnreadBodySuccessTest {
                         "ab").getBytes(StandardCharsets.ISO_8859_1));
                 out.flush();
                 String head = readHead(in);
-                assertThat(millisSince(start)).as(request).isLessThan(500);
+                assertThat(millisSince(start)).as(request)
+                        .isLessThan(PROMPT_MILLIS);
                 // a HEAD's answer and a 204 have no body to skip
                 if (!request.startsWith("HEAD ") &&
                         !head.startsWith("HTTP/1.1 204 ")) {
@@ -161,7 +168,8 @@ public final class UnreadBodySuccessTest {
                 out.flush();
                 assertThat(readHead(in)).as(request)
                         .startsWith("HTTP/1.1 200 ");
-                assertThat(millisSince(start)).as(request).isLessThan(500);
+                assertThat(millisSince(start)).as(request)
+                        .isLessThan(PROMPT_MILLIS);
             }
         }
     }
@@ -208,7 +216,7 @@ public final class UnreadBodySuccessTest {
                 out.flush();
                 String head = readHead(in);
                 assertThat(millisSince(start)).as(request.get(0))
-                        .isLessThan(500);
+                        .isLessThan(PROMPT_MILLIS);
                 assertThat(head).as(request.get(0)).startsWith(
                         request.get(3).isEmpty() ? "HTTP/1.1 200 " :
                         "HTTP/1.1 400 ");
@@ -225,7 +233,7 @@ public final class UnreadBodySuccessTest {
                 assertThat(readHead(in)).as(request.get(0))
                         .startsWith("HTTP/1.1 200 ");
                 assertThat(millisSince(start)).as(request.get(0))
-                        .isLessThan(500);
+                        .isLessThan(PROMPT_MILLIS);
             }
         }
     }
