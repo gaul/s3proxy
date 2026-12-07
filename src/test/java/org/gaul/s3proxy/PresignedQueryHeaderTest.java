@@ -155,17 +155,62 @@ public final class PresignedQueryHeaderTest {
         assertThat(read(DST_KEY)).isEqualTo(SOURCE);
     }
 
-    /** A checksum signed in the query string pins the body. */
+    /**
+     * S3 leaves a checksum in the query string unread: a URL naming another
+     * body's checksum stores the body it is sent, as on AWS.
+     */
     @Test
-    public void testQueryChecksum() throws Exception {
+    public void testQueryChecksumIsIgnored() throws Exception {
         HttpResponse<String> response = send("PUT", presign("PUT", Map.of(
                 "x-amz-checksum-crc32", crc32("approved body"))));
-        assertThat(response.statusCode()).isEqualTo(400);
-        assertThat(response.body()).contains("BadDigest");
-        assertThat(read(DST_KEY)).isEqualTo(PLACEHOLDER);
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
+    }
 
-        response = send("PUT", presign("PUT", Map.of(
-                "x-amz-checksum-crc32", crc32(UPLOAD))));
+    /**
+     * The AWS SDK for JavaScript v3 presigns every PutObject with the CRC32
+     * of an empty body unless told not to; S3 takes any body under it.
+     */
+    @Test
+    public void testQueryChecksumAsTheJavaScriptSdkPresigns()
+            throws Exception {
+        HttpResponse<String> response = send("PUT", presign("PUT", Map.of(
+                "x-amz-checksum-crc32", crc32(""),
+                "x-amz-sdk-checksum-algorithm", "CRC32",
+                "x-id", "PutObject")));
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
+    }
+
+    /** Nor does S3 parse the value there: a malformed one is no error. */
+    @Test
+    public void testMalformedQueryChecksumIsIgnored() throws Exception {
+        HttpResponse<String> response = send("PUT", presign("PUT", Map.of(
+                "x-amz-checksum-sha256", "not-base64!",
+                "x-amz-checksum-algorithm", "SHA256")));
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
+    }
+
+    /** A part presigned with another body's checksum stores its body too. */
+    @Test
+    public void testQueryChecksumOfPartIsIgnored() throws Exception {
+        HttpResponse<String> response = send("POST",
+                presign("POST", Map.of("uploads", "")));
+        assertThat(response.statusCode()).isEqualTo(200);
+        String uploadId = element(response.body(), "UploadId");
+
+        response = send("PUT", presign("PUT", Map.of("uploadId", uploadId,
+                "partNumber", "1",
+                "x-amz-checksum-crc32", crc32("approved body"))));
+        assertThat(response.statusCode()).isEqualTo(200);
+        String eTag = response.headers().firstValue("ETag").orElseThrow();
+
+        response = send("POST",
+                presign("POST", Map.of("uploadId", uploadId)),
+                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber>" +
+                "<ETag>" + eTag + "</ETag></Part>" +
+                "</CompleteMultipartUpload>");
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
     }

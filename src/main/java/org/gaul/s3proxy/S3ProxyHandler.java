@@ -2279,11 +2279,27 @@ public class S3ProxyHandler {
     }
 
     /**
+     * Whether S3 leaves an x-amz-* query parameter of a presigned URL
+     * unread: the checksum family.  S3 neither checks nor stores a checksum
+     * given there -- a wrong or malformed value, or an algorithm or type
+     * alone, is accepted on PutObject and UploadPart -- and holds a body to
+     * one only when it is signed as a header; x-amz-checksum-mode there
+     * returns no checksums on GET or HEAD.  The AWS SDK for JavaScript v3
+     * puts the CRC32 of an empty body there in every presigned PutObject URL
+     * it makes by default, which S3 accepts with any body.
+     */
+    private static boolean isIgnoredQueryChecksum(String name) {
+        return name.startsWith("x-amz-checksum-") ||
+                name.equals(AwsHttpHeaders.SDK_CHECKSUM_ALGORITHM);
+    }
+
+    /**
      * A V4 presigned request whose x-amz-* query parameters, other than those
-     * that are its signature, read as request headers too.  The signer meant
-     * each as the header of the same name, placed where signing it does not
-     * oblige the URL's bearer to send it.  A header sent alongside keeps its
-     * place and the parameter follows it, the way a repeated header would.
+     * that are its signature and the checksums S3 ignores there, read as
+     * request headers too.  The signer meant each as the header of the same
+     * name, placed where signing it does not oblige the URL's bearer to send
+     * it.  A header sent alongside keeps its place and the parameter follows
+     * it, the way a repeated header would.
      */
     private static final class QueryHeadersRequest
             extends HttpServletRequestWrapper {
@@ -2296,7 +2312,8 @@ public class S3ProxyHandler {
             for (var parameter : request.getParameterMap().entrySet()) {
                 String name = parameter.getKey().toLowerCase(Locale.ROOT);
                 if (!name.startsWith("x-amz-") ||
-                        PRESIGNED_SIGNING_PARAMETERS.contains(name)) {
+                        PRESIGNED_SIGNING_PARAMETERS.contains(name) ||
+                        isIgnoredQueryChecksum(name)) {
                     continue;
                 }
                 queryHeaders.computeIfAbsent(name, key -> new ArrayList<>())
