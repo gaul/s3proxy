@@ -75,7 +75,7 @@ public final class AzureSlowUploadTest {
 
         try (BlobStore blobStore = new AzureBlobStore(creds,
                 "http://127.0.0.1/account", /*eTagMode=*/ "opaque",
-                /*auth=*/ "key", /*versioning=*/ false,
+                /*auth=*/ "key", /*versioning=*/ false, /*perBucket=*/ false,
                 AzureSlowUploadTest::store)) {
             var uploads = new ArrayList<Future<PutObjectResponse>>();
             for (int i = 0; i < stalled; ++i) {

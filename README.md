@@ -167,6 +167,7 @@ A few settings change how a backend answers:
 | --- | --- |
 | `s3proxy.aws-s3.conditional-writes=emulated` | emulate conditional writes for an S3-compatible endpoint that does not implement them |
 | `s3proxy.azureblob.versioning=true` | turn on S3 versioning, for a storage account whose blob versioning is enabled out of band |
+| `s3proxy.azureblob.versioning.per-bucket=true` | with versioning on, start each container unversioned and version it only once PutBucketVersioning enables it, as S3 does; an unversioned container deletes the versions Azure keeps of its overwrites and deletes |
 | `s3proxy.azureblob.etag=native` | report Azure's bare ETag, as releases before 4.0.0 did, instead of one that S3 clients accept |
 | `s3proxy.google-cloud-storage.etag=native` | report GCS's bare ETag, as releases before 4.3.0 did, instead of the object's MD5 |
 
@@ -384,7 +385,7 @@ Some limitations depend on the storage backend:
 | no object metadata kept: Content-Type, the other content headers, user metadata, and storage class read back as defaults, and the ETag is derived from the file rather than the MD5 | `sftp` |
 | `UploadPartCopy` streams the data through S3Proxy instead of copying it on the backend | `filesystem`, `transient`, `openstack-swift`, `sftp` |
 | conditional PUT refuses `If-Match`, honoring only `If-None-Match: *` | `openstack-swift`, `sftp` |
-| object versioning is opt-in and needs the account versioned out of band; delete markers are emulated as tagged blobs; no per-bucket suspend, see [#1137](https://github.com/gaul/s3proxy/issues/1137) | `azureblob` |
+| object versioning is opt-in and needs the account versioned out of band; delete markers and the Suspended state are emulated with tagged blobs and container metadata; a bucket reports unversioned only with `s3proxy.azureblob.versioning.per-bucket=true`, see [#1137](https://github.com/gaul/s3proxy/issues/1137) | `azureblob` |
 | no object ownership controls or public access block, which `aws-s3` passes through to the service | `azureblob`, `filesystem`, `google-cloud-storage`, `openstack-swift`, `sftp`, `transient` |
 | no object lock, legal hold or retention; `aws-s3` passes them through to the service, which enforces them, except on a browser `POST` upload | `azureblob`, `filesystem`, `google-cloud-storage`, `openstack-swift`, `sftp`, `transient` |
 | no object versioning, see [#1138](https://github.com/gaul/s3proxy/issues/1138) | `filesystem` |

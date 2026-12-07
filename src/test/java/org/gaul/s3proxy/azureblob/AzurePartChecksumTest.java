@@ -83,7 +83,7 @@ public final class AzurePartChecksumTest {
                         properties.getProperty(Constants.PROPERTY_CREDENTIAL))),
                 properties.getProperty(Constants.PROPERTY_ENDPOINT),
                 /*eTagMode=*/ "opaque", /*auth=*/ null, /*versioning=*/ false,
-                HttpClient.createDefault());
+                /*perBucket=*/ false, HttpClient.createDefault());
         container = TestUtils.createRandomContainerName();
         blobStore.createContainer(container);
     }

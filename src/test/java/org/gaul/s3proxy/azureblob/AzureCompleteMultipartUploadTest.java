@@ -93,7 +93,7 @@ public final class AzureCompleteMultipartUploadTest {
                         properties.getProperty(Constants.PROPERTY_CREDENTIAL))),
                 properties.getProperty(Constants.PROPERTY_ENDPOINT),
                 /*eTagMode=*/ "opaque", /*auth=*/ null, /*versioning=*/ false,
-                this::send);
+                /*perBucket=*/ false, this::send);
         container = TestUtils.createRandomContainerName();
         blobStore.createContainer(container);
     }
