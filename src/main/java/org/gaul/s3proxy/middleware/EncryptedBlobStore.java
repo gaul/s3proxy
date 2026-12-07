@@ -768,6 +768,10 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
 
                 var responseBuilder = blob.response().toBuilder()
                         .contentLength(contentLength);
+                if (decryption.isEncrypted()) {
+                    // The backend's digest describes ciphertext, not this body.
+                    responseBuilder = FlexChecksum.clearOn(responseBuilder);
+                }
                 if (range != null) {
                     long decryptedSize = decryption.getUnencryptedSize();
                     long startRange;
@@ -1330,12 +1334,14 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                         .build());
         // report the plaintext size only for an encrypted blob that is
         // not a multipart stub
-        if (isEncrypted(stored) &&
-            !head.metadata().containsKey(
-                Constants.METADATA_IS_ENCRYPTED_MULTIPART)) {
-            head = head.toBuilder()
-                    .contentLength(plaintextHeadSize(container, stored, head))
-                    .build();
+        if (isEncrypted(stored)) {
+            var builder = FlexChecksum.clearOn(head.toBuilder());
+            if (!head.metadata().containsKey(
+                    Constants.METADATA_IS_ENCRYPTED_MULTIPART)) {
+                builder.contentLength(plaintextHeadSize(container, stored,
+                        head));
+            }
+            head = builder.build();
         }
         return head;
     }
