@@ -23,6 +23,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -41,6 +42,7 @@ import com.google.common.io.ByteSource;
 import com.google.common.primitives.Ints;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.Constants;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -65,6 +67,7 @@ public final class PresignedQueryHeaderTest {
 
     private S3Proxy s3Proxy;
     private BlobStore blobStore;
+    private String blobStoreType;
     private String containerName;
     private String copySource;
     private String identity;
@@ -78,6 +81,8 @@ public final class PresignedQueryHeaderTest {
                 "s3proxy.conf");
         s3Proxy = info.getS3Proxy();
         blobStore = info.getBlobStore();
+        blobStoreType = info.getProperties().getProperty(
+                Constants.PROPERTY_PROVIDER, "");
         identity = info.getS3Identity();
         credential = info.getS3Credential();
         host = info.getEndpoint().getHost() + ":" + s3Proxy.getPort();
@@ -192,6 +197,46 @@ public final class PresignedQueryHeaderTest {
         assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
     }
 
+    /**
+     * The AWS SDK for JavaScript v2 presigns a PutObject given a ContentType
+     * with Content-Type in the query string, unsigned, and the client sends
+     * the header too.  S3 takes the write.
+     */
+    @Test
+    public void testQueryContentTypeAsTheJavaScriptSdkV2Presigns()
+            throws Exception {
+        HttpResponse<String> response = send("PUT",
+                presign("PUT", Map.of("Content-Type", "application/json")),
+                UPLOAD, "Content-Type", "application/json");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            assertThat(blobStore.blobMetadata(containerName, DST_KEY)
+                    .contentType()).isEqualTo("application/json");
+        }
+    }
+
+    /**
+     * S3 reads none of the headers that SDK copies into the query: the
+     * request's own headers decide the object's type, and a Content-MD5 of
+     * another body there is no error.
+     */
+    @Test
+    public void testQueryHeadersAreIgnored() throws Exception {
+        HttpResponse<String> response = send("PUT", presign("PUT", Map.of(
+                "Content-Type", "application/json",
+                "Cache-Control", "max-age=60",
+                "Content-MD5", md5("approved body"))),
+                UPLOAD, "Content-Type", "text/plain");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            var metadata = blobStore.blobMetadata(containerName, DST_KEY);
+            assertThat(metadata.contentType()).isEqualTo("text/plain");
+            assertThat(metadata.cacheControl()).isNull();
+        }
+    }
+
     /** A part presigned with another body's checksum stores its body too. */
     @Test
     public void testQueryChecksumOfPartIsIgnored() throws Exception {
@@ -294,6 +339,11 @@ public final class PresignedQueryHeaderTest {
         crc.update(content.getBytes(StandardCharsets.UTF_8));
         return Base64.getEncoder().encodeToString(
                 Ints.toByteArray((int) crc.getValue()));
+    }
+
+    private static String md5(String content) throws Exception {
+        return Base64.getEncoder().encodeToString(MessageDigest.getInstance(
+                "MD5").digest(content.getBytes(StandardCharsets.UTF_8)));
     }
 
     private static byte[] hmac(byte[] key, String data) throws Exception {
