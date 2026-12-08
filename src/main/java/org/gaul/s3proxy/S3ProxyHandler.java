@@ -2276,6 +2276,20 @@ public class S3ProxyHandler {
     }
 
     /**
+     * Whether a query parameter is a request header the AWS SDK for
+     * JavaScript v2 copies into every presigned URL it makes: Content-Type,
+     * which it leaves unsigned and sends nowhere else, and Content-MD5 and
+     * Cache-Control, which it also signs as headers.  S3 reads none of them
+     * there and takes the write, with the request's headers alone deciding
+     * the object's type, cache control and digest.
+     */
+    private static boolean isIgnoredQueryHeader(String parameter) {
+        String lower = parameter.toLowerCase(Locale.ROOT);
+        return lower.equals("content-type") || lower.equals("content-md5") ||
+                lower.equals("cache-control");
+    }
+
+    /**
      * Whether S3 leaves an x-amz-* query parameter of a presigned URL
      * unread: the checksum family.  S3 neither checks nor stores a checksum
      * given there -- a wrong or malformed value, or an algorithm or type
@@ -4931,9 +4945,10 @@ public class S3ProxyHandler {
      * objects, and so did ?attributes and ?versioning, which belong to other
      * operations.  S3 keeps adding subresources, so rather than refuse each
      * by name, a write is what it is only when nothing but the parameters
-     * it takes and its signature are in the query.  A read is left alone,
-     * since one answered as the plain read changes nothing, and clients add
-     * parameters of their own to a GET, which S3 ignores.
+     * it takes, its signature and the headers a presigner copies there are in
+     * the query.  A read is left alone, since one answered as the plain
+     * read changes nothing, and clients add parameters of their own to a
+     * GET, which S3 ignores.
      */
     private static void checkWriteParameters(HttpServletRequest request,
             String[] path) {
@@ -4948,7 +4963,8 @@ public class S3ProxyHandler {
                 method + (object ? " object" : " bucket")));
         for (String parameter : Collections.list(
                 request.getParameterNames())) {
-            if (!taken.contains(parameter) && !isSigningParameter(parameter)) {
+            if (!taken.contains(parameter) && !isSigningParameter(parameter) &&
+                    !isIgnoredQueryHeader(parameter)) {
                 logger.error("Unknown parameter {} with {} {}", parameter,
                         method, request.getRequestURI());
                 throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
