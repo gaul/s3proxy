@@ -204,6 +204,8 @@ public final class Nio2ListingStatTest {
         // no directory's extended attributes are read: it was every one of
         // them on each of the 10 pages
         assertThat(xattrViews.get()).isZero();
-        assertThat(stats.get()).isLessThan(10 * 200 / 2);
+        // and each prefix a page keeps costs a stat of its first entry,
+        // which shows a key lies under it (#1300)
+        assertThat(stats.get()).isLessThan(10 * 200 / 2 + 200);
     }
 }

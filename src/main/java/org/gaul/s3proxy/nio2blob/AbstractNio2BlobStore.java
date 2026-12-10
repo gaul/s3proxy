@@ -49,6 +49,7 @@ import java.security.DigestInputStream;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -792,6 +793,68 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     }
 
     /**
+     * Whether a directory holds an object at some depth, or is a directory
+     * marker itself: what a listing by delimiter needs to report it as a
+     * common prefix.  A directory made on the disk, or left behind when the
+     * files under it were removed there, holds no key, and listed as a
+     * prefix it was one that no listing without a delimiter showed
+     * anything under, so that a client deleting it key by key found
+     * nothing to delete and saw it again (#1300).  The walk stops at the
+     * first file, so a directory written through S3 costs a read of itself
+     * and a stat of its first entries; extended attributes are read only
+     * when the tree holds no file at all.  Names reserved by the store
+     * appear only directly under the container, never below a directory
+     * listed there.
+     */
+    private static boolean holdsObject(Path dir) throws IOException {
+        var pending = new ArrayDeque<Path>();
+        var visited = new ArrayList<Path>();
+        pending.push(dir);
+        while (!pending.isEmpty()) {
+            var current = pending.pop();
+            try (var stream = openDirectoryStreamIfPresent(current)) {
+                if (stream == null) {
+                    // removed meanwhile, and what it held with it
+                    continue;
+                }
+                visited.add(current);
+                try {
+                    for (var path : stream) {
+                        BasicFileAttributes attr;
+                        try {
+                            attr = Files.readAttributes(path,
+                                    BasicFileAttributes.class);
+                        } catch (IOException ioe) {
+                            if (vanished(ioe, path)) {
+                                continue;
+                            }
+                            throw ioe;
+                        }
+                        // listEntry lists any entry but a directory as an
+                        // object
+                        if (!attr.isDirectory()) {
+                            return true;
+                        }
+                        pending.push(path);
+                    }
+                } catch (DirectoryIteratorException die) {
+                    var cause = requireNonNull(die.getCause());
+                    if (!vanished(cause, current)) {
+                        throw cause;
+                    }
+                }
+            }
+        }
+        for (var path : visited) {
+            if (safeGetXattrs(path).attributes().contains(
+                    XATTR_CONTENT_MD5)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether a name directly under the container is one of the store's
      * own, which no listing reports.
      */
@@ -844,8 +907,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             }
 
             // With a delimiter this entry is a common prefix, whether or
-            // not a directory marker was stored there.
+            // not a directory marker was stored there -- but only if some
+            // key lies under it, as S3 has a prefix only because of one.
             if ("/".equals(delimiter)) {
+                if (!holdsObject(path)) {
+                    return;
+                }
                 logger.debug("adding prefix: {}", name);
                 builder.add(ListEntry.prefix(name + "/"));
                 return;
