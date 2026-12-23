@@ -62,6 +62,13 @@ public final class S3ProxyConstants {
     public static final String PROPERTY_JETTY_VIRTUAL_THREADS =
             "s3proxy.jetty.virtual-threads";
     /**
+     * How many milliseconds a connection may go without sending or receiving
+     * data before Jetty closes it; 30 seconds by default.  Zero disables the
+     * timeout.
+     */
+    public static final String PROPERTY_JETTY_IDLE_TIMEOUT =
+            "s3proxy.jetty.idle-timeout";
+    /**
      * The most bytes of request bodies held at once before their requests
      * are authenticated: form POSTs and V4 requests signing a digest of
      * their body.  A read past it is answered 503 SlowDown.  By default a

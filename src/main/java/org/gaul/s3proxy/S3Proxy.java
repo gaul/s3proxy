@@ -180,6 +180,7 @@ public final class S3Proxy {
             connector = new ServerConnector(server, httpConnectionFactory);
             connector.setHost(builder.endpoint.getHost());
             connector.setPort(builder.endpoint.getPort());
+            connector.setIdleTimeout(builder.jettyIdleTimeout);
             server.addConnector(connector);
             listenHTTP = true;
         } else {
@@ -199,6 +200,7 @@ public final class S3Proxy {
                     httpConnectionFactory);
             connector.setHost(builder.secureEndpoint.getHost());
             connector.setPort(builder.secureEndpoint.getPort());
+            connector.setIdleTimeout(builder.jettyIdleTimeout);
             server.addConnector(connector);
             listenHTTPS = true;
         } else {
@@ -356,6 +358,8 @@ public final class S3Proxy {
         @Nullable private CrossOriginResourceSharing corsRules;
         private int jettyMaxThreads = 200;  // sourced from QueuedThreadPool()
         private boolean jettyVirtualThreads = true;
+        // sourced from AbstractConnector
+        private long jettyIdleTimeout = 30_000;
         // negative: a quarter of the heap, at least one largest body
         private long preAuthBodyBudget = -1;
         private int maximumTimeSkew = 15 * 60;
@@ -565,6 +569,12 @@ public final class S3Proxy {
                         Boolean.parseBoolean(jettyVirtualThreads));
             }
 
+            String jettyIdleTimeout = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_JETTY_IDLE_TIMEOUT);
+            if (jettyIdleTimeout != null && !jettyIdleTimeout.isBlank()) {
+                builder.jettyIdleTimeout(Long.parseLong(jettyIdleTimeout));
+            }
+
             String preAuthBodyBudget = properties.getProperty(
                     S3ProxyConstants.PROPERTY_PRE_AUTH_BODY_BUDGET);
             if (preAuthBodyBudget != null && !preAuthBodyBudget.isBlank()) {
@@ -725,6 +735,17 @@ public final class S3Proxy {
          */
         public Builder jettyVirtualThreads(boolean jettyVirtualThreads) {
             this.jettyVirtualThreads = jettyVirtualThreads;
+            return this;
+        }
+
+        /**
+         * How many milliseconds a connection may be idle before it is
+         * closed; see {@link S3ProxyConstants#PROPERTY_JETTY_IDLE_TIMEOUT}.
+         */
+        public Builder jettyIdleTimeout(long jettyIdleTimeout) {
+            checkArgument(jettyIdleTimeout >= 0,
+                    "Jetty idle timeout must not be negative");
+            this.jettyIdleTimeout = jettyIdleTimeout;
             return this;
         }
 
@@ -892,6 +913,9 @@ public final class S3Proxy {
                 differences.add(
                         S3ProxyConstants.PROPERTY_JETTY_VIRTUAL_THREADS);
             }
+            if (this.jettyIdleTimeout != that.jettyIdleTimeout) {
+                differences.add(S3ProxyConstants.PROPERTY_JETTY_IDLE_TIMEOUT);
+            }
             if (this.preAuthBodyBudget != that.preAuthBodyBudget) {
                 differences.add(
                         S3ProxyConstants.PROPERTY_PRE_AUTH_BODY_BUDGET);
@@ -938,7 +962,7 @@ public final class S3Proxy {
         @Override
         public int hashCode() {
             return Objects.hash(authenticationType, jettyMaxThreads,
-                    jettyVirtualThreads, preAuthBodyBudget,
+                    jettyVirtualThreads, jettyIdleTimeout, preAuthBodyBudget,
                     maximumTimeSkew, accessLog, metricsEnabled, metricsPort,
                     metricsHost,
                     endpoint, secureEndpoint, sslContext,

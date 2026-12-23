@@ -288,6 +288,7 @@ public final class CrossOriginResourceSharingRuleTest {
             {S3ProxyConstants.PROPERTY_AUTHORIZATION, "aws-v4"},
             {S3ProxyConstants.PROPERTY_MAXIMUM_TIME_SKEW, "60"},
             {S3ProxyConstants.PROPERTY_JETTY_MAX_THREADS, "201"},
+            {S3ProxyConstants.PROPERTY_JETTY_IDLE_TIMEOUT, "60000"},
             {S3ProxyConstants.PROPERTY_METRICS_ENABLED, "true"},
             {S3ProxyConstants.PROPERTY_METRICS_PORT, "8081"},
             {S3ProxyConstants.PROPERTY_METRICS_HOST, "127.0.0.1"}
