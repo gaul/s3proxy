@@ -7649,6 +7649,16 @@ public class S3ProxyHandler {
 
         MpuChecksums.Result mpuChecksum = null;
         FlexChecksum mpuAlgorithm = MpuChecksums.algorithm(request, cmu);
+        if (mpuAlgorithm == null && listing != null) {
+            // S3 holds a completion that names no checksum to the algorithm
+            // its upload was created with: a full-object one is computed
+            // all the same, which is what aws s3 cp relies on, and a
+            // composite one is refused for the part checksums it leaves out.
+            mpuAlgorithm = listing.checksumAlgorithm();
+            if (mpuAlgorithm == null) {
+                mpuAlgorithm = blobStore.multipartChecksumAlgorithm(mpu);
+            }
+        }
         // A store that judges the parts answers with the checksum it made of
         // them, taken from its response below.
         if (mpuAlgorithm != null && !storeJudgesParts) {

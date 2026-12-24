@@ -1143,6 +1143,64 @@ public final class AwsSdkTest {
     }
 
     /**
+     * Nor need the completion state that one: S3 computes a full-object
+     * checksum by the algorithm the upload was created with, as measured,
+     * and aws s3 cp completes this way unless told otherwise.
+     */
+    @Test
+    public void testMultipartUploadChecksumNotNamedAtCompletion()
+            throws Exception {
+        assumeTrue(blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum());
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+
+        var key = "testMultipartUploadChecksumNotNamedAtCompletion";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.CRC64_NVME)).uploadId();
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part1)),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part2)),
+                RequestBody.fromBytes(part2));
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .multipartUpload(m -> m.parts(
+                                CompletedPart.builder().partNumber(1)
+                                        .eTag(partResponse1.eTag()).build(),
+                                CompletedPart.builder().partNumber(2)
+                                        .eTag(partResponse2.eTag())
+                                        .build())));
+        assertThat(completeResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(completeResponse.checksumCRC64NVME()).isEqualTo(
+                crc64NvmeWireForm(whole));
+
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumMode(ChecksumMode.ENABLED));
+        assertThat(headResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(headResponse.checksumCRC64NVME()).isEqualTo(
+                crc64NvmeWireForm(whole));
+    }
+
+    /**
      * The SDK computes a part's CRC as it sends the part and sends it as an
      * aws-chunked trailer, which arrives after the part.  The object's
      * checksum is still made from the parts' and kept.

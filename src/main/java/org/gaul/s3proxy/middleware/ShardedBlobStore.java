@@ -50,6 +50,7 @@ import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
@@ -844,6 +845,16 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     }
 
     /** A sharded bucket keeps no record a shard's upload could be found by. */
+    @Override
+    public @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        if (!this.buckets.containsKey(mpu.containerName())) {
+            return this.delegate().multipartChecksumAlgorithm(mpu);
+        }
+        return null;
+    }
+
+    /** As {@link #multipartChecksumAlgorithm}, there is no record. */
     @Override
     public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
         if (!this.buckets.containsKey(mpu.containerName())) {

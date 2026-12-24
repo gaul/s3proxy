@@ -146,6 +146,26 @@ public final class CompositeChecksumCompletionTest {
                 "/object")).GET()).statusCode()).isEqualTo(404);
     }
 
+    /**
+     * Nor does a completion that names no checksum anywhere escape the one
+     * its upload was created with: S3 refuses it for the first part's, where
+     * this completed an object with none.
+     */
+    @Test
+    public void testCompletionRefusesToLeaveOutEveryChecksum()
+            throws Exception {
+        HttpResponse<String> response = complete("object",
+                "x-amz-checksum-crc32c", /*assertedValue=*/ null,
+                /*partChecksums=*/ false);
+
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("InvalidRequest")
+                .contains("The upload was created using a crc32c checksum.")
+                .contains("It was missing for part 1 in the request.");
+        assertThat(send(HttpRequest.newBuilder(URI.create(baseUri +
+                "/object")).GET()).statusCode()).isEqualTo(404);
+    }
+
     /** Nor do parts that name another algorithm than the asserted one. */
     @Test
     public void testCompletionRefusesAssertionOfAnotherAlgorithm()

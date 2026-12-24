@@ -3661,6 +3661,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     }
 
     @Override
+    public final @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return isOpenUpload(mpu) ? openUpload(mpu).checksumAlgorithm() : null;
+    }
+
+    @Override
     public final @Nullable ChecksumType multipartChecksumType(
             MultipartUpload mpu) {
         return isOpenUpload(mpu) ? openUpload(mpu).checksumType() : null;

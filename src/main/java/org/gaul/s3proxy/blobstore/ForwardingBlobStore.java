@@ -26,6 +26,7 @@ import java.util.Objects;
 import com.google.common.collect.ForwardingObject;
 
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
@@ -484,6 +485,12 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     public CompleteMultipartUploadResponse completeMultipartUpload(
             MultipartUpload mpu, CompleteMultipartUploadRequest request) {
         return delegate().completeMultipartUpload(mpu, request);
+    }
+
+    @Override
+    public @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return delegate().multipartChecksumAlgorithm(mpu);
     }
 
     @Override

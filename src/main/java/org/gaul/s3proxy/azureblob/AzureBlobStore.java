@@ -3950,6 +3950,12 @@ public final class AzureBlobStore implements BlobStore {
         }
 
         @Override
+        public @Nullable FlexChecksum checksumAlgorithm() {
+            UploadChecksum recorded = UploadChecksum.of(stub.getMetadata());
+            return recorded == null ? null : recorded.algorithm();
+        }
+
+        @Override
         public @Nullable ChecksumType checksumType() {
             UploadChecksum recorded = UploadChecksum.of(stub.getMetadata());
             return recorded == null ? null : recorded.fullObject() ?

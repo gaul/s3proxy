@@ -33,6 +33,7 @@ import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
@@ -549,6 +550,13 @@ public final class PrefixBlobStore extends ForwardingBlobStore {
             MultipartUpload mpu, int partNumber) {
         return super.getMultipartPart(toDelegateMultipartUpload(mpu),
                 partNumber);
+    }
+
+    @Override
+    public @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return super.multipartChecksumAlgorithm(
+                toDelegateMultipartUpload(mpu));
     }
 
     @Override

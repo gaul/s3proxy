@@ -31,6 +31,7 @@ import com.google.common.collect.ImmutableList;
 
 import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.LoggerFactory;
 
@@ -1194,6 +1195,18 @@ public interface BlobStore extends AutoCloseable {
      */
     CompleteMultipartUploadResponse completeMultipartUpload(
             MultipartUpload mpu, CompleteMultipartUploadRequest request);
+
+    /**
+     * The checksum algorithm an upload was created with, where the store
+     * keeps a record of it and can hold a completion to it: S3 gives the
+     * finished object a checksum of this algorithm though the completion
+     * request names none.  Null where the store keeps none, or the upload
+     * named none.  As {@link #multipartChecksumType} otherwise.
+     */
+    default @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return null;
+    }
 
     /**
      * The checksum type an upload was created with, where the store keeps a

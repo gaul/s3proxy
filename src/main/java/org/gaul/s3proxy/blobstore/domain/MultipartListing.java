@@ -18,6 +18,7 @@ package org.gaul.s3proxy.blobstore.domain;
 
 import java.util.List;
 
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.services.s3.model.ChecksumType;
@@ -33,6 +34,16 @@ import software.amazon.awssdk.services.s3.model.Part;
 public interface MultipartListing {
     /** The parts, in ascending part-number order. */
     List<Part> parts();
+
+    /**
+     * The checksum algorithm the upload was created with, where the store
+     * read its record along with the parts, or null.
+     * {@link org.gaul.s3proxy.blobstore.BlobStore#multipartChecksumAlgorithm}
+     * answers the same for a store that reads it on its own.
+     */
+    default @Nullable FlexChecksum checksumAlgorithm() {
+        return null;
+    }
 
     /**
      * The checksum type the upload was created with, where the store read

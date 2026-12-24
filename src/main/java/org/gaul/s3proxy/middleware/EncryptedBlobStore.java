@@ -1287,6 +1287,13 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
      * twice: once for the padding, once for the plaintext.
      */
     @Override
+    public @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return delegate().multipartChecksumAlgorithm(
+                filterMultipartUpload(mpu));
+    }
+
+    @Override
     public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
         return delegate().multipartChecksumType(filterMultipartUpload(mpu));
     }

@@ -38,6 +38,7 @@ import org.gaul.s3proxy.blobstore.Constants;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -317,6 +318,12 @@ public final class RegexBlobStore extends ForwardingBlobStore {
             MultipartUpload mpu, int partNumber) {
         return super.getMultipartPart(rewriteMultipartUpload(mpu),
                 partNumber);
+    }
+
+    @Override
+    public @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return super.multipartChecksumAlgorithm(rewriteMultipartUpload(mpu));
     }
 
     @Override
