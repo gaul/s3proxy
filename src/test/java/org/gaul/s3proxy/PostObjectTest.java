@@ -30,6 +30,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 import javax.crypto.Mac;
@@ -371,6 +372,49 @@ public final class PostObjectTest {
         assertThat(response.statusCode()).isEqualTo(400);
         assertThat(response.body()).contains("<Code>KeyTooLongError</Code>");
         assertThat(blobStore.list(containerName).contents()).hasSize(1);
+    }
+
+    /** The file is stored as sent, whatever charset its part declares. */
+    @Test
+    public void testFilePartCharsetDoesNotChangeTheContent()
+            throws Exception {
+        String policy = policy("{\"bucket\": \"" + containerName +
+                "\"}, [\"starts-with\", \"$key\", \"\"]");
+        byte[] content = {'c', (byte) 0xc3, (byte) 0xa9, (byte) 0xe2,
+            (byte) 0x82, (byte) 0xac, 0, (byte) 0xff, '\r', '\n', 'x'};
+        for (String charset : List.of("UTF-8", "utf-16", "iso-8859-1",
+                "none-such")) {
+            var out = new ByteArrayOutputStream();
+            for (var field : Map.of("key", charset, "AWSAccessKeyId", IDENTITY,
+                    "policy", policy, "signature", sign(policy)).entrySet()) {
+                out.write(("--" + BOUNDARY + "\r\nContent-Disposition:" +
+                        " form-data; name=\"" + field.getKey() +
+                        "\"\r\n\r\n" + field.getValue() + "\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            out.write(("--" + BOUNDARY + "\r\nContent-Disposition: form-data;" +
+                    " name=\"file\"; filename=\"f\"\r\nContent-Type:" +
+                    " text/plain; charset=" + charset + "\r\n\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            out.write(content);
+            out.write(("\r\n--" + BOUNDARY + "--\r\n")
+                    .getBytes(StandardCharsets.UTF_8));
+
+            HttpResponse<String> response = httpClient.send(
+                    HttpRequest.newBuilder(URI.create(bucketUri))
+                            .header("Content-Type",
+                                    "multipart/form-data; boundary=" +
+                                    BOUNDARY)
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(
+                                    out.toByteArray()))
+                            .build(), HttpResponse.BodyHandlers.ofString());
+
+            assertThat(response.statusCode()).as(charset).isEqualTo(204);
+            try (var stored = blobStore.getBlob(containerName, charset)) {
+                assertThat(stored.readAllBytes()).as(charset)
+                        .isEqualTo(content);
+            }
+        }
     }
 
     /** The form names the type in a field, as a PUT does in a header. */

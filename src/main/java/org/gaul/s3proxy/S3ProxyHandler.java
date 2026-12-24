@@ -94,6 +94,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.eclipse.jetty.http.HttpDateTime;
 import org.eclipse.jetty.http.MultiPartFormData;
 import org.eclipse.jetty.io.ByteBufferPool;
+import org.eclipse.jetty.io.Content;
 import org.eclipse.jetty.io.content.InputStreamContentSource;
 import org.eclipse.jetty.util.Promise;
 import org.gaul.s3proxy.auth.AuthenticationType;
@@ -6692,9 +6693,13 @@ public class S3ProxyHandler {
                 var name = part.getName().toLowerCase(Locale.ROOT);
                 if (name.equals("file")) {
                     // TODO: buffers entire payload
-                    payload = part.getContentAsString(
-                            StandardCharsets.ISO_8859_1)
-                            .getBytes(StandardCharsets.ISO_8859_1);
+                    // The bytes as they were sent: read as a string, they
+                    // are decoded by whatever charset the part's
+                    // Content-Type names, and do not survive it.
+                    try (var content = Content.Source.asInputStream(
+                            part.getContentSource())) {
+                        payload = content.readAllBytes();
+                    }
                     fileName = part.getFileName();
                     // Counted with the fields below, since the key may ask
                     // for the name.
