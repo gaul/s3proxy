@@ -465,7 +465,8 @@ public final class AwsS3SdkBlobStore implements BlobStore {
     }
 
     /**
-     * The service judges every condition as it writes.
+     * The service judges every condition as it writes, or where it does not
+     * implement them this store does, by reading the key first.
      */
     @Override
     public void checkWriteConditions(ConditionalWrite write,
@@ -511,6 +512,16 @@ public final class AwsS3SdkBlobStore implements BlobStore {
 
     @Override
     public CopyObjectResponse copyBlob(CopyObjectRequest request) {
+        if (!useNativeConditionalWrites && (request.ifMatch() != null ||
+                request.ifNoneMatch() != null)) {
+            validateConditionalPut(request.destinationBucket(),
+                    request.destinationKey(), request.ifMatch(),
+                    request.ifNoneMatch());
+            request = request.toBuilder()
+                    .ifMatch(null)
+                    .ifNoneMatch(null)
+                    .build();
+        }
         // Every ETag condition is spelled the backend's way, not only the
         // ones on a read and a write: the copy-source conditions, a
         // conditional delete and a conditional completion compared a
@@ -1171,6 +1182,15 @@ public final class AwsS3SdkBlobStore implements BlobStore {
         var completedParts = sortAndValidateParts(
                 request.multipartUpload() == null ? List.of() :
                         request.multipartUpload().parts());
+        if (!useNativeConditionalWrites && (request.ifMatch() != null ||
+                request.ifNoneMatch() != null)) {
+            validateConditionalPut(request.bucket(), request.key(),
+                    request.ifMatch(), request.ifNoneMatch());
+            request = request.toBuilder()
+                    .ifMatch(null)
+                    .ifNoneMatch(null)
+                    .build();
+        }
 
         try {
             return s3Client.completeMultipartUpload(request.toBuilder()
@@ -1442,7 +1462,8 @@ public final class AwsS3SdkBlobStore implements BlobStore {
 
     /**
      * For S3-compatible backends that don't support If-Match/If-None-Match
-     * headers natively.
+     * headers natively, before any write that may carry them: a put, a copy
+     * or a multipart completion.
      */
     private void validateConditionalPut(String container, String blobName,
             @Nullable String ifMatch, @Nullable String ifNoneMatch) {
