@@ -284,6 +284,10 @@ public final class GCloudBlobStore implements BlobStore {
         // first request, which retries the whole operation instead.  Mirrors
         // the no-retry AwsS3SdkBlobStore and AzureBlobStore clients.
         storageBuilder.setRetrySettings(ServiceOptions.getNoRetrySettings());
+        // The SDK's own metrics are off unless the environment asks for them
+        // with GCP_STORAGE_JAVA_ENABLE_OTEL_METRICS.  Keep them off even then:
+        // pom.xml excludes the Cloud Monitoring exporter they need.
+        storageBuilder.setEnableOtelMetrics(false);
         // A write session takes its chunk from the client and cannot size
         // it to the object being written; see upload.
         storageBuilder.setBlobWriteSessionConfig(BlobWriteSessionConfigs
