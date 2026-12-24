@@ -3547,9 +3547,23 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         return first != null ? first : second;
     }
 
+    /**
+     * Whether an upload ID is spelled as initiateMultipartUpload spells one.
+     * The names of an upload's records run the ID and the key together, so
+     * the upload U of the key "a-b" would answer to the ID "U-a" and the
+     * key "b" as well: only the ID's fixed form says where it ends.
+     */
+    private static boolean isUploadId(String uploadId) {
+        try {
+            return UUID.fromString(uploadId).toString().equals(uploadId);
+        } catch (IllegalArgumentException iae) {
+            return false;
+        }
+    }
+
     /** Whether the upload is open: its stub is there. */
     private boolean isOpenUpload(MultipartUpload mpu) {
-        return Files.exists(resolveBlobPath(
+        return isUploadId(mpu.id()) && Files.exists(resolveBlobPath(
                 requireContainerPath(mpu.containerName()),
                 multipartStubName(mpu.id(), mpu.blobName())));
     }
@@ -3560,6 +3574,9 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * one never issued or since completed or aborted, is no upload.
      */
     private UploadRecord openUpload(MultipartUpload mpu) {
+        if (!isUploadId(mpu.id())) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
         // The domain metadata rather than a HEAD response, which has no
         // field for the KMS context the upload may have named.
         String stubName = multipartStubName(mpu.id(), mpu.blobName());

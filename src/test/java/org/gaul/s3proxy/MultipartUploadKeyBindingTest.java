@@ -137,6 +137,42 @@ public final class MultipartUploadKeyBindingTest {
         blobStore.removeBlob(bucket, "source");
     }
 
+    /**
+     * Nor does an upload ID run on into the key, as nio2 ran the two together
+     * to name the upload's records: that of "victim-key" answered as an
+     * upload of "key" too, and could be completed as one.
+     */
+    @Test
+    public void testUploadIdDoesNotRunIntoTheKey() throws Exception {
+        String uploadId = client.createMultipartUpload(b -> b.bucket(bucket)
+                .key("victim-key")).uploadId();
+        String etag = client.uploadPart(b -> b.bucket(bucket)
+                .key("victim-key").uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("part")).eTag();
+        String spelled = uploadId + "-victim";
+
+        assertNoSuchUpload(() -> client.listParts(b -> b.bucket(bucket)
+                .key("key").uploadId(spelled)));
+        assertNoSuchUpload(() -> client.uploadPart(b -> b.bucket(bucket)
+                .key("key").uploadId(spelled).partNumber(1),
+                RequestBody.fromString("other")));
+        assertNoSuchUpload(() -> client.completeMultipartUpload(b -> b
+                .bucket(bucket).key("key").uploadId(spelled)
+                .multipartUpload(m -> m.parts(CompletedPart.builder()
+                        .partNumber(1).eTag(etag).build()))));
+        assertNoSuchUpload(() -> client.abortMultipartUpload(b -> b
+                .bucket(bucket).key("key").uploadId(spelled)));
+
+        assertThat(blobStore.blobExists(bucket, "key")).isFalse();
+        // The part is still the one sent, told by its size: azureblob lists
+        // no ETag for a part.
+        assertThat(client.listParts(b -> b.bucket(bucket).key("victim-key")
+                .uploadId(uploadId)).parts()).extracting(p -> p.size())
+                .containsExactly((long) "part".length());
+        client.abortMultipartUpload(b -> b.bucket(bucket).key("victim-key")
+                .uploadId(uploadId));
+    }
+
     private static void assertNoSuchUpload(Runnable runnable) {
         S3Exception e = Assertions.catchThrowableOfType(S3Exception.class,
                 runnable::run);
