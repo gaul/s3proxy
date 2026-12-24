@@ -153,6 +153,7 @@ public final class AwsSdkTest {
     private S3Proxy s3Proxy;
     private BlobStore blobStore;
     private String blobStoreType;
+    private String blobStoreEndpoint;
     private String containerName;
     private AwsBasicCredentials awsCreds;
     private S3Client client;
@@ -176,6 +177,8 @@ public final class AwsSdkTest {
 
         blobStoreType = info.getProperties().getProperty(
                 Constants.PROPERTY_PROVIDER, "");
+        blobStoreEndpoint = info.getProperties().getProperty(
+                Constants.PROPERTY_ENDPOINT, "");
     }
 
     @AfterEach
@@ -4535,6 +4538,38 @@ public final class AwsSdkTest {
         assertThat(replace.expiresString()).isNotNull()
                 .isNotEqualTo(expiresString);
         assertThat(replace.storageClass()).isEqualTo(StorageClass.GLACIER);
+    }
+
+    /** A copy into another storage class keeps the source's metadata. */
+    @Test
+    public void testCopyObjectStorageClassKeepsMetadata() throws Exception {
+        // As in testStorageClass
+        assumeTrue(!blobStoreType.equals("openstack-swift"));
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+        // fake-gcs-server drops the class that a copy names
+        assumeTrue(!blobStoreType.equals("google-cloud-storage") ||
+                !blobStoreEndpoint.startsWith("http:"));
+
+        client.putObject(b -> b.bucket(containerName).key("class-source")
+                .contentType("text/x-class").metadata(Map.of("k", "v")),
+                RequestBody.fromString("content"));
+        for (var directive : List.of("COPY", "REPLACE")) {
+            client.copyObject(b -> b.sourceBucket(containerName)
+                    .sourceKey("class-source")
+                    .destinationBucket(containerName)
+                    .destinationKey("class-copy")
+                    .metadataDirective(directive)
+                    .contentType("text/x-class").metadata(Map.of("k", "v"))
+                    .storageClass(StorageClass.STANDARD_IA));
+            var copy = client.headObject(b -> b.bucket(containerName)
+                    .key("class-copy"));
+            assertThat(copy.storageClass()).as(directive)
+                    .isEqualTo(StorageClass.STANDARD_IA);
+            assertThat(copy.contentType()).as(directive)
+                    .isEqualTo("text/x-class");
+            assertThat(copy.metadata()).as(directive)
+                    .containsEntry("k", "v");
+        }
     }
 
     @Test

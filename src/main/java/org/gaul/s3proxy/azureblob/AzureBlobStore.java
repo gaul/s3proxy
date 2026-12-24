@@ -2021,6 +2021,15 @@ public final class AzureBlobStore implements BlobStore {
         }
         azureOptions.setHeaders(headers);
 
+        // The copy's own and not the source's, as on S3: Azure too gives a
+        // copy that names no tier the default one.
+        AccessTier tier = null;
+        if (request.storageClass() != null &&
+                request.storageClass() != StorageClass.STANDARD) {
+            tier = toAccessTier(request.storageClass());
+            azureOptions.setTier(tier);
+        }
+
         // Enforce the x-amz-copy-source-if-* preconditions against the source
         // blob.  A failed source condition surfaces as SOURCE_CONDITION_NOT_MET
         // which translate() maps to PreconditionFailed.
@@ -2119,6 +2128,9 @@ public final class AzureBlobStore implements BlobStore {
             try {
                 var copyOptions = new BlobBeginCopyOptions(sourceUrl)
                         .setPollInterval(Duration.ofMillis(10));
+                if (tier != null) {
+                    copyOptions.setTier(tier);
+                }
                 if (replace) {
                     copyOptions.setMetadata(
                             withoutReservedMetadata(request.metadata()));

@@ -1824,6 +1824,24 @@ public final class GCloudBlobStore implements BlobStore {
             }
             targetBuilder.setMetadata(request.metadata());
         }
+        // The copy's own and not the source's, as on S3: GCS too gives a
+        // copy that names no class the default one.
+        boolean namesClass = request.storageClass() != null &&
+                request.storageClass() != StorageClass.STANDARD;
+        if (namesClass) {
+            targetBuilder.setStorageClass(
+                    toGcsStorageClass(request.storageClass()));
+            if (!replace) {
+                // described in full, so that naming a class keeps the rest
+                targetBuilder.setCacheControl(sourceBlob.getCacheControl())
+                        .setContentDisposition(
+                                sourceBlob.getContentDisposition())
+                        .setContentEncoding(sourceBlob.getContentEncoding())
+                        .setContentLanguage(sourceBlob.getContentLanguage())
+                        .setContentType(sourceBlob.getContentType())
+                        .setMetadata(sourceBlob.getMetadata());
+            }
+        }
 
         String ifMatch = request.copySourceIfMatch();
         String ifNoneMatch = request.copySourceIfNoneMatch();
@@ -1857,7 +1875,7 @@ public final class GCloudBlobStore implements BlobStore {
             // source -- a description of only a name leaves the copy with
             // no content type and no metadata.  Only a target given by its
             // ID has the source's carried over.
-            if (replace) {
+            if (replace || namesClass) {
                 copyBuilder.setTarget(targetBuilder.build(), targetOptions);
             } else {
                 copyBuilder.setTarget(targetId, targetOptions);

@@ -46,6 +46,7 @@ import reactor.core.publisher.Mono;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 
 /**
@@ -67,6 +68,9 @@ public final class AzureCopySourceSignatureTest {
             .build();
 
     private final List<String> copySources =
+            Collections.synchronizedList(new ArrayList<String>());
+    /** The access tier each copy named. */
+    private final List<String> tiers =
             Collections.synchronizedList(new ArrayList<String>());
     /** How the service refuses a copy, quoting the source it was handed. */
     private int refusalStatus = 400;
@@ -98,6 +102,21 @@ public final class AzureCopySourceSignatureTest {
 
         assertThat(copySources).hasSize(2);
         assertRefusedWithoutTheSignature(thrown);
+    }
+
+    /** The storage class a copy asks for goes with it either way. */
+    @Test
+    public void testCopyNamesItsTier() {
+        putBlobFromUrlNotImplemented = true;
+        try (BlobStore blobStore = store()) {
+            for (var copy : List.of(COPY, COPY.toBuilder()
+                    .storageClass(StorageClass.STANDARD_IA).build())) {
+                assertRefusedWithoutTheSignature(catchThrowable(
+                        () -> blobStore.copyBlob(copy)));
+            }
+        }
+
+        assertThat(tiers).containsExactly("none", "none", "Cool", "Cool");
     }
 
     /** Put Block From URL, which is how a part is copied. */
@@ -189,6 +208,9 @@ public final class AzureCopySourceSignatureTest {
                     /*body=*/ ""));
         }
         copySources.add(copySource);
+        String tier = request.getHeaders().getValue(
+                HttpHeaderName.fromString("x-ms-access-tier"));
+        tiers.add(tier == null ? "none" : tier);
         if (putBlobFromUrlNotImplemented && request.getHeaders().getValue(
                 HttpHeaderName.fromString("x-ms-blob-type")) != null) {
             return Mono.just(new Answer(request, 501, new HttpHeaders()

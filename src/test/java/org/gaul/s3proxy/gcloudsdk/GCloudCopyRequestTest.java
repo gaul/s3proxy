@@ -45,6 +45,7 @@ import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 
 /**
@@ -108,6 +109,26 @@ public final class GCloudCopyRequestTest {
 
         assertThat(rewrites).hasSize(1);
         assertThat(rewrites.get(0)).contains("image/png").contains("blue");
+    }
+
+    /**
+     * A copy that names a storage class describes its target too, which GCS
+     * then gives nothing of the source's, so what the source has goes with
+     * the class.
+     */
+    @Test
+    public void testStorageClassKeepsTheMetadata() {
+        try (BlobStore blobStore = store()) {
+            blobStore.copyBlob(CopyObjectRequest.builder()
+                    .sourceBucket("bucket").sourceKey("from")
+                    .destinationBucket("bucket").destinationKey("to")
+                    .storageClass(StorageClass.STANDARD_IA)
+                    .build());
+        }
+
+        assertThat(rewrites).hasSize(1);
+        assertThat(rewrites.get(0)).contains("NEARLINE")
+                .contains("text/plain").contains("red");
     }
 
     /**
