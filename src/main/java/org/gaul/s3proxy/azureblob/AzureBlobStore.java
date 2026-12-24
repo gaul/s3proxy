@@ -4174,7 +4174,10 @@ public final class AzureBlobStore implements BlobStore {
                 .iterator();
         try {
             return UploadListings.pageFromOrdered(ordered,
-                    longUploads(container), request);
+                    longUploads(container), request,
+                    // as inNameOrder sorts them.  Azure documents its order
+                    // as alphabetical and says no more.
+                    Comparator.naturalOrder());
         } catch (BlobStorageException bse) {
             throw translate(bse, container, /*key=*/ null);
         }

@@ -57,23 +57,32 @@ public final class UploadListings {
     /** S3 answers at most this many parts a page. */
     public static final int MAX_PARTS = 1000;
 
+    private UploadListings() {
+        throw new AssertionError("intentionally unimplemented");
+    }
+
     /**
      * By key, as S3 lists them, and within a key by upload ID, which is
      * the order the upload-id-marker resumes in.  S3 orders a key's
      * uploads by when they were initiated; a store whose IDs do not sort
      * that way differs only there.
      */
-    private static final Comparator<MultipartUpload> ORDER =
-            Comparator.comparing(MultipartUpload::key)
-                    .thenComparing(MultipartUpload::uploadId);
-
-    private UploadListings() {
-        throw new AssertionError("intentionally unimplemented");
+    private static Comparator<MultipartUpload> byKey(
+            Comparator<String> keyOrder) {
+        return Comparator.comparing(MultipartUpload::key, keyOrder)
+                .thenComparing(MultipartUpload::uploadId);
     }
 
     public static ListMultipartUploadsResponse page(
             Collection<MultipartUpload> uploads,
             ListMultipartUploadsRequest request) {
+        return page(uploads, request, KeyOrder.UTF_8);
+    }
+
+    private static ListMultipartUploadsResponse page(
+            Collection<MultipartUpload> uploads,
+            ListMultipartUploadsRequest request,
+            Comparator<String> keyOrder) {
         String prefix = Strings.nullToEmpty(request.prefix());
         String delimiter = Strings.emptyToNull(request.delimiter());
         String keyMarker = Strings.emptyToNull(request.keyMarker());
@@ -84,7 +93,7 @@ public final class UploadListings {
 
         var selected = uploads.stream()
                 .filter(upload -> upload.key().startsWith(prefix))
-                .sorted(ORDER)
+                .sorted(byKey(keyOrder))
                 .toList();
 
         var page = new ArrayList<MultipartUpload>();
@@ -97,7 +106,7 @@ public final class UploadListings {
             String key = upload.key();
             String rolled = rollUp(key, prefix, delimiter);
             if (keyMarker != null) {
-                int compare = key.compareTo(keyMarker);
+                int compare = keyOrder.compare(key, keyMarker);
                 if (compare < 0 || (compare == 0 && (uploadIdMarker == null ||
                         upload.uploadId().compareTo(uploadIdMarker) <= 0))) {
                     continue;
@@ -146,11 +155,16 @@ public final class UploadListings {
      * comes as one upload whose key is the group's common prefix.  The
      * uploads the backend cannot list in order, the few whose keys are too
      * long to name a stub by, are added whole.
+     *
+     * @param keyOrder the order the backend lists keys in: the page is cut
+     *     by the order the next one resumes in, or it skips what the two
+     *     place differently
      */
     public static ListMultipartUploadsResponse pageFromOrdered(
             Iterable<MultipartUpload> ordered,
             Collection<MultipartUpload> unordered,
-            ListMultipartUploadsRequest request) {
+            ListMultipartUploadsRequest request,
+            Comparator<String> keyOrder) {
         String prefix = Strings.nullToEmpty(request.prefix());
         String delimiter = Strings.emptyToNull(request.delimiter());
         // the page, the entry after it, and one the markers pass over
@@ -175,7 +189,7 @@ public final class UploadListings {
                 break;
             }
         }
-        return page(candidates, request);
+        return page(candidates, request, keyOrder);
     }
 
     /** The page length a request asks for, no more than S3 answers. */

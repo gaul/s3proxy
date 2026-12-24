@@ -56,6 +56,16 @@ public final class ListAllPagesTest {
         assertThat(asked).containsExactly(null, "c", "f", "g");
     }
 
+    /** Swift lists by the bytes of a name, which UTF-16 orders otherwise. */
+    @Test
+    public void testNamesSwiftOrdersOtherwiseThanJava() {
+        var names = List.of("a", "\uff01full", "\ud83d\ude00emoji");
+        assertThat(OpenStackSwiftBlobStore.<String>allPages(marker -> names
+                .subList(marker == null ? 0 : names.indexOf(marker) + 1,
+                        names.size()).stream()
+                .limit(1).toList(), name -> name)).isEqualTo(names);
+    }
+
     @Test
     public void testSinglePage() {
         var asked = new ArrayList<String>();

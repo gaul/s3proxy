@@ -86,6 +86,7 @@ import com.google.common.util.concurrent.UncheckedExecutionException;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.KeyOrder;
 import org.gaul.s3proxy.blobstore.MD5;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
@@ -509,11 +510,12 @@ public final class GCloudBlobStore implements BlobStore {
             // of the names first: the marker handed out has to be the last
             // name before everything still to come.
             var blobs = Lists.newArrayList(page.getValues());
-            blobs.sort(Comparator.comparing(Blob::getName));
+            blobs.sort(Comparator.comparing(Blob::getName, KeyOrder.UTF_8));
             for (Blob blob : blobs) {
                 // Skip blobs at or before the marker (S3 marker is
                 // exclusive)
-                if (marker != null && blob.getName().compareTo(marker) <= 0) {
+                if (marker != null && KeyOrder.UTF_8.compare(
+                        blob.getName(), marker) <= 0) {
                     continue;
                 }
                 if (isMultipartInternal(blob)) {
@@ -1095,7 +1097,8 @@ public final class GCloudBlobStore implements BlobStore {
             String frontier = null;
             for (Blob blob : page.getValues()) {
                 String name = blob.getName();
-                if (frontier == null || name.compareTo(frontier) > 0) {
+                if (frontier == null ||
+                        KeyOrder.UTF_8.compare(name, frontier) > 0) {
                     frontier = name;
                 }
                 if (isMultipartInternal(blob)) {
@@ -1117,7 +1120,8 @@ public final class GCloudBlobStore implements BlobStore {
             if (pageToken != null && frontier != null) {
                 String settledBefore = frontier;
                 long settled = rows.stream()
-                        .filter(row -> row.key().compareTo(settledBefore) < 0)
+                        .filter(row -> KeyOrder.UTF_8.compare(row.key(),
+                                settledBefore) < 0)
                         .filter(row -> row.after(keyMarker,
                                 markerGeneration))
                         .count();
@@ -1128,7 +1132,7 @@ public final class GCloudBlobStore implements BlobStore {
         } while (pageToken != null);
         // A prefix shares its name with no key: a delimiter folds the keys
         // that would into it.
-        rows.sort(Comparator.comparing(VersionRow::key)
+        rows.sort(Comparator.comparing(VersionRow::key, KeyOrder.UTF_8)
                 .thenComparing(Comparator
                         .comparingLong(VersionRow::generation).reversed()));
 
@@ -1229,7 +1233,7 @@ public final class GCloudBlobStore implements BlobStore {
             if (keyMarker == null) {
                 return true;
             }
-            int order = key.compareTo(keyMarker);
+            int order = KeyOrder.UTF_8.compare(key, keyMarker);
             return order > 0 || (order == 0 && !prefix &&
                     markerGeneration != null &&
                     generation < markerGeneration);
@@ -3001,7 +3005,7 @@ public final class GCloudBlobStore implements BlobStore {
                 .iterator();
         try {
             return UploadListings.pageFromOrdered(ordered,
-                    longUploads(container), request);
+                    longUploads(container), request, KeyOrder.UTF_8);
         } catch (StorageException se) {
             throw translate(se, container, /*key=*/ null);
         }
@@ -3050,7 +3054,8 @@ public final class GCloudBlobStore implements BlobStore {
                     }
                     page = current;
                     var values = Lists.newArrayList(current.getValues());
-                    values.sort(Comparator.comparing(Blob::getName));
+                    values.sort(Comparator.comparing(Blob::getName,
+                            KeyOrder.UTF_8));
                     blobs = values.iterator();
                 }
                 return blobs.next();

@@ -38,10 +38,12 @@ import com.sun.net.httpserver.HttpServer;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.KeyOrder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
@@ -53,7 +55,8 @@ import software.amazon.awssdk.services.s3.model.S3Object;
  * objects.list that knows prefix, delimiter, startOffset and pages.
  */
 public final class GCloudListPagingTest {
-    private final TreeSet<String> names = new TreeSet<>();
+    /** In the order of their UTF-8 encoding, as GCS lists them. */
+    private final TreeSet<String> names = new TreeSet<>(KeyOrder.UTF_8);
     /** Those of the names that are delete markers. */
     private final TreeSet<String> deleteMarkers = new TreeSet<>();
     /** The maxResults of each page asked for, in order. */
@@ -187,6 +190,51 @@ public final class GCloudListPagingTest {
         }
     }
 
+    /**
+     * An emoji sorts after a fullwidth character in UTF-8 and before it in
+     * UTF-16, and a listing that mixed the two orders never came to the
+     * fullwidth one.  The V1 listing derives its marker apart.
+     */
+    @Test
+    public void testListKeysUtf16OrdersOtherwise() {
+        names.addAll(List.of("a", "\uff01dir/key", "\uff01full",
+                "\uff02", "\ud83d\ude00dir/key", "\ud83d\ude00emoji"));
+        try (BlobStore blobStore = store()) {
+            for (int maxKeys = 1; maxKeys <= 7; ++maxKeys) {
+                var listed = new ArrayList<String>();
+                var listedV1 = new ArrayList<String>();
+                String token = null;
+                do {
+                    var response = blobStore.list(
+                            ListObjectsV2Request.builder().bucket("bucket")
+                                    .delimiter("/").maxKeys(maxKeys)
+                                    .continuationToken(token).build());
+                    response.contents().forEach(o -> listed.add(o.key()));
+                    response.commonPrefixes().forEach(
+                            p -> listed.add(p.prefix()));
+                    token = response.nextContinuationToken();
+                } while (token != null);
+                String marker = null;
+                do {
+                    var response = blobStore.listV1(
+                            ListObjectsRequest.builder().bucket("bucket")
+                                    .delimiter("/").maxKeys(maxKeys)
+                                    .marker(marker).build());
+                    response.contents().forEach(o -> listedV1.add(o.key()));
+                    response.commonPrefixes().forEach(
+                            p -> listedV1.add(p.prefix()));
+                    marker = response.nextMarker();
+                } while (marker != null);
+                assertThat(listed).as("max-keys=%d", maxKeys)
+                        .containsExactlyInAnyOrder("a", "\uff01dir/",
+                                "\uff01full", "\uff02",
+                                "\ud83d\ude00dir/", "\ud83d\ude00emoji");
+                assertThat(listedV1).as("V1, max-keys=%d", maxKeys)
+                        .containsExactlyInAnyOrderElementsOf(listed);
+            }
+        }
+    }
+
     private BlobStore store() {
         return new GCloudBlobStore(Suppliers.ofInstance(
                 new Credentials("project", /*credential=*/ "")),
@@ -219,10 +267,10 @@ public final class GCloudListPagingTest {
         String delimiter = query.get("delimiter");
         String startOffset = query.get("startOffset");
         // the whole listing by name, and whether the name is a common prefix
-        var entries = new TreeMap<String, Boolean>();
+        var entries = new TreeMap<String, Boolean>(KeyOrder.UTF_8);
         for (String name : names) {
             if (!name.startsWith(prefix) || (startOffset != null &&
-                    name.compareTo(startOffset) < 0)) {
+                    KeyOrder.UTF_8.compare(name, startOffset) < 0)) {
                 continue;
             }
             int end = delimiter == null ? -1 :

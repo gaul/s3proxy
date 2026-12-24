@@ -251,9 +251,17 @@ public interface BlobStore extends AutoCloseable {
             String lastPrefix = page.commonPrefixes().isEmpty() ? null :
                     page.commonPrefixes()
                             .get(page.commonPrefixes().size() - 1).prefix();
-            nextMarker = lastPrefix == null ? lastKey :
-                    lastKey == null || lastKey.compareTo(lastPrefix) < 0 ?
-                    lastPrefix : lastKey;
+            // The later of the two in the order the store lists in, which
+            // is not every store's.  A token that is one of them names it.
+            String token = page.nextContinuationToken();
+            if (lastKey == null || lastPrefix == null) {
+                nextMarker = lastKey == null ? lastPrefix : lastKey;
+            } else if (lastKey.equals(token) || lastPrefix.equals(token)) {
+                nextMarker = token;
+            } else {
+                nextMarker = lastKey.compareTo(lastPrefix) < 0 ?
+                        lastPrefix : lastKey;
+            }
         }
         return ListObjectsResponse.builder()
                 .contents(page.contents())

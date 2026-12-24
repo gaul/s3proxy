@@ -39,6 +39,7 @@ import com.sun.net.httpserver.HttpServer;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.KeyOrder;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,7 +57,8 @@ import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
  */
 public final class GCloudVersionListingTest {
     /** Each name's generations, oldest first, as GCS lists them. */
-    private final TreeMap<String, List<Long>> generations = new TreeMap<>();
+    private final TreeMap<String, List<Long>> generations =
+            new TreeMap<>(KeyOrder.UTF_8);
     /** The "name#generation" of each delete marker. */
     private final Set<String> deleteMarkers = new HashSet<>();
     /** The maxResults of each page asked for, in order. */
@@ -157,6 +159,24 @@ public final class GCloudVersionListingTest {
         }
     }
 
+    /** UTF-16 has the emoji before the fullwidth name, and GCS after it. */
+    @Test
+    public void testKeysUtf16OrdersOtherwise() {
+        generations.put("a", List.of(1L, 2L));
+        generations.put("\uff01full", List.of(3L, 4L));
+        generations.put("\ud83d\ude00emoji", List.of(5L, 6L));
+        try (BlobStore blobStore = store()) {
+            for (int maxKeys = 1; maxKeys <= 7; ++maxKeys) {
+                assertThat(listAll(blobStore, maxKeys, null))
+                        .as("max-keys=%d", maxKeys)
+                        .containsExactlyInAnyOrder("a#2 latest", "a#1",
+                                "\uff01full#4 latest", "\uff01full#3",
+                                "\ud83d\ude00emoji#6 latest",
+                                "\ud83d\ude00emoji#5");
+            }
+        }
+    }
+
     private static List<String> listAll(BlobStore blobStore, int maxKeys,
             @Nullable String delimiter) {
         var all = new ArrayList<String>();
@@ -243,7 +263,7 @@ public final class GCloudVersionListingTest {
         for (var entry : generations.entrySet()) {
             String name = entry.getKey();
             if (!name.startsWith(prefix) || (startOffset != null &&
-                    name.compareTo(startOffset) < 0)) {
+                    KeyOrder.UTF_8.compare(name, startOffset) < 0)) {
                 continue;
             }
             int end = delimiter == null ? -1 :

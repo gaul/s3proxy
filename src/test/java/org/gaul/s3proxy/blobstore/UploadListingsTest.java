@@ -110,6 +110,35 @@ public final class UploadListingsTest {
         assertThat(second.isTruncated()).isFalse();
     }
 
+    /**
+     * A page is cut in the order the backend lists, or the next, which the
+     * backend starts after this one's last key, skips those the two orders
+     * place differently.
+     */
+    @Test
+    public void testPageFromOrderedFollowsTheBackendsOrder() {
+        // as UTF-8 orders them, where UTF-16 has the last before the second
+        var keys = List.of("a", "\uff01full", "\ud83d\ude00emoji");
+        var listed = new ArrayList<String>();
+        String keyMarker = null;
+        String uploadIdMarker = null;
+        do {
+            var request = request().maxUploads(1).keyMarker(keyMarker)
+                    .uploadIdMarker(uploadIdMarker).build();
+            String start = UploadNames.startName("", null, keyMarker,
+                    uploadIdMarker);
+            var response = UploadListings.pageFromOrdered(keys.stream()
+                    .filter(key -> start == null || KeyOrder.UTF_8.compare(
+                            key + UploadNames.SEPARATOR + "id1", start) >= 0)
+                    .map(key -> upload(key, "id1")).toList(),
+                    List.of(), request, KeyOrder.UTF_8);
+            response.uploads().forEach(upload -> listed.add(upload.key()));
+            keyMarker = response.nextKeyMarker();
+            uploadIdMarker = response.nextUploadIdMarker();
+        } while (keyMarker != null);
+        assertThat(listed).isEqualTo(keys);
+    }
+
     /** Pages of any size list each entry once, and say when they end. */
     @Test
     public void testPagesListEachEntryOnce() {

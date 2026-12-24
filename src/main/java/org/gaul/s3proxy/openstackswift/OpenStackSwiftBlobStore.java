@@ -67,6 +67,7 @@ import com.google.common.net.HttpHeaders;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.KeyOrder;
 import org.gaul.s3proxy.blobstore.MD5;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
@@ -796,7 +797,8 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             for (T entry : fetch.apply(marker)) {
                 String name = nameOf.apply(entry);
                 if (name == null ||
-                        (before != null && name.compareTo(before) <= 0)) {
+                        (before != null && KeyOrder.UTF_8.compare(
+                                name, before) <= 0)) {
                     continue;
                 }
                 if (keep.test(name)) {
@@ -2139,7 +2141,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                 };
         try {
             return UploadListings.pageFromOrdered(ordered,
-                    longUploads(container), request);
+                    longUploads(container), request, KeyOrder.UTF_8);
         } catch (ResponseException re) {
             throw translate(re, container, /*key=*/ null);
         }
