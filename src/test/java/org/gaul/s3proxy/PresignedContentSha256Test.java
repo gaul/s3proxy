@@ -36,6 +36,7 @@ import javax.crypto.spec.SecretKeySpec;
 import com.google.common.hash.Hashing;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -168,15 +169,31 @@ public final class PresignedContentSha256Test {
      */
     @Test
     public void testUnsignedChunksAreRefused() throws Exception {
+        assertUnsignedChunksRefused("5", 400, "InvalidRequest");
+    }
+
+    /** The length they decode to is asked for first. */
+    @Test
+    public void testUnsignedChunksWithoutDecodedLength() throws Exception {
+        assertUnsignedChunksRefused(null, 411, "MissingContentLength");
+    }
+
+    private void assertUnsignedChunksRefused(@Nullable String decodedLength,
+            int status, String code) throws Exception {
         String token = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
-        HttpResponse<String> response = httpClient.send(
-                HttpRequest.newBuilder(presign(token, UNSIGNED))
-                        .header("x-amz-content-sha256", token)
-                        .PUT(HttpRequest.BodyPublishers.ofString(
-                                "5\r\nhello\r\n0\r\n\r\n"))
-                        .build(), HttpResponse.BodyHandlers.ofString());
-        assertThat(response.statusCode()).isEqualTo(400);
-        assertThat(response.body()).contains("<Code>InvalidRequest</Code>");
+        var builder = HttpRequest.newBuilder(presign(token,
+                /*parameterName=*/ null, /*parameterValue=*/ null, UNSIGNED,
+                "", "", decodedLength))
+                .header("x-amz-content-sha256", token)
+                .PUT(HttpRequest.BodyPublishers.ofString(
+                        "5\r\nhello\r\n0\r\n\r\n"));
+        if (decodedLength != null) {
+            builder.header("x-amz-decoded-content-length", decodedLength);
+        }
+        HttpResponse<String> response = httpClient.send(builder.build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(status);
+        assertThat(response.body()).contains("<Code>" + code + "</Code>");
         assertThat(blobStore.blobExists(containerName, BLOB_NAME)).isFalse();
     }
 
@@ -340,17 +357,21 @@ public final class PresignedContentSha256Test {
             String signedExtra, String sentExtra) throws Exception {
         return presign(headerValue, /*parameterName=*/ null,
                 /*parameterValue=*/ null, payloadLine, signedExtra,
-                sentExtra);
+                sentExtra, /*decodedLength=*/ null);
     }
 
     private URI presign(String headerValue, String parameterName,
             String parameterValue, String payloadLine, String signedExtra,
-            String sentExtra) throws Exception {
+            String sentExtra, @Nullable String decodedLength)
+            throws Exception {
         String timestamp = ISO8601.format(Instant.now());
         String date = timestamp.substring(0, 8);
         String scope = date + "/us-east-1/s3/aws4_request";
         String signedHeaders = headerValue != null ?
                 "host;x-amz-content-sha256" : "host";
+        if (decodedLength != null) {
+            signedHeaders += ";x-amz-decoded-content-length";
+        }
         // Sorted by name, as the canonical query string has to be.
         var parameters = new TreeMap<String, String>();
         parameters.put("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
@@ -373,6 +394,10 @@ public final class PresignedContentSha256Test {
         String canonicalHeaders = "host:" + host + "\n";
         if (headerValue != null) {
             canonicalHeaders += "x-amz-content-sha256:" + headerValue + "\n";
+        }
+        if (decodedLength != null) {
+            canonicalHeaders += "x-amz-decoded-content-length:" +
+                    decodedLength + "\n";
         }
         String path = "/" + containerName + "/" + BLOB_NAME;
         String canonicalRequest = String.join("\n",
@@ -398,7 +423,7 @@ public final class PresignedContentSha256Test {
     private URI presignWithParameter(String headerValue, String parameterName,
             String parameterValue, String payloadLine) throws Exception {
         return presign(headerValue, parameterName, parameterValue,
-                payloadLine, "", "");
+                payloadLine, "", "", /*decodedLength=*/ null);
     }
 
     private static String urlEncode(String s) {

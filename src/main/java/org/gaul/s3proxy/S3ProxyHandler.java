@@ -1446,6 +1446,7 @@ public class S3ProxyHandler {
                     "STREAMING-UNSIGNED-PAYLOAD-TRAILER".equals(
                             baseRequest.getHeader(
                                     AwsHttpHeaders.CONTENT_SHA256))) {
+                checkDecodedContentLength(baseRequest);
                 throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
                         "A presigned URL does not accept a body in unsigned" +
                         " chunks.");
@@ -6357,6 +6358,7 @@ public class S3ProxyHandler {
                 contentMD5String = headerValue;
             }
         }
+        checkDecodedContentLength(request);
         if (decodedContentLengthString != null) {
             contentLengthString = decodedContentLengthString;
         }
@@ -6533,6 +6535,24 @@ public class S3ProxyHandler {
                         eTag, trailerChecksum.metadataKey(),
                         requireNonNull(requireNonNull(chunked).trailerValue()));
             }
+        }
+    }
+
+    /**
+     * Refuse an aws-chunked upload that does not say how long its body is
+     * once decoded, as S3 does whether or not there is a Content-Length: that
+     * counts the framing too, and is not the length of the object.
+     */
+    private static void checkDecodedContentLength(HttpServletRequest request) {
+        String contentSha256 = request.getHeader(
+                AwsHttpHeaders.CONTENT_SHA256);
+        if (("STREAMING-AWS4-HMAC-SHA256-PAYLOAD".equals(contentSha256) ||
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER".equals(
+                        contentSha256) ||
+                "STREAMING-UNSIGNED-PAYLOAD-TRAILER".equals(contentSha256)) &&
+                Strings.isNullOrEmpty(request.getHeader(
+                        AwsHttpHeaders.DECODED_CONTENT_LENGTH))) {
+            throw new S3ProxyException(S3ErrorCode.MISSING_CONTENT_LENGTH);
         }
     }
 
@@ -8689,6 +8709,7 @@ public class S3ProxyHandler {
                 contentMD5String = headerValue;
             }
         }
+        checkDecodedContentLength(request);
         if (decodedContentLengthString != null) {
             contentLengthString = decodedContentLengthString;
         }
