@@ -374,6 +374,7 @@ Some limitations depend on the storage backend:
 | limitation | backends |
 | --- | --- |
 | no per-object ACLs, including public-read | `azureblob`, `openstack-swift` |
+| refuses a key that holds a backslash or a path segment ending in a dot, `..` included, since Azure would store it under another name | `azureblob` |
 | no public-read-write buckets | `azureblob`, `openstack-swift` |
 | ETag is not the object MD5 | `azureblob`; `google-cloud-storage` for a composed object, such as one completed from a multipart upload |
 | on a filesystem without user extended attributes, such as NFSv3: Content-Type and user metadata are not kept, and the ETag is derived from the file rather than the MD5, see [#1210](https://github.com/gaul/s3proxy/issues/1210) | `filesystem` |

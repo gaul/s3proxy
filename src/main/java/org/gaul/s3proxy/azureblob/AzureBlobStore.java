@@ -1095,8 +1095,7 @@ public final class AzureBlobStore implements BlobStore {
             // As a read answers: see checkNotStub.
             return false;
         }
-        var client = blobServiceClient.getBlobContainerClient(container)
-                .getBlobClient(key);
+        var client = blobClient(container, key);
         if (!versioning) {
             return client.exists();
         }
@@ -1146,8 +1145,7 @@ public final class AzureBlobStore implements BlobStore {
             GetObjectRequest request) {
         String container = request.bucket();
         String key = request.key();
-        var client = blobServiceClient.getBlobContainerClient(container)
-                .getBlobClient(key);
+        var client = blobClient(container, key);
         if (request.versionId() != null) {
             // Read the named version rather than the current one; every
             // getProperties/openInputStream below then addresses that version.
@@ -1238,6 +1236,7 @@ public final class AzureBlobStore implements BlobStore {
         // cost a round trip for every 4 MiB, and a blob overwritten midway
         // failed the blocks after.  Should the body break off, the client
         // resumes it from where it stopped, of the same ETag.
+        checkStorable(key);
         var asyncClient = blobServiceAsyncClient
                 .getBlobContainerAsyncClient(container)
                 .getBlobAsyncClient(key);
@@ -1731,8 +1730,7 @@ public final class AzureBlobStore implements BlobStore {
         refuseUnsupportedSse(request.serverSideEncryptionAsString(),
                 request.ssekmsKeyId(), request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
-        var client = blobServiceClient.getBlobContainerClient(container)
-                .getBlobClient(key)
+        var client = blobClient(container, key)
                 .getBlockBlobClient();
         try (var is = payload) {
             // TODO: Expires?
@@ -1800,9 +1798,7 @@ public final class AzureBlobStore implements BlobStore {
             }
 
             // TODO: racy
-            var properties = blobServiceClient
-                    .getBlobContainerClient(container)
-                    .getBlobClient(key)
+            var properties = blobClient(container, key)
                     .getProperties();
             return SdkResponses.putResponse(reportETag(
                     properties.getETag()))
@@ -1932,6 +1928,7 @@ public final class AzureBlobStore implements BlobStore {
     @Override
     public CopyObjectResponse copyBlob(CopyObjectRequest request) {
         checkNotReserved(request.destinationKey());
+        checkStorable(request.destinationKey());
         refuseUnsupportedSse(request.serverSideEncryptionAsString(),
                 request.ssekmsKeyId(), request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
@@ -1950,9 +1947,7 @@ public final class AzureBlobStore implements BlobStore {
             // public copy is refused rather than silently made private.
             throw new UnsupportedOperationException("unsupported in Azure");
         }
-        var fromClient = blobServiceClient
-                .getBlobContainerClient(fromContainer)
-                .getBlobClient(fromName);
+        var fromClient = blobClient(fromContainer, fromName);
         if (request.sourceVersionId() != null) {
             // Copy from the named source version: the version client's URL
             // carries the versionId query the service copies that version by.
@@ -1964,10 +1959,8 @@ public final class AzureBlobStore implements BlobStore {
         fromClient = source.client();
         var sourceUrl = signedSourceUrl(fromClient);
         var azureOptions = new BlobUploadFromUrlOptions(sourceUrl);
-        var client = blobServiceClient
-                .getBlobContainerClient(request.destinationBucket())
-                .getBlobClient(request.destinationKey())
-                .getBlockBlobClient();
+        var client = blobClient(request.destinationBucket(),
+                request.destinationKey()).getBlockBlobClient();
 
         var headers = new BlobHttpHeaders();
         if (replace) {
@@ -2236,6 +2229,7 @@ public final class AzureBlobStore implements BlobStore {
     @Override
     public DeleteObjectResponse removeBlob(DeleteObjectRequest request) {
         checkNotReserved(request.key());
+        checkStorable(request.key());
         if (request.ifMatchSize() != null ||
                 request.ifMatchLastModifiedTime() != null) {
             // Azure conditions a delete on the blob's ETag or on a time
@@ -2263,8 +2257,7 @@ public final class AzureBlobStore implements BlobStore {
             throw new UnsupportedOperationException(
                     "conditional delete of a version not supported");
         }
-        var client = blobServiceClient.getBlobContainerClient(request.bucket())
-                .getBlobClient(request.key());
+        var client = blobClient(request.bucket(), request.key());
         try {
             if (namesVersion && versionId.equals(NULL_VERSION_ID)) {
                 deleteNullVersion(client);
@@ -2346,8 +2339,7 @@ public final class AzureBlobStore implements BlobStore {
                 .isPresent()) {
             throw nske;
         }
-        BlobItem newest = newestVersion(blobServiceClient
-                .getBlobContainerClient(container).getBlobClient(key));
+        BlobItem newest = newestVersion(blobClient(container, key));
         if (newest == null) {
             throw nske;
         }
@@ -2736,7 +2728,9 @@ public final class AzureBlobStore implements BlobStore {
             // The batch names its blobs to Azure itself and would delete a
             // stub.  removeBlob refuses it with the typed failure that
             // becomes that object's error, and deletes the others.
-            if (object.key().startsWith(STUB_BLOB_PREFIX)) {
+            // It does the same for a key Azure would take for another.
+            if (object.key().startsWith(STUB_BLOB_PREFIX) ||
+                    !isStorable(object.key())) {
                 return BlobStore.super.removeBlobs(request);
             }
         }
@@ -2819,8 +2813,7 @@ public final class AzureBlobStore implements BlobStore {
 
     private HeadObjectResponse readMetadata(HeadObjectRequest request) {
         String container = request.bucket();
-        var client = blobServiceClient.getBlobContainerClient(container)
-                .getBlobClient(request.key());
+        var client = blobClient(container, request.key());
         if (request.versionId() != null) {
             client = versionClient(client, container, request.key(),
                     request.versionId());
@@ -2950,8 +2943,7 @@ public final class AzureBlobStore implements BlobStore {
      */
     private void requireVersion(String container, String key,
             String versionId) {
-        var base = blobServiceClient.getBlobContainerClient(container)
-                .getBlobClient(key);
+        var base = blobClient(container, key);
         BlobProperties properties;
         try {
             properties = versionClient(base, container, key, versionId)
@@ -2970,6 +2962,7 @@ public final class AzureBlobStore implements BlobStore {
         // Completing this upload writes an object under the requested key,
         // which is the same write putBlob refuses.
         checkNotReserved(request.key());
+        checkStorable(request.key());
         refuseUnsupportedSse(request.serverSideEncryptionAsString(),
                 request.ssekmsKeyId(), request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
@@ -3046,6 +3039,8 @@ public final class AzureBlobStore implements BlobStore {
     }
 
     private BlobClient stubClient(MultipartUpload mpu) {
+        // the stub's name carries the key's own path segments
+        checkStorable(mpu.blobName());
         return blobServiceClient.getBlobContainerClient(mpu.containerName())
                 .getBlobClient(stubName(mpu.blobName(), mpu.id()));
     }
@@ -3126,6 +3121,44 @@ public final class AzureBlobStore implements BlobStore {
             throw S3Exceptions.invalidArgument("The key " + STUB_BLOB_PREFIX +
                     "... is reserved for multipart uploads.");
         }
+    }
+
+    /**
+     * The client for a key that a request named, as every one of them is
+     * reached: see {@link #checkStorable}.
+     */
+    private BlobClient blobClient(String container, String key) {
+        checkStorable(key);
+        return blobServiceClient.getBlobContainerClient(container)
+                .getBlobClient(key);
+    }
+
+    /**
+     * Refuse a key that Azure would take for another.  It resolves the path
+     * of the URL that names a blob, and does so after decoding it, so
+     * escaping the key does not help: "." and ".." segments are removed, the
+     * second with the segment before it, a backslash is a slash, and the
+     * dots that end a segment are dropped.  The key "../other/secret"
+     * therefore read, wrote and deleted "secret" in the container "other",
+     * which the request never named and its caller was never authorized for.
+     * One that stays in its container still names an object other than the
+     * one a policy judged, or a multipart upload's stub, which {@link
+     * #checkNotReserved} would not know by ".s3proxy./stubs/".  Azure cannot
+     * hold any of these keys as written, so it says so, as the nio2 and
+     * openstack-swift stores do of theirs.
+     */
+    private static void checkStorable(String key) {
+        if (!isStorable(key)) {
+            throw S3Exceptions.invalidArgument("The key holds a backslash" +
+                    " or a path segment that ends in a dot, which Azure" +
+                    " cannot store as a name.");
+        }
+    }
+
+    /** Whether Azure stores the key under its own name. */
+    static boolean isStorable(String key) {
+        return key.indexOf('\\') == -1 && !key.endsWith(".") &&
+                !key.contains("./");
     }
 
     /**
@@ -3403,7 +3436,6 @@ public final class AzureBlobStore implements BlobStore {
                 List.of() : request.multipartUpload().parts();
         String nonce = mpu.id();
 
-        var containerClient = blobServiceClient.getBlobContainerClient(mpu.containerName());
         var stubBlobClient = stubClient(mpu);
 
         BlobProperties stubProperties = staged.stub();
@@ -3433,8 +3465,7 @@ public final class AzureBlobStore implements BlobStore {
                     "Too many parts: " + parts.size() + " (max 50,000)");
         }
 
-        var client = containerClient
-                .getBlobClient(targetBlobName)
+        var client = blobClient(mpu.containerName(), targetBlobName)
                 .getBlockBlobClient();
 
         UploadChecksum recorded = UploadChecksum.of(stubMetadata);
@@ -3747,9 +3778,8 @@ public final class AzureBlobStore implements BlobStore {
 
         // The service fetches the source itself, authorized by a read SAS
         // as in copyBlob.
-        var fromClient = blobServiceClient
-                .getBlobContainerClient(request.sourceBucket())
-                .getBlobClient(request.sourceKey());
+        var fromClient = blobClient(request.sourceBucket(),
+                request.sourceKey());
         if (sourceVersionId != null) {
             // As in copyBlob, the version client's URL carries the versionId
             // query the service copies that version by.
@@ -3779,9 +3809,7 @@ public final class AzureBlobStore implements BlobStore {
             options.setSourceRequestConditions(conditions);
         }
 
-        var client = blobServiceClient
-                .getBlobContainerClient(mpu.containerName())
-                .getBlobClient(mpu.blobName())
+        var client = blobClient(mpu.containerName(), mpu.blobName())
                 .getBlockBlobClient();
         String eTag;
         try {
@@ -3841,6 +3869,7 @@ public final class AzureBlobStore implements BlobStore {
      */
     private BlockBlobAsyncClient createNonRetryingBlockBlobAsyncClient(
             String container, String blobName) {
+        checkStorable(blobName);
         return blobServiceAsyncClient
                 .getBlobContainerAsyncClient(container)
                 .getBlobAsyncClient(blobName)
@@ -4043,9 +4072,7 @@ public final class AzureBlobStore implements BlobStore {
             throw S3Exceptions.noSuchUpload(nonce);
         }
         String targetBlobName = mpu.blobName();
-        var client = blobServiceClient
-                .getBlobContainerClient(mpu.containerName())
-                .getBlobClient(targetBlobName)
+        var client = blobClient(mpu.containerName(), targetBlobName)
                 .getBlockBlobClient();
 
         // Only the uncommitted blocks are parts: the committed ones are the

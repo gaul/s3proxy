@@ -17,6 +17,7 @@
 package org.gaul.s3proxy;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -47,11 +48,13 @@ import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
  * openstack-swift backend concatenated the name into the path, so "../evil.txt"
  * reached Swift as a container of the account to create, and
  * "../other/planted.txt" wrote into a container the request never named and
- * the caller was never authorized for -- answering 200 as it did.  The aws-s3,
- * google-cloud-storage and azureblob backends percent-encode their names and
- * were unaffected; the nio2 stores refuse what they cannot spell, and
+ * the caller was never authorized for -- answering 200 as it did.  The aws-s3
+ * and google-cloud-storage backends percent-encode their names and were
+ * unaffected; the nio2 stores refuse what they cannot spell, and
  * openstack-swift now does the same, its okhttp connector reading even "%2E"
- * as a dot for that resolution.
+ * as a dot for that resolution.  So does azureblob: it encodes its names too,
+ * but Azure resolves the path after decoding it, which Azurite does not, and
+ * takes a backslash for a slash as it does.
  *
  * <p>So which backends store such a key and which refuse it differs, and this
  * asks after the invariant instead: the object never lands anywhere but the
@@ -160,6 +163,22 @@ public final class RelativePathKeyTest {
         // The other container holds what it held, whatever became of the key.
         assertThat(keys(other)).containsExactly("secret.txt");
         assertThat(read(other, "secret.txt")).isEqualTo(VICTIM_CONTENT);
+        if (stored) {
+            assertThat(keys(container)).containsExactly(key);
+            assertThat(read(container, key)).isEqualTo(CONTENT);
+        }
+    }
+
+    /** Nor is one that spells its separators as Azure also reads them. */
+    @Test
+    public void testBackslashKeyDoesNotReachAnotherContainer()
+            throws Exception {
+        assumeTrue(!TestUtils.filesystemOnWindows());
+        String key = "..\\" + other + "\\planted.txt";
+
+        boolean stored = put(container, key, CONTENT);
+
+        assertThat(keys(other)).containsExactly("secret.txt");
         if (stored) {
             assertThat(keys(container)).containsExactly(key);
             assertThat(read(container, key)).isEqualTo(CONTENT);

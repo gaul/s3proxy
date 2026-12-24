@@ -2427,12 +2427,12 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      * container the request never named and the caller was never authorized
      * for -- answering the caller 200 while it did so.
      *
-     * <p>The S3 API allows these keys, and the aws-s3, google-cloud-storage
-     * and azureblob backends store them literally, so this refusal is a gap
-     * in what this backend can hold rather than in what S3Proxy accepts.  It
-     * is the same answer the nio2 stores give a key they cannot spell, and
-     * the alternative is writing the object somewhere the caller did not ask
-     * for.
+     * <p>The S3 API allows these keys, and the aws-s3 and
+     * google-cloud-storage backends store them literally, so this refusal is
+     * a gap in what this backend can hold rather than in what S3Proxy
+     * accepts.  It is the same answer the azureblob and nio2 stores give a
+     * key they cannot spell, and the alternative is writing the object
+     * somewhere the caller did not ask for.
      */
     private static String encodeName(String name) {
         var encoded = new StringBuilder(name.length() + 16);
