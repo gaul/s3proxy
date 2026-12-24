@@ -126,7 +126,9 @@ public final class Nio2ListingStatTest {
                 .build());
         counted = new CountingProvider().newFileSystem(jimfs.getPath("/"),
                 Map.of());
-        store = new Nio2Store(counted.getPath("/"));
+        // Not the root itself: sshd 2.21.0 fails to create that, which the
+        // store does lest it be missing, with a NullPointerException.
+        store = new Nio2Store(counted.getPath("/base"));
         store.createContainer(CONTAINER);
     }
 
