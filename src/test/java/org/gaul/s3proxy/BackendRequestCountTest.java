@@ -157,7 +157,8 @@ public final class BackendRequestCountTest {
                     Map.entry("GetObjectRange", 3),
                     // Reads the source and the bucket, then rewrites.
                     Map.entry("CopyObject", 3),
-                    Map.entry("ListObjectsV2", 1),
+                    // Asks whether the bucket versions, then lists.
+                    Map.entry("ListObjectsV2", 2),
                     // Reads the bucket, then deletes.
                     Map.entry("DeleteObject", 2),
                     // Reads the bucket, then deletes in one batch.
