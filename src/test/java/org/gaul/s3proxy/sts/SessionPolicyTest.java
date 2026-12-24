@@ -39,6 +39,36 @@ public final class SessionPolicyTest {
         assertThat(SessionPolicy.wildcardMatches("[a]", "a")).isFalse();
     }
 
+    /** A key may hold the characters that are wild in a pattern. */
+    @Test
+    public void testWildcardsInTheValue() {
+        assertThat(SessionPolicy.wildcardMatches("*", "*x")).isTrue();
+        assertThat(SessionPolicy.wildcardMatches("a/*", "a/*x")).isTrue();
+        assertThat(SessionPolicy.wildcardMatches("a/*", "a/**")).isTrue();
+        assertThat(SessionPolicy.wildcardMatches("a*c", "a*bc")).isTrue();
+        assertThat(SessionPolicy.wildcardMatches("a?c", "a*c")).isTrue();
+        assertThat(SessionPolicy.wildcardMatches("a/b", "a/*")).isFalse();
+        assertThat(SessionPolicy.wildcardMatches("a/b", "a/?")).isFalse();
+    }
+
+    @Test
+    public void testDenyHoldsForAKeyHoldingAStar() {
+        SessionPolicy policy = SessionPolicy.parse("""
+                {"Version": "2012-10-17", "Statement": [
+                 {"Effect": "Allow", "Action": "s3:*",
+                  "Resource": "arn:aws:s3:::bucket/*"},
+                 {"Effect": "Deny", "Action": "s3:*",
+                  "Resource": "arn:aws:s3:::bucket/private/*"}]}""");
+        for (String key : new String[] {"x", "*", "*x", "**x", "?x"}) {
+            assertThat(policy.isAllowed("s3:GetObject",
+                    "arn:aws:s3:::bucket/private/" + key, Map.of()))
+                    .as(key).isFalse();
+            assertThat(policy.isAllowed("s3:GetObject",
+                    "arn:aws:s3:::bucket/" + key, Map.of()))
+                    .as(key).isTrue();
+        }
+    }
+
     @Test
     public void testAllowAndDefaultDeny() {
         SessionPolicy policy = SessionPolicy.parse("""

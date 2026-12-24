@@ -284,13 +284,15 @@ public final class SessionPolicy {
         int star = -1;
         int mark = 0;
         while (v < value.length()) {
-            if (p < pattern.length() && (pattern.charAt(p) == '?' ||
+            // The star comes first: a value may hold one too, and matching
+            // the two as literals leaves the pattern's nothing more to match.
+            if (p < pattern.length() && pattern.charAt(p) == '*') {
+                star = p++;
+                mark = v;
+            } else if (p < pattern.length() && (pattern.charAt(p) == '?' ||
                     pattern.charAt(p) == value.charAt(v))) {
                 p++;
                 v++;
-            } else if (p < pattern.length() && pattern.charAt(p) == '*') {
-                star = p++;
-                mark = v;
             } else if (star >= 0) {
                 p = star + 1;
                 v = ++mark;
