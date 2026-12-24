@@ -139,6 +139,12 @@ public final class AzureSharedKeyCredentialTest {
             headers.set(HttpHeaderName.fromString(entry.getKey()),
                     entry.getValue());
         }
+        // Java 27's HTTP client sends no Content-Length with an empty GET,
+        // where 25's sends 0.  Both sign as an empty field, but the SDK's
+        // signer spells a missing one "null".
+        if (headers.getValue(HttpHeaderName.CONTENT_LENGTH) == null) {
+            headers.set(HttpHeaderName.CONTENT_LENGTH, "0");
+        }
         String authorization = exchange.getRequestHeaders().getFirst(
                 "Authorization");
         String signer = "neither";
