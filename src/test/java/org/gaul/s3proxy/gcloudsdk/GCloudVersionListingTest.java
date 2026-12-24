@@ -47,6 +47,8 @@ import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 /**
  * ListObjectVersions reads GCS's listing only as far as the page it
@@ -61,6 +63,8 @@ public final class GCloudVersionListingTest {
             new TreeMap<>(KeyOrder.UTF_8);
     /** The "name#generation" of each delete marker. */
     private final Set<String> deleteMarkers = new HashSet<>();
+    /** The names whose newest generation is not a live object. */
+    private final Set<String> noncurrent = new HashSet<>();
     /** The maxResults of each page asked for, in order. */
     private final List<Integer> pageSizes =
             Collections.synchronizedList(new ArrayList<Integer>());
@@ -177,6 +181,76 @@ public final class GCloudVersionListingTest {
         }
     }
 
+    /**
+     * ListObjects shows each key once, by its newest generation, whether
+     * that is live or was left behind when a delete marker or a version
+     * after it was deleted by its ID.
+     */
+    @Test
+    public void testListObjectsShowsRestoredKeys() {
+        generations.put("a", List.of(1L, 2L, 3L));
+        generations.put("deleted", List.of(4L, 5L));
+        deleteMarkers.add("deleted#5");
+        generations.put("dir/restored", List.of(6L, 7L));
+        noncurrent.add("dir/restored");
+        generations.put("marker-left", List.of(8L, 9L));
+        deleteMarkers.add("marker-left#9");
+        noncurrent.add("marker-left");
+        generations.put("restored", List.of(10L, 11L, 12L, 13L));
+        deleteMarkers.add("restored#11");
+        noncurrent.add("restored");
+        generations.put("z", List.of(14L));
+        try (BlobStore blobStore = store()) {
+            for (int maxKeys = 1; maxKeys <= 7; ++maxKeys) {
+                assertThat(listObjects(blobStore, maxKeys, null))
+                        .as("max-keys=%d", maxKeys)
+                        .containsExactly("a", "dir/restored", "restored",
+                                "z");
+                assertThat(listObjects(blobStore, maxKeys, "/"))
+                        .as("max-keys=%d, delimiter", maxKeys)
+                        .containsExactlyInAnyOrder("a", "dir/", "restored",
+                                "z");
+            }
+        }
+    }
+
+    /** One GCS page answers a page of keys with a version each. */
+    @Test
+    public void testListObjectsAsksForNoMoreThanItNeeds() {
+        for (int i = 0; i < 50; ++i) {
+            generations.put("key%02d".formatted(i), List.of(i + 1L));
+        }
+        try (BlobStore blobStore = store()) {
+            var response = blobStore.list(ListObjectsV2Request.builder()
+                    .bucket("bucket").maxKeys(2).startAfter("key10")
+                    .build());
+
+            assertThat(response.contents()).extracting(S3Object::key)
+                    .containsExactly("key11", "key12");
+            assertThat(response.nextContinuationToken()).isEqualTo("key12");
+            assertThat(pageSizes).containsExactly(5);
+        }
+    }
+
+    private static List<String> listObjects(BlobStore blobStore, int maxKeys,
+            @Nullable String delimiter) {
+        var all = new ArrayList<String>();
+        String token = null;
+        do {
+            var response = blobStore.list(ListObjectsV2Request.builder()
+                    .bucket("bucket").maxKeys(maxKeys).delimiter(delimiter)
+                    .continuationToken(token).build());
+            assertThat(response.contents().size() +
+                    response.commonPrefixes().size())
+                    .isLessThanOrEqualTo(maxKeys);
+            response.contents().forEach(object -> all.add(object.key()));
+            response.commonPrefixes().forEach(
+                    prefix -> all.add(prefix.prefix()));
+            token = response.nextContinuationToken();
+        } while (token != null);
+        return all;
+    }
+
     private static List<String> listAll(BlobStore blobStore, int maxKeys,
             @Nullable String delimiter) {
         var all = new ArrayList<String>();
@@ -230,7 +304,7 @@ public final class GCloudVersionListingTest {
                 "http://127.0.0.1:" + server.getAddress().getPort());
     }
 
-    /** Answers objects.list. */
+    /** Answers objects.list and buckets.get. */
     private void handle(HttpExchange exchange) throws IOException {
         var query = new HashMap<String, String>();
         String rawQuery = exchange.getRequestURI().getRawQuery();
@@ -242,7 +316,11 @@ public final class GCloudVersionListingTest {
                         StandardCharsets.UTF_8));
             }
         }
-        byte[] body = listing(query).getBytes(StandardCharsets.UTF_8);
+        byte[] body = (exchange.getRequestURI().getPath().endsWith("/o") ?
+                listing(query) :
+                "{\"kind\":\"storage#bucket\",\"name\":\"bucket\"," +
+                "\"versioning\":{\"enabled\":true}}")
+                .getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type",
                 "application/json; charset=UTF-8");
         exchange.sendResponseHeaders(200, body.length);
@@ -252,7 +330,7 @@ public final class GCloudVersionListingTest {
     }
 
     private String listing(Map<String, String> query) {
-        assertThat(query).containsEntry("versions", "true");
+        boolean versions = "true".equals(query.get("versions"));
         String prefix = query.getOrDefault("prefix", "");
         String delimiter = query.get("delimiter");
         String startOffset = query.get("startOffset");
@@ -262,6 +340,9 @@ public final class GCloudVersionListingTest {
         String lastPrefix = null;
         for (var entry : generations.entrySet()) {
             String name = entry.getKey();
+            if (!versions && noncurrent.contains(name)) {
+                continue;
+            }
             if (!name.startsWith(prefix) || (startOffset != null &&
                     KeyOrder.UTF_8.compare(name, startOffset) < 0)) {
                 continue;
@@ -277,7 +358,9 @@ public final class GCloudVersionListingTest {
                 }
                 continue;
             }
-            for (long generation : entry.getValue()) {
+            var listed = entry.getValue();
+            for (long generation : versions ? listed :
+                    listed.subList(listed.size() - 1, listed.size())) {
                 entries.add(name + "#" + generation);
             }
         }

@@ -460,6 +460,15 @@ public final class GCloudBlobStore implements BlobStore {
         if (request.prefix() != null) {
             gcsOptions.add(BlobListOption.prefix(request.prefix()));
         }
+        // A key whose live object was deleted by its version ID, a delete
+        // marker's included, holds what the newest generation left is, as
+        // resolveVersion reads it, and only a listing of every generation
+        // names it: a key restored by deleting its marker could be read and
+        // was in no listing.
+        boolean versioned = isVersioned(container);
+        if (versioned) {
+            gcsOptions.add(BlobListOption.versions(true));
+        }
         String marker = marker0;
         if (marker != null) {
             // Begin the server-side scan at the marker rather than paging from
@@ -480,18 +489,20 @@ public final class GCloudBlobStore implements BlobStore {
         boolean hasMore = false;
         String lastName = null;
         // The first page is as long as the answer can need: the keys asked
-        // for, the entry after them that tells there is more, and the marker,
-        // which startOffset includes.  The entries the loop passes over take
+        // for, the entry after them that tells there is more, the marker,
+        // which startOffset includes, and the entry held back below where
+        // there are generations.  The entries the loop passes over take
         // their places in a page all the same, and nothing tells how many
         // more of them follow, so the pages after the first are as long as
         // GCS makes them: at the length the client asks for, max-keys=1 cost
         // a request to GCS for every delete marker in a row.
         int pageSize = MAX_LIST_PAGE_SIZE;
         if (maxResults != null && maxResults < MAX_LIST_PAGE_SIZE) {
-            pageSize = Math.min(maxResults + (marker == null ? 1 : 2),
-                    MAX_LIST_PAGE_SIZE);
+            pageSize = Math.min(maxResults + (marker == null ? 1 : 2) +
+                    (versioned ? 1 : 0), MAX_LIST_PAGE_SIZE);
         }
         String pageToken = null;
+        Blob held = null;
         do {
             var pageOptions = new ArrayList<>(gcsOptions);
             pageOptions.add(BlobListOption.pageSize(pageSize));
@@ -510,7 +521,22 @@ public final class GCloudBlobStore implements BlobStore {
             // of the names first: the marker handed out has to be the last
             // name before everything still to come.
             var blobs = Lists.newArrayList(page.getValues());
+            // An exhausted listing can end on an empty cursor rather than
+            // none, which the SDK's own hasNextPage reads alike.
+            pageToken = Strings.emptyToNull(page.getNextPageToken());
+            if (held != null) {
+                blobs.add(held);
+                held = null;
+            }
             blobs.sort(Comparator.comparing(Blob::getName, KeyOrder.UTF_8));
+            if (versioned) {
+                keepNewestGenerations(blobs);
+                // the next page may go on with the last name's generations
+                if (pageToken != null && !blobs.isEmpty() &&
+                        !blobs.get(blobs.size() - 1).isDirectory()) {
+                    held = blobs.remove(blobs.size() - 1);
+                }
+            }
             for (Blob blob : blobs) {
                 // Skip blobs at or before the marker (S3 marker is
                 // exclusive)
@@ -542,9 +568,6 @@ public final class GCloudBlobStore implements BlobStore {
                 lastName = blob.getName();
                 count++;
             }
-            // An exhausted listing can end on an empty cursor rather than
-            // none, which the SDK's own hasNextPage reads alike.
-            pageToken = Strings.emptyToNull(page.getNextPageToken());
             pageSize = MAX_LIST_PAGE_SIZE;
         } while (!hasMore && pageToken != null);
 
@@ -552,6 +575,26 @@ public final class GCloudBlobStore implements BlobStore {
         String nextMarker = hasMore ? lastName : null;
         return SdkResponses.objectsPage(contents.build(), prefixes.build(),
                 nextMarker);
+    }
+
+    /**
+     * Drops all but the newest generation of each name from entries sorted
+     * by name.  A prefix shares its name with no key.
+     */
+    private static void keepNewestGenerations(List<Blob> blobs) {
+        var newest = new ArrayList<Blob>(blobs.size());
+        for (Blob blob : blobs) {
+            int last = newest.size() - 1;
+            if (last < 0 || blob.isDirectory() ||
+                    !newest.get(last).getName().equals(blob.getName())) {
+                newest.add(blob);
+            } else if (blob.getGeneration() >
+                    newest.get(last).getGeneration()) {
+                newest.set(last, blob);
+            }
+        }
+        blobs.clear();
+        blobs.addAll(newest);
     }
 
     /**

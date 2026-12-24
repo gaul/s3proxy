@@ -241,7 +241,7 @@ public final class GCloudListPagingTest {
                 "http://127.0.0.1:" + server.getAddress().getPort());
     }
 
-    /** Answers objects.list. */
+    /** Answers objects.list and buckets.get. */
     private void handle(HttpExchange exchange) throws IOException {
         var query = new HashMap<String, String>();
         String rawQuery = exchange.getRequestURI().getRawQuery();
@@ -253,7 +253,11 @@ public final class GCloudListPagingTest {
                         StandardCharsets.UTF_8));
             }
         }
-        byte[] body = listing(query).getBytes(StandardCharsets.UTF_8);
+        // asked whether it is versioned, the bucket says nothing
+        byte[] body = (exchange.getRequestURI().getPath().endsWith("/o") ?
+                listing(query) :
+                "{\"kind\":\"storage#bucket\",\"name\":\"bucket\"}")
+                .getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type",
                 "application/json; charset=UTF-8");
         exchange.sendResponseHeaders(200, body.length);
