@@ -555,12 +555,14 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         Character delimiterChar = delimiter != null &&
                 delimiter.length() == 1 ? delimiter.charAt(0) : null;
         String groupPrefix = Strings.nullToEmpty(prefix);
-        // The group the previous page ended on: its keys all sort after the
-        // token that named it, and were reported there.
-        String skipGroup = groupHere && request.continuationToken() != null &&
-                marker0 != null && marker0.equals(commonPrefixOf(marker0,
-                        groupPrefix, requireNonNull(delimiter))) ?
-                marker0 : null;
+        // The group the marker names or lies in.  Its keys may sort after the
+        // marker, but the group is behind it: S3 lists no common prefix that
+        // a start-after inside it, or equal to it, rolls up to.  That holds
+        // for a V1 marker too, which arrives as a start-after and names the
+        // group the page before ended on.
+        String skipGroup = marker0 == null || Strings.isNullOrEmpty(
+                delimiter) ? null :
+                commonPrefixOf(marker0, groupPrefix, delimiter);
         String lastGroup = null;
         Integer maxResults = request.maxKeys();
 
@@ -641,6 +643,11 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                         requireNonNull(delimiter)) : null;
                 if (group != null && (group.equals(skipGroup) ||
                         group.equals(lastGroup))) {
+                    continue;
+                }
+                if (isDirectory && name.equals(skipGroup)) {
+                    // Swift passes over a group the marker names, but not
+                    // one that it lies in
                     continue;
                 }
 

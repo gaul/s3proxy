@@ -40,6 +40,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.services.s3.model.CommonPrefix;
+import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
@@ -123,6 +125,69 @@ public final class OpenStackSwiftListPagingTest {
         }
     }
 
+    /**
+     * A V1 listing resumes from the common prefix its page before ended on,
+     * which the store is handed as a start-after.  Taken for a key, the
+     * group was listed again, with the same marker after it, forever.
+     */
+    @Test
+    public void testListV1PassesTheGroupItsMarkerNames() {
+        names.addAll(List.of("a--1", "a--2", "b", "c--1", "c--2", "d"));
+        for (int maxKeys = 1; maxKeys <= 5; ++maxKeys) {
+            var listed = new ArrayList<String>();
+            try (BlobStore blobStore = store()) {
+                String marker = null;
+                for (int page = 0; page < 10; ++page) {
+                    var response = blobStore.listV1(ListObjectsRequest
+                            .builder().bucket("bucket").delimiter("--")
+                            .maxKeys(maxKeys).marker(marker).build());
+                    response.contents().forEach(o -> listed.add(o.key()));
+                    response.commonPrefixes().forEach(
+                            p -> listed.add(p.prefix()));
+                    marker = response.nextMarker();
+                    if (marker == null) {
+                        break;
+                    }
+                }
+            }
+            assertThat(listed).as("max-keys %s", maxKeys)
+                    .containsExactlyInAnyOrder("a--", "b", "c--", "d");
+        }
+    }
+
+    /**
+     * A start-after inside a group, or naming it, is past the group.
+     * Measured against S3 with the delimiter "--": after "a--", "a--1" and
+     * "a--zz" it lists b and c--, and after "a" lists a-- too.
+     */
+    @Test
+    public void testStartAfterInsideAGroupIsPastIt() {
+        for (String delimiter : new String[] {"--", "/"}) {
+            names.clear();
+            for (String name : List.of("a--1", "a--2", "b", "c--1")) {
+                names.add(name.replace("--", delimiter));
+            }
+            try (BlobStore blobStore = store()) {
+                for (String after : List.of("a--", "a--1", "a--zz")) {
+                    var response = blobStore.list(ListObjectsV2Request
+                            .builder().bucket("bucket").delimiter(delimiter)
+                            .startAfter(after.replace("--", delimiter))
+                            .build());
+                    assertThat(response.commonPrefixes()).as(after)
+                            .extracting(CommonPrefix::prefix)
+                            .containsExactly("c" + delimiter);
+                    assertThat(response.contents()).as(after)
+                            .extracting(S3Object::key).containsExactly("b");
+                }
+                assertThat(blobStore.list(ListObjectsV2Request.builder()
+                        .bucket("bucket").delimiter(delimiter)
+                        .startAfter("a").build()).commonPrefixes())
+                        .extracting(CommonPrefix::prefix)
+                        .containsExactly("a" + delimiter, "c" + delimiter);
+            }
+        }
+    }
+
     private String endpoint() {
         return "http://127.0.0.1:" + server.getAddress().getPort();
     }
@@ -160,11 +225,23 @@ public final class OpenStackSwiftListPagingTest {
                     query.getOrDefault("limit", "10000"));
             limits.add(limit);
             String marker = query.get("marker");
+            String delimiter = query.get("delimiter");
+            String group = null;
             var objects = new ArrayList<String>();
             for (String name : marker == null ? names :
                     names.tailSet(marker, /*inclusive=*/ false)) {
                 if (objects.size() == limit) {
                     break;
+                }
+                int end = delimiter == null ? -1 : name.indexOf(delimiter);
+                if (end >= 0) {
+                    // as Swift does, but for the group the marker names
+                    String subdir = name.substring(0, end + 1);
+                    if (!subdir.equals(group) && !subdir.equals(marker)) {
+                        objects.add("{\"subdir\":\"" + subdir + "\"}");
+                    }
+                    group = subdir;
+                    continue;
                 }
                 objects.add("""
                         {"name":"%s","bytes":0,\
