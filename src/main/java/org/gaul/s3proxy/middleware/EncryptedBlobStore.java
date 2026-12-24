@@ -1342,10 +1342,18 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
 
         String key = request.key();
         checkIfNoneMatch(request.bucket(), key, request.ifNoneMatch());
+        // The client's size is the plaintext's, and a store beneath that
+        // judges it does so by what it holds: a padding more for each part.
+        Long objectSize = request.mpuObjectSize();
+        if (objectSize != null && request.multipartUpload() != null) {
+            objectSize += (long) Constants.PADDING_BLOCK_SIZE *
+                    request.multipartUpload().parts().size();
+        }
         CompleteMultipartUploadResponse response =
             delegate().completeMultipartUpload(filterMultipartUpload(mpu),
                 request.toBuilder()
                     .key(blobNameWithSuffix(key))
+                    .mpuObjectSize(objectSize)
                     .build());
         removeUnencryptedBlob(request.bucket(), key);
         return response;

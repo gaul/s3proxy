@@ -72,6 +72,8 @@ import org.slf4j.LoggerFactory;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
@@ -2051,6 +2053,52 @@ public final class EncryptedBlobStoreTest {
                         Arrays.copyOfRange(content, offset, end + 1));
                 }
             }
+        }
+    }
+
+    /**
+     * The size a completion states is the plaintext's, while a store that
+     * judges it has the ciphertext to count: aws-s3 refused every completion
+     * that stated one, as the CRT behind aws s3 cp does.
+     */
+    @Test
+    public void testCompletionStatesTheStoredSize() throws Exception {
+        var stated = new ArrayList<Long>();
+        BlobStore recording = new ForwardingBlobStore(blobStore) {
+            @Override
+            public CompleteMultipartUploadResponse completeMultipartUpload(
+                    MultipartUpload mpu,
+                    CompleteMultipartUploadRequest request) {
+                stated.add(request.mpuObjectSize());
+                stated.add(request.mpuObjectSize() == null ? null :
+                        delegate().listMultipartUpload(mpu).stream()
+                                .mapToLong(part -> part.size()).sum());
+                return super.completeMultipartUpload(mpu, request);
+            }
+        };
+        BlobStore encrypted = EncryptedBlobStore.newEncryptedBlobStore(
+            recording, encryptionProperties);
+        for (boolean states : new boolean[] {false, true}) {
+            String blobName = TestUtils.createRandomBlobName();
+            MultipartUpload mpu = encrypted.initiateMultipartUpload(
+                TestUtils.createRequest(containerName, blobName));
+            long size = 0;
+            for (int i = 1; i <= 3; ++i) {
+                byte[] bytes = filler(0, i == 3 ? LAST_PART_SIZE : partSize);
+                TestUtils.uploadPart(encrypted, mpu, i,
+                    new ByteArrayInputStream(bytes), bytes.length);
+                size += bytes.length;
+            }
+            Long objectSize = states ? size : null;
+            stated.clear();
+            encrypted.completeMultipartUpload(mpu, TestUtils.completeRequest(
+                mpu, encrypted.listMultipartUpload(mpu)).toBuilder()
+                    .mpuObjectSize(objectSize).build());
+
+            assertThat(stated.get(0)).isEqualTo(stated.get(1));
+            assertThat(stated.get(0) == null).isEqualTo(!states);
+            assertThat(encrypted.blobMetadata(containerName, blobName)
+                .contentLength()).isEqualTo(size);
         }
     }
 
