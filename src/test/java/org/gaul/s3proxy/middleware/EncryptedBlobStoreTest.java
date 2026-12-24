@@ -1112,6 +1112,9 @@ public final class EncryptedBlobStoreTest {
     @Test
     public void testCopyBlobNotEncryptedDestinationConditional()
             throws Exception {
+        // Swift judges no condition of a copy, and refuses one that has any in
+        // checkWriteConditions, which a caller of the store has to ask first.
+        assumeTrue(!provider.equals("openstack-swift"));
         String fromName = TestUtils.createRandomBlobName();
         String toName = TestUtils.createRandomBlobName();
         byte[] bytes = "written before encryption was turned on".getBytes(
