@@ -92,6 +92,29 @@ public final class Nio2ListPrefixTest {
         }
     }
 
+    /**
+     * A prefix is the beginning of a key, not a path: one ending in a dot,
+     * two, or a doubled slash listed everything in the directory they
+     * resolve to, so that clearing what begins with "." cleared the bucket.
+     */
+    @Test
+    public void testPrefixIsNotResolved() throws IOException {
+        put(CONTAINER, "marker/");
+        for (String prefix : List.of(".", "..", "dir/.", "dir/..", "dir//",
+                "dir//f", "marker//", "marker//.")) {
+            assertDotSegmentRefused(prefix, /*delimited=*/ false);
+            assertDotSegmentRefused(prefix, /*delimited=*/ true);
+        }
+
+        put(CONTAINER, ".hidden");
+        put(CONTAINER, "..hidden");
+        put(CONTAINER, "dir/.hidden");
+        assertThat(keys(".")).containsExactly("..hidden", ".hidden");
+        assertThat(keys("..")).containsExactly("..hidden");
+        assertThat(keys("dir/.")).containsExactly("dir/.hidden");
+        assertThat(keys("marker/")).containsExactly("marker/");
+    }
+
     /** A dot is only a segment by itself: these are ordinary names. */
     @Test
     public void testNamesBeginningWithDotsStillList() throws IOException {

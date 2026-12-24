@@ -550,21 +550,19 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         } else {
             prefix = "";
         }
-        var pathPrefix = slashPrefix ? slashBlob :
-                containerPath.resolve(prefix).normalize();
-        checkValidPath(containerPath, pathPrefix);
         // The walk starts at the prefix's directory, which is held to the
-        // container as the prefix is: "../<container>" and an absolute path
-        // to the container both resolve to it, but their directory is the
-        // one holding every container, and the walk listed them all.
+        // container: "../<container>" and an absolute path to the container
+        // both resolve to it, but their directory is the one holding every
+        // container, and the walk listed them all.
         checkValidPath(containerPath, dirPrefix);
         var filterMultipart = !includeMultipart;
-        // No key holds a "." or ".." segment, so none begins with a prefix
-        // whose directory does.  Resolving one would start the walk at
-        // another directory than the prefix spells, and "./" is the
-        // container by a name listHelper does not know it under, so nothing
-        // reserved was hidden.
-        if (!dirPrefix.equals(dirPrefix.normalize())) {
+        // No key holds a "." or ".." segment, or an empty one, so none
+        // begins with a prefix whose directory does.  Resolving one would
+        // start the walk at another directory than the prefix spells, and
+        // "./" is the container by a name listHelper does not know it
+        // under, so nothing reserved was hidden.
+        if (!dirPrefix.equals(dirPrefix.normalize()) ||
+                prefix.contains("//")) {
             return;
         }
         // listHelper hides a reserved name where it meets one, directly
@@ -577,8 +575,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 filterMultipart)) {
             return;
         }
-        logger.debug("Listing blobs at: {}", pathPrefix);
-        var pathPrefixString = root.resolve(pathPrefix).toAbsolutePath().toString();
+        logger.debug("Listing blobs at: {} with prefix: {}", dirPrefix,
+                prefix);
         try {
             // Only where the walk starts can the directory be a file, or
             // missing, which some servers answer an attempt to read with no
@@ -586,7 +584,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             // directory to be one, and asking again cost a round trip per
             // directory over SFTP.
             if (Files.isDirectory(dirPrefix)) {
-                listHelper(sink, containerPath, dirPrefix, pathPrefixString,
+                listHelper(sink, containerPath, dirPrefix, prefix,
                         delimiter, filterMultipart);
             }
 
@@ -597,7 +595,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             if (prefix.isEmpty() && Files.isDirectory(slashBlob)) {
                 try {
                     listEntry(sink, containerPath, slashBlob,
-                            pathPrefixString, delimiter, filterMultipart);
+                            prefix, delimiter, filterMultipart);
                 } catch (IOException ioe) {
                     // deleted mid-request: there is nothing left to list
                     if (!vanished(ioe, slashBlob)) {
@@ -615,12 +613,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             // empty, placing it in <Contents> regardless of the delimiter.
             // The "/" key's backing store answers to the prefix "/" alone,
             // never to its own name.
-            if (prefix.endsWith("/") && Files.isDirectory(pathPrefix) &&
-                    (slashPrefix || !pathPrefix.equals(slashBlob))) {
+            if (prefix.endsWith("/") && Files.isDirectory(dirPrefix) &&
+                    (slashPrefix || !dirPrefix.equals(slashBlob))) {
                 try {
-                    var markerXattrs = safeGetXattrs(pathPrefix);
+                    var markerXattrs = safeGetXattrs(dirPrefix);
                     if (markerXattrs.attributes().contains(XATTR_CONTENT_MD5)) {
-                        var attr = Files.readAttributes(pathPrefix,
+                        var attr = Files.readAttributes(dirPrefix,
                                 BasicFileAttributes.class);
                         sink.add(ListEntry.object(SdkResponses.objectEntry(
                                 prefix, readETagXattr(markerXattrs),
@@ -631,7 +629,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 } catch (IOException ioe) {
                     // The prefix directory was deleted mid-request: there is
                     // no marker left to report.
-                    if (!vanished(ioe, pathPrefix)) {
+                    if (!vanished(ioe, dirPrefix)) {
                         throw ioe;
                     }
                 }
@@ -740,10 +738,10 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     }
 
     private void listHelper(ListSink builder,
-            Path containerPath, Path parent, String pathPrefixString,
+            Path containerPath, Path parent, String prefix,
             @Nullable String delimiter, boolean filterMultipart)
             throws IOException {
-        logger.debug("recursing at: {} with prefix: {}", parent, pathPrefixString);
+        logger.debug("recursing at: {} with prefix: {}", parent, prefix);
         try (var stream = openDirectoryStreamIfPresent(parent)) {
             if (stream == null) {
                 // The directory was removed between the caller finding it
@@ -764,14 +762,17 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                                     filterMultipart)) {
                         continue;
                     }
-                    if (!path.toAbsolutePath().toString().startsWith(
-                            pathPrefixString)) {
-                        // ignore
+                    // Matched as the key it is.  The prefix matched as a
+                    // path lost a last segment of "." to normalization, and
+                    // listed every key of the directory: a client clearing
+                    // what begins with a dot would have cleared the bucket.
+                    if (!relativeName(containerPath, path).startsWith(
+                            prefix)) {
                         continue;
                     }
                     try {
                         listEntry(builder, containerPath, path,
-                                pathPrefixString, delimiter, filterMultipart);
+                                prefix, delimiter, filterMultipart);
                     } catch (IOException ioe) {
                         // An object deleted while being enumerated simply
                         // does not appear.
@@ -879,7 +880,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     }
 
     private void listEntry(ListSink builder,
-            Path containerPath, Path path, String pathPrefixString,
+            Path containerPath, Path path, String prefix,
             @Nullable String delimiter, boolean filterMultipart)
             throws IOException {
         // the "/" key's backing store lists under its key, not its name
@@ -897,7 +898,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         var attr = Files.readAttributes(path, BasicFileAttributes.class);
         if (attr.isDirectory()) {
             if (!"/".equals(delimiter) && builder.wantsUnder(name + "/")) {
-                listHelper(builder, containerPath, path, pathPrefixString,
+                listHelper(builder, containerPath, path, prefix,
                         delimiter, filterMultipart);
             }
             // nor are its extended attributes, which only an entry the
