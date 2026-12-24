@@ -3565,7 +3565,19 @@ public final class AzureBlobStore implements BlobStore {
             var response = client.commitBlockListWithResponse(
                     options, /*timeout=*/ null, /*context=*/ null);
 
-            deleteStub(stubBlobClient, stubProperties);
+            try {
+                deleteStub(stubBlobClient, stubProperties);
+            } catch (RuntimeException re) {
+                // The object is committed, so the completion has succeeded
+                // whatever becomes of the stub.  Left behind, it shows as an
+                // open upload of no parts, which can be aborted.
+                if (!(re instanceof BlobStorageException bse) ||
+                        !isAbsent(bse)) {
+                    logger.warn("could not remove the stub of completed" +
+                            " multipart upload {} in {}", nonce,
+                            mpu.containerName(), re);
+                }
+            }
 
             var committed = response.getValue();
             String finalETag = reportETag(committed.getETag());

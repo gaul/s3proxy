@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 
 import com.google.cloud.storage.StorageException;
 import com.google.common.base.Splitter;
@@ -44,6 +45,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 
 /**
@@ -67,6 +70,8 @@ public final class GCloudMultipartCleanupTest {
     private final List<String> singleDeletes = new CopyOnWriteArrayList<>();
     /** The objects each batch named, with their generation. */
     private final List<List<String>> batches = new CopyOnWriteArrayList<>();
+    /** The requests that put the finished object in place. */
+    private final List<String> published = new CopyOnWriteArrayList<>();
     /** What the batch answers for one of the objects, if not 204. */
     private volatile String refusedName;
     private volatile int refusedStatus;
@@ -126,6 +131,41 @@ public final class GCloudMultipartCleanupTest {
         }
     }
 
+    /**
+     * Once the object is in place the completion has succeeded, whatever
+     * becomes of the parts.  Reported as its failure, a refused delete had
+     * the client complete again and be told that its parts were not there.
+     */
+    @Test
+    public void testCompletionSurvivesARefusedDelete() {
+        for (int parts : new int[] {1, 2}) {
+            for (String refused : List.of(partName(150), STUB)) {
+                refusedName = refused;
+                refusedStatus = 403;
+                published.clear();
+                batches.clear();
+                try (BlobStore blobStore = store()) {
+                    var response = blobStore.completeMultipartUpload(upload(),
+                            CompleteMultipartUploadRequest.builder()
+                                    .bucket("bucket").key("target")
+                                    .multipartUpload(m -> m.parts(
+                                            IntStream.range(0, parts)
+                                                    .mapToObj(i ->
+                                                            CompletedPart
+                                                            .builder()
+                                                            .partNumber(i + 1)
+                                                            .build())
+                                                    .toList()))
+                                    .build());
+
+                    assertThat(response.eTag()).isNotNull();
+                }
+                assertThat(published).hasSize(1);
+                assertThat(batches).as("cleanup was tried").isNotEmpty();
+            }
+        }
+    }
+
     private static String partName(int i) {
         return GCloudBlobStore.partName(UPLOAD_ID, i);
     }
@@ -156,6 +196,15 @@ public final class GCloudMultipartCleanupTest {
             singleDeletes.add(path);
             status = 204;
             response = "";
+        } else if (method.equals("POST") && (path.contains("/rewriteTo/") ||
+                path.endsWith("/compose"))) {
+            published.add(path);
+            String target = object("target", 2).replace("}",
+                    ",\"etag\":\"tag\"}");
+            response = path.endsWith("/compose") ? target :
+                    "{\"kind\":\"storage#rewriteResponse\"," +
+                    "\"done\":true,\"totalBytesRewritten\":\"0\"," +
+                    "\"objectSize\":\"0\",\"resource\":" + target + "}";
         } else if (path.equals("/storage/v1/b/bucket/o/" + STUB)) {
             response = object(STUB, 1).replace("}",
                     ",\"metadata\":{\"s3proxy_target_blob_name\":" +

@@ -96,6 +96,8 @@ import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
@@ -158,6 +160,9 @@ import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 
 public final class GCloudBlobStore implements BlobStore {
+    private static final Logger logger =
+            LoggerFactory.getLogger(GCloudBlobStore.class);
+
     /**
      * Where the store keeps its multipart bookkeeping, reserved from
      * client keys and hidden from listings.  Within it, an upload's stub is
@@ -2563,6 +2568,23 @@ public final class GCloudBlobStore implements BlobStore {
                 Streams.stream(parts), Streams.stream(stub)).iterator());
     }
 
+    /**
+     * Removes the bookkeeping of an upload whose object is in place, which
+     * is the success of its completion: a part or stub that GCS would not
+     * delete is logged rather than reported as a failure of it.  A client
+     * told so completes again, and is refused for the parts that did go.
+     * The stub goes last, so what is left stays listed as an open upload,
+     * which can be aborted.
+     */
+    private void removeCompletedUpload(MultipartUpload mpu, Blob stub) {
+        try {
+            removeUpload(mpu, List.of(stub));
+        } catch (RuntimeException re) {
+            logger.warn("could not remove all of completed multipart upload" +
+                    " {} in {}", mpu.id(), mpu.containerName(), re);
+        }
+    }
+
     @Override
     public CompleteMultipartUploadResponse completeMultipartUpload(MultipartUpload mpu,
             CompleteMultipartUploadRequest request) {
@@ -2693,7 +2715,7 @@ public final class GCloudBlobStore implements BlobStore {
                 throw translate(se, mpu.containerName(), targetBlobName);
             }
             var result = copyWriter.getResult();
-            removeUpload(mpu, List.of(stub));
+            removeCompletedUpload(mpu, stub);
             return SdkResponses.completeResponse(reportETag(result),
                     isVersioned(mpu.containerName()) ?
                             Long.toString(result.getGeneration()) : null);
@@ -2748,7 +2770,7 @@ public final class GCloudBlobStore implements BlobStore {
             }
         }
 
-        removeUpload(mpu, List.of(stub));
+        removeCompletedUpload(mpu, stub);
 
         return SdkResponses.completeResponse(reportETag(composed),
                 isVersioned(mpu.containerName()) ?

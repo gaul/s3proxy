@@ -47,6 +47,7 @@ import org.gaul.s3proxy.TestUtils;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -75,6 +76,9 @@ public final class AzureCompleteMultipartUploadTest {
 
     /** What Put Block List is answered with, when not passed on. */
     private volatile @Nullable Refusal commitRefusal;
+
+    /** What deleting an upload's stub is answered with, when not passed on. */
+    private volatile @Nullable Refusal stubDeleteRefusal;
 
     private final Properties properties = new Properties();
     private BlobStore blobStore;
@@ -172,6 +176,31 @@ public final class AzureCompleteMultipartUploadTest {
     }
 
     /**
+     * Once the block list is committed the completion has succeeded,
+     * whatever becomes of the stub.  A stub already gone answered
+     * NoSuchUpload for an object that was there.
+     */
+    @Test
+    public void testCompletionSurvivesARefusedStubDelete() {
+        for (var refusal : List.of(
+                new Refusal(403, "AuthorizationPermissionMismatch"),
+                new Refusal(404, "BlobNotFound"))) {
+            stubDeleteRefusal = refusal;
+            var mpu = uploadOnePart();
+            var response = blobStore.completeMultipartUpload(mpu,
+                    complete(1));
+            stubDeleteRefusal = null;
+
+            assertThat(response.eTag()).isNotNull();
+            assertThat(blobStore.blobMetadata(container, "key")
+                    .contentLength()).isEqualTo(4);
+            // what is left can still be cleared away
+            blobStore.abortMultipartUpload(mpu, SdkRequests.abortRequest(mpu));
+            assertThat(blobStore.listMultipartUploads(container)).isEmpty();
+        }
+    }
+
+    /**
      * A lease taken out of band holds the blob, and S3Proxy, which takes
      * none, cannot name it: Azure refuses each write 412 LeaseIdMissing,
      * which was passed on as a 500.  S3 has no leases; its word for a write
@@ -239,6 +268,11 @@ public final class AzureCompleteMultipartUploadTest {
         if (refusal != null && request.getHttpMethod() == HttpMethod.PUT &&
                 query != null && query.contains("comp=blocklist")) {
             return Mono.just(refusal.toResponse(request));
+        }
+        Refusal deleteRefusal = stubDeleteRefusal;
+        if (deleteRefusal != null &&
+                request.getHttpMethod() == HttpMethod.DELETE) {
+            return Mono.just(deleteRefusal.toResponse(request));
         }
         return azurite.send(request);
     }
