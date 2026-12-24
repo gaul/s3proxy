@@ -29,6 +29,7 @@ import java.util.Random;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.junit.jupiter.api.AfterEach;
@@ -329,6 +330,61 @@ public final class VersionedBlobStoreTest {
         assertThat(get("blob")).isEqualTo(FIRST);
         assertThat(client.listObjectVersions(b -> b.bucket(containerName))
                 .deleteMarkers()).isEmpty();
+    }
+
+    /**
+     * The object brought back is one to a conditional write as it is to a
+     * read: a write that asks for nothing to be there is refused, where the
+     * google-cloud-storage store laid it over the object.
+     */
+    @Test
+    public void testObjectBroughtBackRefusesIfNoneMatch() {
+        enableVersioning();
+        bringBack("blob");
+        put("source", SECOND);
+
+        assertPreconditionFailed(() -> client.putObject(
+                b -> b.bucket(containerName).key("blob").ifNoneMatch("*"),
+                RequestBody.fromBytes(SECOND)));
+        assertPreconditionFailed(() -> client.copyObject(
+                b -> b.sourceBucket(containerName).sourceKey("source")
+                        .destinationBucket(containerName)
+                        .destinationKey("blob").ifNoneMatch("*")));
+        assertThat(get("blob")).isEqualTo(FIRST);
+    }
+
+    /** Nor is its ETag any other's, to a write that names the one to match. */
+    @Test
+    public void testObjectBroughtBackHonorsIfMatch() {
+        // Azure judges the condition itself, by the current version alone
+        assumeTrue(!blobStoreType.equals("azureblob"));
+        enableVersioning();
+        String eTag = bringBack("blob");
+
+        assertPreconditionFailed(() -> client.putObject(
+                b -> b.bucket(containerName).key("blob")
+                        .ifMatch("\"" + "0".repeat(32) + "\""),
+                RequestBody.fromBytes(SECOND)));
+        assertThat(get("blob")).isEqualTo(FIRST);
+        client.putObject(b -> b.bucket(containerName).key("blob")
+                .ifMatch(eTag), RequestBody.fromBytes(SECOND));
+        assertThat(get("blob")).isEqualTo(SECOND);
+    }
+
+    /** Puts, deletes and restores the key, answering its ETag. */
+    private String bringBack(String key) {
+        String eTag = client.putObject(b -> b.bucket(containerName).key(key),
+                RequestBody.fromBytes(FIRST)).eTag();
+        String markerId = client.deleteObject(
+                b -> b.bucket(containerName).key(key)).versionId();
+        client.deleteObject(b -> b.bucket(containerName).key(key)
+                .versionId(markerId));
+        return eTag;
+    }
+
+    private static void assertPreconditionFailed(ThrowingCallable call) {
+        assertThatThrownBy(call).isInstanceOfSatisfying(S3Exception.class,
+                e -> assertThat(e.statusCode()).isEqualTo(412));
     }
 
     /** Reading a delete marker by id is refused rather than answered. */

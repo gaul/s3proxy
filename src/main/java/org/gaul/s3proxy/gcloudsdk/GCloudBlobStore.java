@@ -786,7 +786,8 @@ public final class GCloudBlobStore implements BlobStore {
     public boolean blobExists(String container, String key) {
         Blob blob = storage.get(BlobId.of(container, key),
                 BlobGetOption.fields(BlobField.NAME, BlobField.METADATA));
-        return blob != null && !isDeleteMarker(blob);
+        return blob == null ? promotedGeneration(container, key) != null :
+                !isDeleteMarker(blob);
     }
 
     @Override
@@ -1052,6 +1053,22 @@ public final class GCloudBlobStore implements BlobStore {
             }
         }
         return newest;
+    }
+
+    /**
+     * The object of a key that has no live one: the newest generation left,
+     * which a read falls to once the live one was deleted by its ID, a
+     * delete marker's included.  S3 judges a conditional write against it
+     * too.  Null when that is a delete marker, when nothing is left, and in
+     * a container that is not versioned.
+     */
+    @Nullable
+    private Blob promotedGeneration(String container, String key) {
+        if (!isVersioned(container)) {
+            return null;
+        }
+        Blob newest = newestGeneration(container, key);
+        return newest == null || isDeleteMarker(newest) ? null : newest;
     }
 
     /**
@@ -1685,10 +1702,16 @@ public final class GCloudBlobStore implements BlobStore {
                 // the write to its current generation so a concurrent
                 // delete fails the precondition instead of recreating it.
                 Blob existing = storage.get(BlobId.of(container, name));
-                if (existing == null || isDeleteMarker(existing)) {
+                if (existing == null ?
+                        promotedGeneration(container, name) == null :
+                        isDeleteMarker(existing)) {
                     throw preconditionFailed(null);
                 }
-                writeOptions.generationMatch(existing.getGeneration());
+                if (existing == null) {
+                    writeOptions.doesNotExist();
+                } else {
+                    writeOptions.generationMatch(existing.getGeneration());
+                }
             } else {
                 // If-Match: <etag> — gate the write on the matching
                 // generation; mismatch or absence fails the precondition.
@@ -1705,6 +1728,12 @@ public final class GCloudBlobStore implements BlobStore {
                     // to still be what it replaces.
                     writeOptions.generationMatch(existing.getGeneration());
                 } else {
+                    // GCS judges the live object alone
+                    Blob promoted = existing != null ? null :
+                            promotedGeneration(container, name);
+                    if (promoted != null) {
+                        throw preconditionFailed(reportETag(promoted));
+                    }
                     writeOptions.doesNotExist();
                 }
             } else {
@@ -1719,6 +1748,12 @@ public final class GCloudBlobStore implements BlobStore {
                         maybeQuoteETag(ifNoneMatch).equals(
                                 maybeQuoteETag(reportETag(existing)))) {
                     writeOptions.generationNotMatch(existing.getGeneration());
+                }
+                Blob promoted = existing != null ? null :
+                        promotedGeneration(container, name);
+                if (promoted != null && maybeQuoteETag(ifNoneMatch).equals(
+                        maybeQuoteETag(reportETag(promoted)))) {
+                    throw preconditionFailed(reportETag(promoted));
                 }
             }
         }
@@ -1854,7 +1889,9 @@ public final class GCloudBlobStore implements BlobStore {
         if (ifMatch == null && ifNoneMatch == null) {
             return conditionOptions;
         }
-        Blob current = storage.get(BlobId.of(container, key));
+        Blob live = storage.get(BlobId.of(container, key));
+        Blob current = live != null ? live :
+                promotedGeneration(container, key);
         if (ifMatch != null) {
             if (current == null || isDeleteMarker(current)) {
                 throw S3Exceptions.noSuchKey(container, key, "");
@@ -1873,10 +1910,11 @@ public final class GCloudBlobStore implements BlobStore {
         }
         // A live object -- a delete marker included, which counts as
         // absent but still holds the key's generation -- pins the write to
-        // what the checks saw; nothing at all requires the key to still be
-        // empty.
-        conditionOptions.add(current != null ?
-                BlobTargetOption.generationMatch(current.getGeneration()) :
+        // what the checks saw; nothing live, a noncurrent generation the
+        // checks fell to included, requires the key to still have nothing
+        // live.
+        conditionOptions.add(live != null ?
+                BlobTargetOption.generationMatch(live.getGeneration()) :
                 BlobTargetOption.doesNotExist());
         return conditionOptions;
     }
@@ -3168,11 +3206,15 @@ public final class GCloudBlobStore implements BlobStore {
 
     /**
      * Get blob generation for conditional writes.  GCS uses generations
-     * rather than ETags for conditional operations.
+     * rather than ETags for conditional operations.  It is 0, which GCS
+     * takes for no live object, when the ETag matched the generation that a
+     * read falls to for want of one.
      */
     private long getGeneration(String container, String name,
             String eTag) {
-        Blob blob = storage.get(BlobId.of(container, name));
+        Blob live = storage.get(BlobId.of(container, name));
+        Blob blob = live != null ? live :
+                promotedGeneration(container, name);
         // A delete marker is no object to have matched.  S3 refuses that
         // write with a bare NoSuchKey, without the x-amz-delete-marker a
         // read of the key carries.
@@ -3184,7 +3226,7 @@ public final class GCloudBlobStore implements BlobStore {
                 maybeQuoteETag(reportETag(blob)))) {
             throw preconditionFailed(reportETag(blob));
         }
-        return blob.getGeneration();
+        return live == null ? 0 : live.getGeneration();
     }
 
     // GCS permits null values in user metadata; filter them out since the
