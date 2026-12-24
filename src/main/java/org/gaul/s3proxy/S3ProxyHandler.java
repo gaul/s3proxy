@@ -4971,6 +4971,26 @@ public class S3ProxyHandler {
                 throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
             }
         }
+        // Two of the names a PUT of an object takes belong only to some of
+        // the operations it may be, and the others would drop them: a part
+        // that lost its uploadId replaced the whole object.  S3 refuses
+        // both, on a CopyObject and an UploadPart too.
+        if (method.equals("PUT") && object &&
+                request.getParameter("acl") == null &&
+                request.getParameter("legal-hold") == null &&
+                request.getParameter("retention") == null &&
+                request.getParameter("tagging") == null) {
+            if (request.getParameter("versionId") != null) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "This operation does not accept a version-id.");
+            }
+            if (request.getParameter("partNumber") != null &&
+                    request.getParameter("uploadId") == null) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "This operation does not accept partNumber without" +
+                        " uploadId");
+            }
+        }
     }
 
     /**
