@@ -706,12 +706,16 @@ public final class GCloudBlobStore implements BlobStore {
             // What an upload in progress keeps here is no object -- a
             // listing does not show it -- and does not hold the bucket: S3
             // deletes a bucket whose only contents are unfinished uploads.
-            // So look either side of that bookkeeping for a live object,
-            // and if there is none take the bookkeeping away first, since
-            // GCS deletes only a bucket that is empty.
+            // So look either side of that bookkeeping for an object, and
+            // if there is none take the bookkeeping away first, since GCS
+            // deletes only a bucket that is empty.  A noncurrent generation
+            // keeps it from being that as a live object does, and has to be
+            // seen before the uploads are gone.
             var before = storage.list(container, BlobListOption.pageSize(1),
+                    BlobListOption.versions(true),
                     BlobListOption.endOffset(STUB_BLOB_PREFIX));
             var after = storage.list(container, BlobListOption.pageSize(1),
+                    BlobListOption.versions(true),
                     BlobListOption.startOffset(STUB_BLOB_PREFIX_END));
             if (before.getValues().iterator().hasNext() ||
                     after.getValues().iterator().hasNext()) {
@@ -723,8 +727,7 @@ public final class GCloudBlobStore implements BlobStore {
             storage.delete(container);
         } catch (StorageException se) {
             if (se.getCode() == 409) {
-                // Noncurrent generations keep a bucket alive even when no
-                // live object answers the listing above.
+                // an object written since the listings above
                 throw S3Exceptions.bucketNotEmpty(container);
             }
             if (se.getCode() != 404) {
