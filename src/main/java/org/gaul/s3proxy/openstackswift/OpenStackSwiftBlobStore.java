@@ -1826,7 +1826,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     toInstant(object.getLastModified()))));
         }
         segments.sort(Segment.ORDER);
-        return segments;
+        return List.copyOf(segments);
     }
 
     /**

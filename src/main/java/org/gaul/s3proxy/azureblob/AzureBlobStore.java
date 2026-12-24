@@ -3216,7 +3216,7 @@ public final class AzureBlobStore implements BlobStore {
                 result.put(entry.getKey(), entry.getValue());
             }
         }
-        return result;
+        return Collections.unmodifiableMap(result);
     }
 
     /**

@@ -31,6 +31,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
@@ -3282,7 +3283,7 @@ public final class GCloudBlobStore implements BlobStore {
                 result.put(key, value);
             }
         });
-        return result;
+        return Collections.unmodifiableMap(result);
     }
 
     private static com.google.cloud.storage.StorageClass toGcsStorageClass(

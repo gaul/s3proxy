@@ -395,7 +395,7 @@ public final class AwsSignature {
                 missing.add(header.toLowerCase());
             }
         }
-        return missing;
+        return List.copyOf(missing);
     }
 
     /**
