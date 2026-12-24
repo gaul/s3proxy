@@ -1106,6 +1106,40 @@ public final class EncryptedBlobStoreTest {
         }
     }
 
+    /** Nor may the copy replace what the destination's conditions guard. */
+    @Test
+    public void testCopyBlobNotEncryptedDestinationConditional()
+            throws Exception {
+        String fromName = TestUtils.createRandomBlobName();
+        String toName = TestUtils.createRandomBlobName();
+        byte[] bytes = "written before encryption was turned on".getBytes(
+                StandardCharsets.UTF_8);
+        byte[] kept = "kept".getBytes(StandardCharsets.UTF_8);
+        blobStore.putBlob(makeRequest(containerName, fromName, bytes.length),
+                new ByteArrayInputStream(bytes));
+        String eTag = encryptedBlobStore.putBlob(makeRequest(containerName,
+                toName, kept.length), new ByteArrayInputStream(kept)).eTag();
+        var request = CopyObjectRequest.builder()
+                .sourceBucket(containerName).sourceKey(fromName)
+                .destinationBucket(containerName).destinationKey(toName);
+
+        for (var refused : List.of(
+                request.copy().ifNoneMatch("*").build(),
+                request.copy().ifMatch("\"0123456789abcdef\"").build())) {
+            var e = Assertions.assertThrows(AwsServiceException.class,
+                    () -> encryptedBlobStore.copyBlob(refused));
+            assertThat(e.statusCode()).isEqualTo(412);
+            try (var is = encryptedBlobStore.getBlob(containerName, toName)) {
+                assertThat(is.readAllBytes()).isEqualTo(kept);
+            }
+        }
+
+        encryptedBlobStore.copyBlob(request.copy().ifMatch(eTag).build());
+        try (var is = encryptedBlobStore.getBlob(containerName, toName)) {
+            assertThat(is.readAllBytes()).isEqualTo(bytes);
+        }
+    }
+
     @Test
     public void testListEncrypted() {
         var contents = new String[] {

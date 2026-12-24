@@ -942,6 +942,9 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                     .bucket(request.destinationBucket())
                     .key(request.destinationKey())
                     .contentLength(requireNonNull(metadata.contentLength()))
+                    // the destination's conditions, which putBlob judges
+                    .ifMatch(request.ifMatch())
+                    .ifNoneMatch(request.ifNoneMatch())
                     .acl(request.acl())
                     .storageClass(request.storageClassAsString())
                     .serverSideEncryption(
