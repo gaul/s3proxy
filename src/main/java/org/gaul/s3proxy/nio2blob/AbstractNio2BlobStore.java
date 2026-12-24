@@ -23,6 +23,7 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
@@ -616,16 +617,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             if (prefix.endsWith("/") && Files.isDirectory(dirPrefix) &&
                     (slashPrefix || !dirPrefix.equals(slashBlob))) {
                 try {
-                    var markerXattrs = safeGetXattrs(dirPrefix);
-                    if (markerXattrs.attributes().contains(XATTR_CONTENT_MD5)) {
-                        var attr = Files.readAttributes(dirPrefix,
-                                BasicFileAttributes.class);
-                        sink.add(ListEntry.object(SdkResponses.objectEntry(
-                                prefix, readETagXattr(markerXattrs),
-                                Instant.ofEpochMilli(
-                                        attr.lastModifiedTime().toMillis()),
-                                0L, StorageClass.STANDARD)));
-                    }
+                    addDirectoryMarker(sink, dirPrefix, prefix);
                 } catch (IOException ioe) {
                     // The prefix directory was deleted mid-request: there is
                     // no marker left to report.
@@ -895,8 +887,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         if (!builder.wants(name) && !builder.wantsUnder(name + "/")) {
             return;
         }
-        var attr = Files.readAttributes(path, BasicFileAttributes.class);
-        if (attr.isDirectory()) {
+        if (!addFile(builder, path, name)) {
             if (!"/".equals(delimiter) && builder.wantsUnder(name + "/")) {
                 listHelper(builder, containerPath, path, prefix,
                         delimiter, filterMultipart);
@@ -924,25 +915,53 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             // in Contents.  It carries the XATTR_CONTENT_MD5 xattr, and its
             // Size, LastModified and ETag are reported like any other
             // object's.
-            var dirXattrs = safeGetXattrs(path);
-            if (dirXattrs.attributes().contains(XATTR_CONTENT_MD5)) {
-                logger.debug("adding marker: {}", name);
-                builder.add(ListEntry.object(SdkResponses.objectEntry(
-                        name + "/", readETagXattr(dirXattrs),
-                        Instant.ofEpochMilli(
-                                attr.lastModifiedTime().toMillis()),
-                        0L, StorageClass.STANDARD)));
+            addDirectoryMarker(builder, path, name + "/");
+        }
+    }
+
+    /** What reads the attributes of a path a write may replace. */
+    private interface AttributeReader<T extends @Nullable Object> {
+        T read() throws IOException;
+    }
+
+    /**
+     * Reads what a listing says of one entry as getBlobInternal reads an
+     * object: under the shared side of publishLock, so that a put landing
+     * meanwhile does not pair the size of one object with the ETag of
+     * another, and again if a write this lock does not hold back, another
+     * process's, took an attribute away, which failed the whole listing.
+     * Held for the one entry, as a put waits for it.
+     */
+    private <T extends @Nullable Object> T readEntry(
+            AttributeReader<T> reader) throws IOException {
+        for (int attempt = 0; ; ++attempt) {
+            publishLock.readLock().lock();
+            try {
+                return reader.read();
+            } catch (AttributesChangedException ace) {
+                if (attempt == ATTRIBUTE_READ_ATTEMPTS) {
+                    throw ace;
+                }
+            } finally {
+                publishLock.readLock().unlock();
             }
-        } else {
+        }
+    }
+
+    /**
+     * Adds the object a file is to a listing, if the page wants it, and
+     * returns whether the path is a file rather than a directory.
+     */
+    private boolean addFile(ListSink builder, Path path, String name)
+            throws IOException {
+        boolean wanted = builder.wants(name);
+        var file = readEntry(() -> {
+            var attr = Files.readAttributes(path, BasicFileAttributes.class);
             // the attributes of an object that cannot make the page are
             // not read further
-            if (!builder.wants(name)) {
-                return;
+            if (attr.isDirectory() || !wanted) {
+                return new FileEntry(!attr.isDirectory(), null);
             }
-            logger.debug("adding: {}", name);
-            var lastModifiedTime =
-                    Instant.ofEpochMilli(attr.lastModifiedTime().toMillis());
-
             var xattrs = safeGetXattrs(path);
             String eTag = readETagXattr(xattrs);
             if (eTag == null) {
@@ -957,10 +976,45 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                     storageClass = parseStorageClass(tierString);
                 }
             }
+            return new FileEntry(true, ListEntry.object(
+                    SdkResponses.objectEntry(name, eTag,
+                            Instant.ofEpochMilli(
+                                    attr.lastModifiedTime().toMillis()),
+                            attr.size(), storageClass)));
+        });
+        if (file.entry() != null) {
+            logger.debug("adding: {}", name);
+            builder.add(file.entry());
+        }
+        return file.isFile();
+    }
 
-            builder.add(ListEntry.object(SdkResponses.objectEntry(
-                    name, eTag, lastModifiedTime, attr.size(),
-                    storageClass)));
+    /** What addFile found: the entry is null where the page wants none. */
+    private record FileEntry(boolean isFile, @Nullable ListEntry entry) { }
+
+    /**
+     * Adds the object of a key ending in a slash to a listing, if one was
+     * stored in the directory rather than only below it.
+     */
+    private void addDirectoryMarker(ListSink builder, Path path, String key)
+            throws IOException {
+        var entry = this.<@Nullable ListEntry>readEntry(() -> {
+            var xattrs = safeGetXattrs(path);
+            if (!xattrs.attributes().contains(XATTR_CONTENT_MD5)) {
+                return null;
+            }
+            var attr = Files.readAttributes(path, BasicFileAttributes.class);
+            // "key" and "key/" share a path, and the first can have taken
+            // the place of the second
+            return !attr.isDirectory() ? null :
+                    ListEntry.object(SdkResponses.objectEntry(key,
+                            readETagXattr(xattrs), Instant.ofEpochMilli(
+                                    attr.lastModifiedTime().toMillis()),
+                            0L, StorageClass.STANDARD));
+        });
+        if (entry != null) {
+            logger.debug("adding marker: {}", key);
+            builder.add(entry);
         }
     }
 
@@ -4061,7 +4115,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             extends IOException {
         private static final long serialVersionUID = 1L;
 
-        AttributesChangedException(String name, Throwable cause) {
+        AttributesChangedException(String name, @Nullable Throwable cause) {
             super("attribute " + name + " changed while it was read", cause);
         }
     }
@@ -4072,13 +4126,19 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         try {
             ByteBuffer buf = ByteBuffer.allocate(view.size(name));
             view.read(name, buf);
+            if (buf.hasRemaining()) {
+                // the new file's value is shorter than the old one's
+                throw new AttributesChangedException(name, null);
+            }
             return buf.array();
         } catch (NoSuchFileException nsfe) {
             // the file itself is gone, which callers answer for already
             throw nsfe;
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (IOException | IllegalArgumentException |
+                BufferOverflowException e) {
             // The in-memory filesystem reports a missing attribute as an
-            // IllegalArgumentException, which the frontend answered 400.
+            // IllegalArgumentException, which the frontend answered 400,
+            // and one grown since its size was asked for by overflowing.
             throw new AttributesChangedException(name, e);
         }
     }

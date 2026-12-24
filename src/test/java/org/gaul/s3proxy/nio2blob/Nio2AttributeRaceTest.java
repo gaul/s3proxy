@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.StorageClass;
 
 /**
  * A read lists a file's attributes and then reads each by name, and both
@@ -73,6 +74,62 @@ public final class Nio2AttributeRaceTest {
         reader.join();
 
         assertThat(failure.get()).isNull();
+    }
+
+    /**
+     * A listing reads an entry's size, ETag and storage class one after the
+     * other as well.  It failed as a whole when an attribute went away, and
+     * otherwise paired the size of one object with the ETag of another.
+     */
+    @Test
+    public void testListingRacingAnOverwrite() throws Exception {
+        var store = new TransientNio2BlobStore();
+        store.createContainer(CONTAINER);
+        var eTags = Map.of(
+                7L, writeSized(store, 7, StorageClass.STANDARD_IA),
+                100L, writeSized(store, 100, StorageClass.STANDARD));
+
+        var failure = new AtomicReference<Throwable>();
+        var stop = new AtomicBoolean();
+        var lister = new Thread(() -> {
+            try {
+                while (!stop.get()) {
+                    var contents = store.list(CONTAINER).contents();
+                    assertThat(contents).hasSize(1);
+                    var object = contents.get(0);
+                    assertThat(object.eTag().replace("\"", "")).isEqualTo(
+                            eTags.get(object.size()));
+                    assertThat(object.storageClassAsString()).isEqualTo(
+                            object.size() == 7 ? "STANDARD_IA" : "STANDARD");
+                }
+            } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+            }
+        });
+        lister.start();
+        for (int round = 1; round < ROUNDS && failure.get() == null;
+                ++round) {
+            if (round % 2 == 0) {
+                writeSized(store, 100, StorageClass.STANDARD);
+            } else {
+                writeSized(store, 7, StorageClass.STANDARD_IA);
+            }
+        }
+        stop.set(true);
+        lister.join();
+
+        assertThat(failure.get()).isNull();
+    }
+
+    private static String writeSized(TransientNio2BlobStore store, int size,
+            StorageClass storageClass) {
+        return store.putBlob(PutObjectRequest.builder()
+                        .bucket(CONTAINER).key(KEY)
+                        .contentLength((long) size)
+                        .storageClass(storageClass)
+                        .build(),
+                new ByteArrayInputStream(new byte[size]))
+                .eTag().replace("\"", "");
     }
 
     private static void write(TransientNio2BlobStore store, int round) {
