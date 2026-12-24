@@ -1476,13 +1476,6 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         logger.debug("Creating blob at: {}", path);
 
         if (blob.getMetadata().name().endsWith("/")) {
-            if (path.equals(containerPath)) {
-                // An absolute key can spell the bucket's own directory, whose
-                // mode is the bucket's ACL and not an object's to set.
-                throw S3Exceptions.invalidArgument("The key names the" +
-                        " bucket's own directory, which cannot be stored" +
-                        " as an object.");
-            }
             // The marker is the directory, which has nowhere to keep
             // content.  It was accepted and dropped: a PUT with a body, or
             // a multipart upload, answered 200 for an object that then read
@@ -5444,14 +5437,16 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             }
             // An empty segment resolves away the same way: "a//b" is the
             // file "a/b", two keys on one object, each overwriting and
-            // deleting the other.  The last segment is exempt, being empty
-            // for every key that ends in a slash, and so is the first: a
-            // leading slash makes the path absolute, which is refused
-            // where it is resolved, and the key "/" has a name of its own.
-            if (segment.isEmpty() && i != 0 && i != segments.length - 1) {
+            // deleting the other.  An empty first segment, a leading slash,
+            // makes the path absolute, and that can lead back into the
+            // bucket; see resolveName.  The last segment is exempt, being
+            // empty for every key that ends in a slash, and the key "/" has
+            // a name of its own.
+            if (segment.isEmpty() && i != segments.length - 1 &&
+                    !key.equals("/")) {
                 throw S3Exceptions.invalidArgument("The key holds an empty" +
-                        " path segment, a doubled slash, which this" +
-                        " filesystem cannot store as a name.");
+                        " path segment, a leading or doubled slash, which" +
+                        " this filesystem cannot store as a name.");
             }
         }
     }
@@ -5587,6 +5582,15 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * that cannot store it.  OpenSSH's sftp-server exits on a path holding a
      * NUL, and with it goes the one channel that carries the requests of
      * every client.
+     *
+     * <p>An absolute name is refused as well, wherever it leads.  Resolving
+     * one ignores the container, and where it spells the container's own path
+     * the result lies inside it, so {@link #checkValidPath} has nothing to
+     * refuse: {@code /bucket/} on the transient store, whose root is "/",
+     * was the bucket's own directory, which a DELETE of that key removed, and
+     * {@code /bucket/.s3proxy-mpus/...} a part of another client's upload.
+     * Windows has more spellings of one than a leading slash, {@code C:/x}
+     * and {@code C:x} among them, so the path is asked for its root.
      */
     private Path resolveName(Path containerPath, String value,
             String noun) {
@@ -5596,13 +5600,20 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                     " names something this filesystem cannot store: a NUL" +
                     " character.");
         }
+        Path name;
         try {
-            return containerPath.resolve(value);
+            name = containerPath.getFileSystem().getPath(value);
         } catch (InvalidPathException ipe) {
             throw S3Exceptions.invalidArgument("The " + noun +
                     " names something this filesystem cannot store: " +
                     ipe.getReason() + ".");
         }
+        if (name.getRoot() != null) {
+            throw S3Exceptions.invalidArgument("The " + noun +
+                    " is an absolute path, which this filesystem cannot" +
+                    " store as a name.");
+        }
+        return containerPath.resolve(name);
     }
 
     /** Resolves a container name relative to root and rejects names that
