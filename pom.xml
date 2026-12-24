@@ -513,7 +513,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
       <dependency>
         <groupId>tools.jackson</groupId>
         <artifactId>jackson-bom</artifactId>
-        <version>3.3.0</version>
+        <version>3.3.1</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
