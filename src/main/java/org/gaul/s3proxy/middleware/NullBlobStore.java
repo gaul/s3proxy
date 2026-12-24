@@ -195,33 +195,49 @@ final class NullBlobStore extends ForwardingBlobStore {
         }
         for (CompletedPart part : parts) {
             length += requireNonNull(sizeByPart.get(part.partNumber()));
-            super.removeBlob(mpu.containerName(), mpu.id() + "-" +
-                    part.partNumber());
         }
 
         byte[] array = Longs.toByteArray(length);
 
-        var unused = super.abortMultipartUpload(mpu,
-                SdkRequests.abortRequest(mpu));
-
-        // Re-initiate a single-part upload holding the logical length.
+        // The object is published by a single-part upload of its own,
+        // holding the logical length, under the conditions the client set.
+        // Its upload stays as it is until then, for a refused completion
+        // leaves it to be retried or aborted.
         MultipartUpload mpu2 = super.initiateMultipartUpload(mpu.request());
+        CompleteMultipartUploadResponse response;
+        try {
+            var part = super.uploadMultipartPart(mpu2,
+                    UploadPartRequest.builder()
+                            .bucket(mpu2.containerName())
+                            .key(mpu2.blobName())
+                            .uploadId(mpu2.id())
+                            .partNumber(1)
+                            .contentLength((long) array.length)
+                            .build(),
+                    new ByteArrayInputStream(array));
+            response = super.completeMultipartUpload(mpu2,
+                    SdkRequests.completeRequest(mpu2, List.of(
+                            CompletedPart.builder()
+                                    .partNumber(1)
+                                    .eTag(part.eTag())
+                                    .build()))
+                            .toBuilder()
+                            .ifMatch(request.ifMatch())
+                            .ifNoneMatch(request.ifNoneMatch())
+                            .build());
+        } catch (RuntimeException re) {
+            try {
+                var unused = super.abortMultipartUpload(mpu2,
+                        SdkRequests.abortRequest(mpu2));
+            } catch (RuntimeException re2) {
+                re.addSuppressed(re2);
+            }
+            throw re;
+        }
 
-        var part = super.uploadMultipartPart(mpu2, UploadPartRequest.builder()
-                        .bucket(mpu2.containerName())
-                        .key(mpu2.blobName())
-                        .uploadId(mpu2.id())
-                        .partNumber(1)
-                        .contentLength((long) array.length)
-                        .build(),
-                new ByteArrayInputStream(array));
-
-        return super.completeMultipartUpload(mpu2,
-                SdkRequests.completeRequest(mpu2, List.of(
-                        CompletedPart.builder()
-                                .partNumber(1)
-                                .eTag(part.eTag())
-                                .build())));
+        // takes the lengths kept beside the parts with it
+        var unused = abortMultipartUpload(mpu, SdkRequests.abortRequest(mpu));
+        return response;
     }
 
     @Override

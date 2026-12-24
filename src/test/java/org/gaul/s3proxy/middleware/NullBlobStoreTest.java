@@ -17,11 +17,14 @@
 package org.gaul.s3proxy.middleware;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 
@@ -41,10 +44,13 @@ import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
 public final class NullBlobStoreTest {
@@ -245,6 +251,50 @@ public final class NullBlobStoreTest {
         assertThat(nullBlobStore.list(containerName).contents().stream()
                 .map(S3Object::key))
                 .containsExactly(blobName);
+    }
+
+    /**
+     * A completion is held to its conditions, and one they refuse leaves the
+     * upload to be completed again.  A part it does not name goes with it.
+     */
+    @Test
+    public void testCompleteMultipartUploadConditional() throws Exception {
+        String blobName = "conditional";
+        nullBlobStore.putBlob(makeRequest(containerName, blobName),
+                BYTE_SOURCE.openStream());
+        MultipartUpload mpu = nullBlobStore.initiateMultipartUpload(
+                TestUtils.createRequest(containerName, blobName));
+        var part = TestUtils.uploadPart(nullBlobStore, mpu, 1,
+                new ByteArrayInputStream(new byte[10]), 10);
+        TestUtils.uploadPart(nullBlobStore, mpu, 2,
+                new ByteArrayInputStream(new byte[20]), 20);
+        var request = CompleteMultipartUploadRequest.builder()
+                .bucket(containerName).key(blobName).uploadId(mpu.id())
+                .multipartUpload(m -> m.parts(CompletedPart.builder()
+                        .partNumber(1).eTag(part.eTag()).build()));
+
+        for (var refused : List.of(
+                request.copy().ifNoneMatch("*").build(),
+                request.copy().ifMatch("\"0123456789abcdef\"").build())) {
+            assertThatThrownBy(() -> nullBlobStore.completeMultipartUpload(
+                    mpu, refused)).isInstanceOfSatisfying(S3Exception.class,
+                            e -> assertThat(e.statusCode()).isEqualTo(412));
+            assertThat(nullBlobStore.blobMetadata(containerName, blobName)
+                    .contentLength()).isEqualTo(BYTE_SOURCE.size());
+            assertThat(nullBlobStore.listMultipartUpload(mpu)).hasSize(2);
+            assertThat(blobStore.listMultipartUploads(containerName))
+                    .hasSize(1);
+        }
+
+        nullBlobStore.completeMultipartUpload(mpu, request.copy()
+                .ifMatch(nullBlobStore.blobMetadata(containerName, blobName)
+                        .eTag()).build());
+
+        assertThat(nullBlobStore.blobMetadata(containerName, blobName)
+                .contentLength()).isEqualTo(10);
+        assertThat(nullBlobStore.list(containerName).contents())
+                .extracting(S3Object::key).containsExactly(blobName);
+        assertThat(blobStore.listMultipartUploads(containerName)).isEmpty();
     }
 
     /**
