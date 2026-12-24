@@ -63,6 +63,7 @@ import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.gaul.s3proxy.crypto.Constants;
 import org.gaul.s3proxy.crypto.Decryption;
 import org.gaul.s3proxy.crypto.Encryption;
+import org.gaul.s3proxy.crypto.ObjectReplacedException;
 import org.gaul.s3proxy.crypto.PartPadding;
 import org.gaul.s3proxy.crypto.PartPaddings;
 import org.jspecify.annotations.Nullable;
@@ -111,6 +112,13 @@ import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 public final class EncryptedBlobStore extends ForwardingBlobStore {
     /** Marks a continuation token minted by {@link #listGroupingHere}. */
     private static final String GROUPING_TOKEN_PREFIX = "s3enc-";
+
+    /**
+     * How often a read starts over because the object was overwritten under
+     * it.  Each turn loses only to a write that landed during it, so more
+     * than a few means a key written without pause.
+     */
+    private static final int MAX_READ_ATTEMPTS = 5;
 
     /**
      * The part paddings of the objects most recently read.  Finding them
@@ -405,16 +413,8 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                 String.valueOf(object.lastModified()));
         try {
             return listedSizes.get(identity, () -> {
-                var blob = requireNonNull(delegate().getBlob(
-                        GetObjectRequest.builder()
-                                .bucket(container)
-                                .key(object.key())
-                                .range(SdkRequests.range(
-                                        blobSize - Constants.PADDING_BLOCK_SIZE,
-                                        blobSize - 1))
-                                .build()));
-                PartPadding lastPartPadding =
-                    PartPadding.readPartPadding(blob);
+                PartPadding lastPartPadding = PartPaddings.readLast(
+                        delegate(), container, object.key(), blobSize);
                 if (lastPartPadding.getPart() <= 1) {
                     return blobSize - Constants.PADDING_BLOCK_SIZE;
                 }
@@ -429,10 +429,12 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         } catch (ExecutionException | UncheckedExecutionException e) {
             Throwable cause = requireNonNull(e.getCause());
             // A 4xx is the store's answer about this one object, and is not
-            // remembered; anything else is the store failing, which still
-            // fails the listing.
-            if (cause instanceof S3Exception se &&
-                    se.statusCode() / 100 == 4) {
+            // remembered, nor is one replaced since the page was drawn up;
+            // anything else is the store failing, which still fails the
+            // listing.
+            if (cause instanceof ObjectReplacedException ||
+                    (cause instanceof S3Exception se &&
+                    se.statusCode() / 100 == 4)) {
                 return blobSize - Constants.PADDING_BLOCK_SIZE;
             }
             Throwables.throwIfUnchecked(cause);
@@ -500,7 +502,7 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
      * suffix or, failing both, by reading the final part padding.
      */
     private long plaintextHeadSize(String container, String storedName,
-            HeadObjectResponse head) {
+            HeadObjectResponse head) throws ObjectReplacedException {
         long blobSize = requireNonNull(head.contentLength());
         String partsMetadata = head.metadata().get(
                 Constants.METADATA_ENCRYPTION_PARTS);
@@ -514,19 +516,14 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
             int parts = Integer.parseInt(requireNonNull(matcher.group(1)));
             return blobSize - (long) Constants.PADDING_BLOCK_SIZE * parts;
         }
-        var blob = requireNonNull(delegate().getBlob(
-                GetObjectRequest.builder()
-                        .bucket(container)
-                        .key(storedName)
-                        .range(SdkRequests.range(
-                                blobSize - Constants.PADDING_BLOCK_SIZE,
-                                blobSize - 1))
-                        .build()));
         try {
-            if (PartPadding.readPartPadding(blob).getPart() <= 1) {
+            if (PartPaddings.readLast(delegate(), container, storedName,
+                    blobSize).getPart() <= 1) {
                 return blobSize - Constants.PADDING_BLOCK_SIZE;
             }
             return walkedPlaintextSize(container, storedName, head);
+        } catch (ObjectReplacedException e) {
+            throw e;
         } catch (IOException e) {
             throw new UncheckedIOException(
                 "Failed to read part-padding from encrypted blob", e);
@@ -649,9 +646,29 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         }
     }
 
+    /**
+     * Reads an object, which takes several reads of the backend: its size,
+     * the paddings that hold its IVs, and its ciphertext.  An overwrite that
+     * lands between them leaves one object's IVs to decrypt another's bytes,
+     * which AES does without complaint, so a read that finds the object
+     * replaced starts over with the new one.
+     */
     @Override
     public ResponseInputStream<GetObjectResponse> getBlob(
         GetObjectRequest request) {
+        for (int attempt = 1;; ++attempt) {
+            try {
+                return getBlobOnce(request);
+            } catch (ObjectReplacedException ore) {
+                if (attempt == MAX_READ_ATTEMPTS) {
+                    throw S3Exceptions.slowDown(ore);
+                }
+            }
+        }
+    }
+
+    private ResponseInputStream<GetObjectResponse> getBlobOnce(
+        GetObjectRequest request) throws ObjectReplacedException {
 
         // adjust the blob name
         String containerName = request.bucket();
@@ -688,8 +705,9 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                 }
 
                 // init decryption
-                Decryption decryption = new Decryption(secretKey,
-                    partPaddingsOf(containerName, blobName, meta),
+                PartPaddings paddings = partPaddingsOf(containerName,
+                    blobName, meta);
+                Decryption decryption = new Decryption(secretKey, paddings,
                     offset, length);
 
                 var delegateRequest = request.toBuilder()
@@ -730,10 +748,31 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                             SdkRequests.range(startAt, endAt));
                 }
 
-                var blob = delegate().getBlob(delegateRequest.build());
+                ResponseInputStream<GetObjectResponse> blob;
+                try {
+                    blob = delegate().getBlob(delegateRequest.build());
+                } catch (S3Exception se) {
+                    // The range asked for lies within the object the
+                    // paddings describe, so it is another that lacks it.
+                    if (se.statusCode() == 416 && decryption.isEncrypted()) {
+                        throw new ObjectReplacedException(blobName, se);
+                    }
+                    throw se;
+                }
 
                 InputStream is;
                 try {
+                    long storedSize = requireNonNull(meta.contentLength());
+                    paddings.checkSameObject(blob.response(), blobName,
+                            storedSize);
+                    Long whole = blob.response().contentLength();
+                    if (range == null && whole != null &&
+                            whole != storedSize) {
+                        // what a read without a range says of the size
+                        throw new ObjectReplacedException(blobName,
+                                /*cause=*/ null);
+                    }
+
                     if (unsatisfiable) {
                         // The refusal tells the plaintext's size, so the read
                         // is judged against the customer key first: a read
@@ -805,6 +844,8 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                 return delegate().getBlob(request);
             }
 
+        } catch (ObjectReplacedException e) {
+            throw e;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -1324,6 +1365,19 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
 
     @Override
     public HeadObjectResponse blobMetadata(HeadObjectRequest request) {
+        for (int attempt = 1;; ++attempt) {
+            try {
+                return blobMetadataOnce(request);
+            } catch (ObjectReplacedException ore) {
+                if (attempt == MAX_READ_ATTEMPTS) {
+                    throw S3Exceptions.slowDown(ore);
+                }
+            }
+        }
+    }
+
+    private HeadObjectResponse blobMetadataOnce(HeadObjectRequest request)
+            throws ObjectReplacedException {
 
         String container = request.bucket();
         String stored = blobNameWithSuffix(container, request.key());
