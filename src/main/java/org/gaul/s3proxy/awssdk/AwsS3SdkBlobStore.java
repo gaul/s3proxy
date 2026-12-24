@@ -618,7 +618,10 @@ public final class AwsS3SdkBlobStore implements BlobStore {
                     .build());
             String versionId = stableVersionId(request.versionId(),
                     head.versionId());
-            requirePublicRead(request.bucket(), request.key(), versionId);
+            // "null" pins nothing but still names a version, whose ACL need
+            // not be the current one's.
+            requirePublicRead(request.bucket(), request.key(),
+                    versionId != null ? versionId : request.versionId());
             var pinned = request.toBuilder()
                     .ifMatch(maybeStripETagQuotes(request.ifMatch()))
                     .ifNoneMatch(maybeStripETagQuotes(request.ifNoneMatch()));
@@ -670,7 +673,10 @@ public final class AwsS3SdkBlobStore implements BlobStore {
             HeadObjectResponse head = headObject(request);
             String versionId = stableVersionId(request.versionId(),
                     head.versionId());
-            requirePublicRead(request.bucket(), request.key(), versionId);
+            // "null" pins nothing but still names a version, whose ACL need
+            // not be the current one's.
+            requirePublicRead(request.bucket(), request.key(),
+                    versionId != null ? versionId : request.versionId());
             if (versionId != null) {
                 return head;
             }
