@@ -1437,6 +1437,20 @@ public class S3ProxyHandler {
                 }
             }
 
+            // S3 takes a body in unsigned chunks only from a request whose
+            // signature is in its headers, and refuses one sent to a
+            // presigned URL.  Nothing here decodes one either, so its
+            // framing would be stored as part of the object.
+            if (presignedUrl && authHeader.getHmacAlgorithm() != null &&
+                    (method.equals("PUT") || method.equals("POST")) &&
+                    "STREAMING-UNSIGNED-PAYLOAD-TRAILER".equals(
+                            baseRequest.getHeader(
+                                    AwsHttpHeaders.CONTENT_SHA256))) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                        "A presigned URL does not accept a body in unsigned" +
+                        " chunks.");
+            }
+
             // A presigned URL that signed x-amz-content-sha256 pins the body
             // it may upload, which is the point of signing it: the URL becomes
             // usable for one payload rather than any.  Enforce that as the

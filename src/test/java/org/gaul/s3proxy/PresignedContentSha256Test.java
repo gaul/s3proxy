@@ -162,6 +162,24 @@ public final class PresignedContentSha256Test {
                 "omits headers it declares as signed: x-amz-content-sha256");
     }
 
+    /**
+     * S3 takes a body in unsigned chunks only where the signature is in the
+     * headers.  Sent to a presigned URL it was stored with its framing.
+     */
+    @Test
+    public void testUnsignedChunksAreRefused() throws Exception {
+        String token = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+        HttpResponse<String> response = httpClient.send(
+                HttpRequest.newBuilder(presign(token, UNSIGNED))
+                        .header("x-amz-content-sha256", token)
+                        .PUT(HttpRequest.BodyPublishers.ofString(
+                                "5\r\nhello\r\n0\r\n\r\n"))
+                        .build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("<Code>InvalidRequest</Code>");
+        assertThat(blobStore.blobExists(containerName, BLOB_NAME)).isFalse();
+    }
+
     /** A mismatch quotes what the proxy signed, as S3 does. */
     @Test
     public void testMismatchReportsCanonicalRequest() throws Exception {
