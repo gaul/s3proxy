@@ -19,6 +19,7 @@ package org.gaul.s3proxy.middleware;
 import static java.util.Objects.requireNonNull;
 
 import java.io.ByteArrayInputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -26,8 +27,12 @@ import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.MapMaker;
 import com.google.common.io.ByteSource;
 import com.google.common.primitives.Longs;
 
@@ -56,6 +61,7 @@ import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
@@ -64,6 +70,12 @@ import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 
 final class NullBlobStore extends ForwardingBlobStore {
+    private static final int MAX_PART_NUMBER = 10_000;
+
+    /** One lock per upload ID, kept while something holds or awaits it. */
+    private final ConcurrentMap<String, Lock> partLocks =
+            new MapMaker().weakValues().makeMap();
+
     private NullBlobStore(BlobStore blobStore) {
         super(blobStore);
     }
@@ -189,44 +201,47 @@ final class NullBlobStore extends ForwardingBlobStore {
 
         byte[] array = Longs.toByteArray(length);
 
-        // The object is published by a single-part upload of its own,
-        // holding the logical length, under the conditions the client set.
-        // Its upload stays as it is until then, for a refused completion
-        // leaves it to be retried or aborted.
-        MultipartUpload mpu2 = super.initiateMultipartUpload(mpu.request());
-        CompleteMultipartUploadResponse response;
-        try {
-            var part = super.uploadMultipartPart(mpu2,
-                    UploadPartRequest.builder()
-                            .bucket(mpu2.containerName())
-                            .key(mpu2.blobName())
-                            .uploadId(mpu2.id())
-                            .partNumber(1)
-                            .contentLength((long) array.length)
-                            .build(),
-                    new ByteArrayInputStream(array));
-            response = super.completeMultipartUpload(mpu2,
-                    SdkRequests.completeRequest(mpu2, List.of(
-                            CompletedPart.builder()
-                                    .partNumber(1)
-                                    .eTag(part.eTag())
-                                    .build()))
-                            .toBuilder()
-                            .ifMatch(request.ifMatch())
-                            .ifNoneMatch(request.ifNoneMatch())
-                            .build());
-        } catch (RuntimeException re) {
-            try {
-                var unused = super.abortMultipartUpload(mpu2,
-                        SdkRequests.abortRequest(mpu2));
-            } catch (RuntimeException re2) {
-                re.addSuppressed(re2);
-            }
-            throw re;
+        // The object is assembled from a part of its own, holding the
+        // logical length, in the upload the client created: the store beneath
+        // has kept its metadata and headers, which the carrier here, built
+        // from no more than the id and key, does not know.  The part takes
+        // a number no other has, and a refused completion leaves the
+        // client's as they were, to be completed again or aborted.  Only
+        // an upload that uses every number has its last one written over.
+        int spare = 1;
+        while (sizeByPart.containsKey(spare) && spare < MAX_PART_NUMBER) {
+            ++spare;
         }
+        var part = super.uploadMultipartPart(mpu,
+                UploadPartRequest.builder()
+                        .bucket(mpu.containerName())
+                        .key(mpu.blobName())
+                        .uploadId(mpu.id())
+                        .partNumber(spare)
+                        .contentLength((long) array.length)
+                        .sseCustomerAlgorithm(request.sseCustomerAlgorithm())
+                        .sseCustomerKey(request.sseCustomerKey())
+                        .sseCustomerKeyMD5(request.sseCustomerKeyMD5())
+                        .build(),
+                new ByteArrayInputStream(array));
+        var response = super.completeMultipartUpload(mpu,
+                SdkRequests.completeRequest(mpu, List.of(
+                        CompletedPart.builder()
+                                .partNumber(spare)
+                                .eTag(part.eTag())
+                                .build()))
+                        .toBuilder()
+                        .ifMatch(request.ifMatch())
+                        .ifNoneMatch(request.ifNoneMatch())
+                        .sseCustomerAlgorithm(request.sseCustomerAlgorithm())
+                        .sseCustomerKey(request.sseCustomerKey())
+                        .sseCustomerKeyMD5(request.sseCustomerKeyMD5())
+                        .build());
 
-        // takes the lengths kept beside the parts with it
-        var unused = abortMultipartUpload(mpu, SdkRequests.abortRequest(mpu));
+        for (int partNumber : sizeByPart.keySet()) {
+            super.removeBlob(mpu.containerName(), mpu.id() + "-" +
+                    partNumber);
+        }
         return response;
     }
 
@@ -253,21 +268,41 @@ final class NullBlobStore extends ForwardingBlobStore {
 
         byte[] array = Longs.toByteArray(length);
 
-        // create a single-part object which contains the logical length which
-        // list and complete will read later
-        super.putBlob(PutObjectRequest.builder()
-                        .bucket(mpu.containerName())
-                        .key(mpu.id() + "-" + request.partNumber())
-                        .contentLength((long) array.length)
-                        .build(),
-                new ByteArrayInputStream(array));
+        Lock partLock = partLock(mpu.id());
+        partLock.lock();
+        try {
+            // create a single-part object which contains the logical length
+            // which list and complete will read later
+            super.putBlob(PutObjectRequest.builder()
+                            .bucket(mpu.containerName())
+                            .key(mpu.id() + "-" + request.partNumber())
+                            .contentLength((long) array.length)
+                            .build(),
+                    new ByteArrayInputStream(array));
 
-        return super.uploadMultipartPart(mpu,
-                FlexChecksum.clearOn(request.toBuilder()
-                        .contentLength((long) array.length)
-                        .contentMD5(null))
-                        .build(),
-                new ByteArrayInputStream(array));
+            return super.uploadMultipartPart(mpu,
+                    FlexChecksum.clearOn(request.toBuilder()
+                            .contentLength((long) array.length)
+                            .contentMD5(null))
+                            .build(),
+                    new ByteArrayInputStream(array));
+        } finally {
+            partLock.unlock();
+        }
+    }
+
+    // The hold is this store's own rather than the one of the store beneath,
+    // where the part a completion adds would wait for it for ever: the
+    // frontend completes an upload on another thread than holds its parts.
+    @Override
+    public Closeable holdMultipartParts(String uploadId) {
+        Lock partLock = partLock(uploadId);
+        partLock.lock();
+        return partLock::unlock;
+    }
+
+    private Lock partLock(String uploadId) {
+        return partLocks.computeIfAbsent(uploadId, id -> new ReentrantLock());
     }
 
     // Zeros are not what the client sent, so no checksum it names for a
@@ -288,10 +323,15 @@ final class NullBlobStore extends ForwardingBlobStore {
         var builder = ImmutableList.<Part>builder();
         for (Part part : super.listMultipartUpload(mpu)) {
             // get real blob size from stub blob
-            var blob = requireNonNull(getBlob(mpu.containerName(),
-                    mpu.id() + "-" + part.partNumber()));
-            long length = requireNonNull(blob.response().contentLength());
-            builder.add(part.toBuilder().size(length).build());
+            try (var blob = getBlob(mpu.containerName(),
+                    mpu.id() + "-" + part.partNumber())) {
+                builder.add(part.toBuilder()
+                        .size(blob.response().contentLength()).build());
+            } catch (NoSuchKeyException nske) {
+                // not the client's: the part a refused completion left
+            } catch (IOException ioe) {
+                throw new UncheckedIOException(ioe);
+            }
         }
         return builder.build();
     }

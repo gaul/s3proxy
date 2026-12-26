@@ -27,6 +27,9 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import com.google.common.io.ByteSource;
 import com.google.common.net.MediaType;
@@ -41,6 +44,7 @@ import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
@@ -411,5 +415,74 @@ public final class NullBlobStoreTest {
     private GetObjectRequest getRange(String blobName, String range) {
         return GetObjectRequest.builder()
                 .bucket(containerName).key(blobName).range(range).build();
+    }
+
+    /**
+     * The frontend holds an upload's parts while it completes the upload on
+     * another thread.  A part of the client's waits for that; the one the
+     * completion adds must not.
+     */
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testCompleteMultipartUploadWhileHeld() throws Exception {
+        String blobName = "held";
+        MultipartUpload mpu = nullBlobStore.initiateMultipartUpload(
+                TestUtils.createRequest(containerName, blobName));
+        TestUtils.uploadPart(nullBlobStore, mpu, 1,
+                new ByteArrayInputStream(new byte[10]), 10);
+        var parts = nullBlobStore.listMultipartUpload(mpu);
+        CompletableFuture<Void> replaced;
+        var hold = nullBlobStore.holdMultipartParts(mpu.id());
+        try {
+            replaced = CompletableFuture.runAsync(() ->
+                    TestUtils.uploadPart(nullBlobStore, mpu, 1,
+                            new ByteArrayInputStream(new byte[20]), 20));
+            assertThatThrownBy(() -> replaced.get(200, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+            CompletableFuture.runAsync(() ->
+                    nullBlobStore.completeMultipartUpload(mpu,
+                            TestUtils.completeRequest(mpu, parts))).get();
+        } finally {
+            hold.close();
+        }
+        assertThatThrownBy(replaced::get)
+                .hasCauseInstanceOf(S3Exception.class);
+        assertThat(nullBlobStore.blobMetadata(containerName, blobName)
+                .contentLength()).isEqualTo(10);
+    }
+
+    /**
+     * The frontend completes an upload it knows by no more than its id and
+     * key.  The object was assembled in a second upload made from those, and
+     * lost the metadata and headers the client had created its own with.
+     */
+    @Test
+    public void testCompleteMultipartUploadKeepsMetadata() throws Exception {
+        String blobName = "multipart-metadata";
+        String uploadId = nullBlobStore.initiateMultipartUpload(
+                CreateMultipartUploadRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .contentDisposition("attachment; filename=foo.mp4")
+                        .contentEncoding("compress")
+                        .contentType(MediaType.MP4_AUDIO.toString())
+                        .metadata(Map.of("key", "value"))
+                        .build()).id();
+        MultipartUpload mpu = new MultipartUpload(uploadId,
+                TestUtils.createRequest(containerName, blobName));
+        // numbers with one between them, which is the store's to use
+        for (int partNumber : new int[] {1, 3}) {
+            TestUtils.uploadPart(nullBlobStore, mpu, partNumber,
+                    new ByteArrayInputStream(new byte[10]), 10);
+        }
+        nullBlobStore.completeMultipartUpload(mpu, TestUtils.completeRequest(
+                mpu, nullBlobStore.listMultipartUpload(mpu)));
+
+        var head = nullBlobStore.blobMetadata(containerName, blobName);
+        validateBlobMetadata(head);
+        assertThat(head.contentLength()).isEqualTo(20);
+        assertThat(blobStore.list(containerName).contents())
+                .extracting(S3Object::key).containsExactly(blobName);
+        assertThat(blobStore.listMultipartUploads(containerName)).isEmpty();
     }
 }
