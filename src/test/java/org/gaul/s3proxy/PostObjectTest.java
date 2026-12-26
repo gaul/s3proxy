@@ -248,6 +248,19 @@ public final class PostObjectTest {
         assertThat(body("foo.txt")).isEqualTo("bar");
     }
 
+    /** A form's action may end in a slash, which is not doubled. */
+    @Test
+    public void testLocationOfAFormPostedWithASlash() throws Exception {
+        for (String uri : List.of(bucketUri, bucketUri + "/")) {
+            bucketUri = uri;
+            HttpResponse<String> response = post(
+                    "key", "foo.txt", "success_action_status", "201");
+            assertThat(response.statusCode()).isEqualTo(201);
+            assertThat(response.body()).contains("/" + containerName +
+                    "/foo.txt</Location>");
+        }
+    }
+
     @Test
     public void testSuccessActionStatus200() throws Exception {
         HttpResponse<String> response = post(

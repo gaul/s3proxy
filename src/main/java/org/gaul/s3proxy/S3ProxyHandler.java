@@ -7355,8 +7355,10 @@ public class S3ProxyHandler {
                         writer);
                 xml.writeStartDocument();
                 xml.writeStartElement("PostResponse");
-                writeSimpleElement(xml, "Location",
-                        request.getRequestURL() + "/" +
+                // a form may post to the bucket with a slash or without
+                String bucketUrl = request.getRequestURL().toString();
+                writeSimpleElement(xml, "Location", bucketUrl +
+                        (bucketUrl.endsWith("/") ? "" : "/") +
                         urlEscaper.escape(blobName));
                 writeSimpleElement(xml, "Bucket", containerName);
                 writeSimpleElement(xml, "Key", blobName);
