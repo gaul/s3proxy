@@ -105,6 +105,55 @@ public final class IfRangeTest {
         assertWhole(get("bytes=50-60", "\"0123\""));
     }
 
+    /**
+     * A HEAD answers what a GET would, less the bytes.  It described the
+     * whole object, so that a client sizing a range before it reads it was
+     * told the wrong length, and that one past the end was there.
+     */
+    @Test
+    public void testHeadAnswersAsGetDoes() throws Exception {
+        String eTag = header("ETag");
+        for (String range : List.of("bytes=2-4", "bytes=2-", "bytes=-3",
+                "bytes=-0", "bytes=-50", "bytes=8-50", "bytes=0-9",
+                "bytes=10-", "bytes=5-2", "bytes=0-1,3-4", "bytes=x")) {
+            for (String[] condition : new String[][] {{},
+                {"If-Range", eTag}, {"If-Range", "\"0123\""},
+                {"If-None-Match", eTag}, {"If-Match", "\"0123\""}}) {
+                String as = range + " " + String.join(": ", condition);
+                HttpResponse<String> get = send("GET", range, condition);
+                HttpResponse<String> head = send("HEAD", range, condition);
+                assertThat(head.statusCode()).as(as)
+                        .isEqualTo(get.statusCode());
+                if (get.statusCode() < 300) {
+                    for (String name : List.of("Content-Range",
+                            "Content-Length", "Accept-Ranges", "ETag")) {
+                        assertThat(head.headers().firstValue(name)).as(as)
+                                .isEqualTo(get.headers().firstValue(name));
+                    }
+                }
+            }
+        }
+
+        HttpResponse<String> part = send("HEAD", "bytes=2-4");
+        assertThat(part.statusCode()).isEqualTo(206);
+        assertThat(part.headers().firstValue("Content-Range"))
+                .hasValue("bytes 2-4/10");
+        assertThat(part.headers().firstValue("Content-Length"))
+                .hasValue("3");
+        assertThat(send("HEAD", "bytes=10-").statusCode()).isEqualTo(416);
+    }
+
+    private HttpResponse<String> send(String method, String range,
+            String... condition) throws Exception {
+        var request = HttpRequest.newBuilder(uri).header("Range", range)
+                .method(method, HttpRequest.BodyPublishers.noBody());
+        if (condition.length > 0) {
+            request.headers(condition);
+        }
+        return httpClient.send(request.build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
     private static void assertPart(HttpResponse<String> response) {
         assertThat(response.statusCode()).isEqualTo(206);
         assertThat(response.headers().firstValue("Content-Range"))

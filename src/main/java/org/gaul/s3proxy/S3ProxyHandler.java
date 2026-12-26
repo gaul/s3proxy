@@ -4719,9 +4719,32 @@ public class S3ProxyHandler {
             return;
         }
 
-        response.setStatus(HttpServletResponse.SC_OK);
+        // S3 answers a HEAD of a range as it does a GET of it, less the bytes.
+        SdkRequests.ByteRange served = null;
+        Long size = metadata.contentLength();
+        String range = requestedRange(request);
+        if (range != null && size != null &&
+                (request.getHeader(HttpHeaders.IF_RANGE) == null ||
+                ifRangeHolds(request, metadata.eTag(),
+                        metadata.lastModified()))) {
+            served = requireNonNull(SdkRequests.parseRange(range))
+                    .within(size);
+        }
+        if (served != null) {
+            metadata = metadata.toBuilder()
+                    .contentLength(requireNonNull(served.last()) -
+                            requireNonNull(served.first()) + 1)
+                    .build();
+            response.addHeader(HttpHeaders.CONTENT_RANGE,
+                    served.contentRange(requireNonNull(size)));
+            response.addHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+        }
+
+        response.setStatus(served != null ?
+                HttpServletResponse.SC_PARTIAL_CONTENT :
+                HttpServletResponse.SC_OK);
         addMetadataToResponse(request, response, metadata,
-                /*partialContent=*/ false);
+                /*partialContent=*/ served != null);
         addCorsResponseHeader(request, response);
     }
 
@@ -5882,38 +5905,9 @@ public class S3ProxyHandler {
                     Instant.ofEpochMilli(ifUnmodifiedSince));
         }
 
-        String range = request.getHeader(HttpHeaders.RANGE);
-        boolean ranged = false;
-        if (range != null && range.startsWith("bytes=") &&
-                // ignore multiple ranges
-                range.indexOf(',') == -1 &&
-                // ignore malformed ranges missing the hyphen
-                range.indexOf('-') != -1) {
-            String[] ranges = range.substring("bytes=".length())
-                    .split("-", 2);
-            // A range that is not one -- "bytes=-", "bytes=a-b" -- is
-            // ignored and the whole object served, as RFC 9110 has it and
-            // as an unknown unit or a list of ranges already is.  So is one
-            // that ends before it begins, and one whose first byte is too
-            // long for a long, as measured on S3.  One that begins past the
-            // end of the object is a different matter: 416.
-            boolean wellFormed = isRangeOffset(ranges[0]) &&
-                    isRangeOffset(ranges[1]) &&
-                    !(ranges[0].isEmpty() && ranges[1].isEmpty()) &&
-                    (ranges[0].isEmpty() || ranges[1].isEmpty() ||
-                    compareRangeOffsets(ranges[1], ranges[0]) >= 0) &&
-                    ranges[0].length() <= MAX_RANGE_OFFSET.length();
-            if (wellFormed) {
-                // A last byte or a suffix length too long for a long means
-                // "to the end".
-                if (ranges[1].length() > MAX_RANGE_OFFSET.length()) {
-                    range = "bytes=" + ranges[0] + "-" + MAX_RANGE_OFFSET;
-                }
-                // otherwise pass the validated single range through verbatim
-                getRequest.range(range);
-                ranged = true;
-            }
-        }
+        String range = requestedRange(request);
+        boolean ranged = range != null;
+        getRequest.range(range);
 
         ResponseInputStream<GetObjectResponse> blob =
                 ranged && request.getHeader(HttpHeaders.IF_RANGE) != null ?
@@ -5968,6 +5962,40 @@ public class S3ProxyHandler {
     }
 
     /**
+     * The one range of bytes a read asks for, or null for the whole object,
+     * which a Range that is not one -- "bytes=-", "bytes=a-b" -- is ignored
+     * for, as RFC 9110 has it and as an unknown unit or a list of ranges is.
+     * So is one that ends before it begins, and one whose first byte is too
+     * long for a long, as measured on S3.  One that begins past the end of
+     * the object is a different matter: 416.
+     */
+    @Nullable
+    private static String requestedRange(HttpServletRequest request) {
+        String range = request.getHeader(HttpHeaders.RANGE);
+        if (range == null || !range.startsWith("bytes=") ||
+                // ignore multiple ranges
+                range.indexOf(',') != -1 ||
+                // ignore malformed ranges missing the hyphen
+                range.indexOf('-') == -1) {
+            return null;
+        }
+        String[] ranges = range.substring("bytes=".length()).split("-", 2);
+        boolean wellFormed = isRangeOffset(ranges[0]) &&
+                isRangeOffset(ranges[1]) &&
+                !(ranges[0].isEmpty() && ranges[1].isEmpty()) &&
+                (ranges[0].isEmpty() || ranges[1].isEmpty() ||
+                compareRangeOffsets(ranges[1], ranges[0]) >= 0) &&
+                ranges[0].length() <= MAX_RANGE_OFFSET.length();
+        if (!wellFormed) {
+            return null;
+        }
+        // A last byte or a suffix length too long for a long means "to the
+        // end".  Any other range is passed on verbatim.
+        return ranges[1].length() > MAX_RANGE_OFFSET.length() ?
+                "bytes=" + ranges[0] + "-" + MAX_RANGE_OFFSET : range;
+    }
+
+    /**
      * Reads a range for a caller whose If-Range says which object it has the
      * rest of: any other object is answered whole, since a part of it joined
      * to what the caller holds would be neither.  Each read is judged by
@@ -5981,7 +6009,8 @@ public class S3ProxyHandler {
         AwsServiceException unsatisfiable = null;
         try {
             var blob = blobStore.getBlob(read);
-            if (ifRangeHolds(request, blob.response())) {
+            if (ifRangeHolds(request, blob.response().eTag(),
+                    blob.response().lastModified())) {
                 return blob;
             }
             closeAbandoned(blob);
@@ -5993,7 +6022,8 @@ public class S3ProxyHandler {
             unsatisfiable = ase;
         }
         var whole = blobStore.getBlob(read.toBuilder().range(null).build());
-        if (unsatisfiable != null && ifRangeHolds(request, whole.response())) {
+        if (unsatisfiable != null && ifRangeHolds(request,
+                whole.response().eTag(), whole.response().lastModified())) {
             closeAbandoned(whole);
             throw unsatisfiable;
         }
@@ -6007,18 +6037,16 @@ public class S3ProxyHandler {
      * nor a date names no object.
      */
     private static boolean ifRangeHolds(HttpServletRequest request,
-            GetObjectResponse object) {
+            @Nullable String eTag, @Nullable Instant lastModified) {
         String ifRange = requireNonNull(
                 request.getHeader(HttpHeaders.IF_RANGE)).strip();
         if (ifRange.startsWith("W/")) {
             ifRange = ifRange.substring("W/".length());
         }
         if (ifRange.startsWith("\"")) {
-            String eTag = object.eTag();
             return eTag != null && ifRange.equals(maybeQuoteETag(eTag));
         }
         long date = dateHeaderIfValid(request, HttpHeaders.IF_RANGE);
-        Instant lastModified = object.lastModified();
         return date != -1 && lastModified != null &&
                 httpDateMillis(lastModified) <= date;
     }
