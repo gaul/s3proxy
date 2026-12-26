@@ -4803,6 +4803,11 @@ public class S3ProxyHandler {
      */
     private static void checkBucketAccessControls(HttpServletRequest request,
             BlobStore blobStore, String[] path, boolean anonymous) {
+        // A preflight asks whether the browser may send the request, which is
+        // judged when it does.
+        if (request.getMethod().equals("OPTIONS")) {
+            return;
+        }
         String parameter = null;
         for (String candidate : BUCKET_ACCESS_CONTROL_PARAMETERS) {
             if (request.getParameter(candidate) != null) {
@@ -5026,7 +5031,8 @@ public class S3ProxyHandler {
     private static void checkTagging(HttpServletRequest request,
             BlobStore blobStore, boolean anonymous) {
         String method = request.getMethod();
-        if (method.equals("GET") || method.equals("HEAD")) {
+        if (method.equals("GET") || method.equals("HEAD") ||
+                method.equals("OPTIONS")) {
             return;
         }
         if (request.getParameter("tagging") == null &&
@@ -5059,6 +5065,11 @@ public class S3ProxyHandler {
      */
     private static void checkObjectLock(HttpServletRequest request,
             BlobStore blobStore, String[] path, boolean anonymous) {
+        // A preflight asks whether the browser may send the request, which is
+        // judged when it does.
+        if (request.getMethod().equals("OPTIONS")) {
+            return;
+        }
         String parameter = null;
         for (String candidate : OBJECT_LOCK_PARAMETERS) {
             if (request.getParameter(candidate) != null) {

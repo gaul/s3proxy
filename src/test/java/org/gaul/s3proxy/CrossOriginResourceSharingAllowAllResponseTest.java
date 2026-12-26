@@ -184,6 +184,30 @@ public final class CrossOriginResourceSharingAllowAllResponseTest {
                 .isEqualTo("*");
     }
 
+    /**
+     * A browser sends its preflight without credentials to the very URL it
+     * means to use, and S3 answers it whatever subresource that names.
+     */
+    @Test
+    public void testCorsPreflightOfASubresource() throws Exception {
+        for (String path : new String[] {"/test?tagging", "/test?retention",
+            "/test?legal-hold", "?object-lock", "?ownershipControls",
+            "?publicAccessBlock", "?tagging"}) {
+            var request = new HttpOptions(s3EndpointUri + "/" +
+                    containerName + path);
+            request.setHeader(HttpHeaders.ORIGIN, "https://example.com");
+            request.setHeader(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD,
+                    "PUT");
+            try (var response = httpClient.execute(request)) {
+                assertThat(response.getStatusLine().getStatusCode())
+                        .as(path).isEqualTo(HttpStatus.SC_OK);
+                assertThat(response.containsHeader(
+                        HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN))
+                        .as(path).isTrue();
+            }
+        }
+    }
+
     @Test
     public void testCorsActual() throws Exception {
         var request = new HttpGet(presignedGET);
