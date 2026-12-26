@@ -38,6 +38,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import com.google.api.gax.paging.Page;
@@ -690,7 +691,18 @@ public final class GCloudBlobStore implements BlobStore {
                         S3Exceptions.bucketAlreadyOwnedByYou(container) :
                         S3Exceptions.bucketAlreadyExists(container);
             }
-            throw se;
+            // GCS names buckets more narrowly than S3 does: one with a dot
+            // has to be a domain name, for one.  It refuses a name with the
+            // same 400 "invalid" as anything else, so only the message says
+            // that the name is at fault.
+            String message = Strings.nullToEmpty(se.getMessage())
+                    .toLowerCase(Locale.ROOT);
+            if (se.getCode() == 400 && (message.contains("bucket name") ||
+                    message.contains("bucket contains a '.'"))) {
+                throw S3Exceptions.withCode(400, "InvalidBucketName",
+                        "The specified bucket is not valid.", se);
+            }
+            throw translate(se, container, /*key=*/ null);
         }
     }
 

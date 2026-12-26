@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.stream.Collectors;
@@ -39,6 +40,7 @@ import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.services.s3.model.BucketAlreadyExistsException;
 import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 /**
  * Bucket names are one namespace for all of Google Cloud Storage, and
@@ -49,6 +51,9 @@ import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException
 public final class GCloudCreateBucketTest {
     private final Set<String> ownBuckets = new ConcurrentSkipListSet<>();
     private volatile boolean mayList = true;
+    /** The status and message that answer buckets.insert. */
+    private volatile int refusal = 409;
+    private volatile String refusalMessage = "conflict";
 
     private HttpServer server;
 
@@ -105,6 +110,54 @@ public final class GCloudCreateBucketTest {
         }
     }
 
+    /** The messages are those GCS gives. */
+    @Test
+    public void testCreateBucketNameRefused() {
+        refusal = 400;
+        for (String message : List.of(
+                "Bucket names must be at least 3 characters in length, got" +
+                        " 2: 'ab'",
+                "Invalid bucket name: 'reports_'",
+                "The specified bucket contains a '.' but is not" +
+                        " syntactically valid.",
+                "Use of this bucket name is restricted: 'google'")) {
+            refusalMessage = message;
+            assertCreateRefused(400, "InvalidBucketName");
+        }
+    }
+
+    @Test
+    public void testCreateBucketRefusedOtherwise() {
+        refusal = 400;
+        refusalMessage = "Invalid argument.";
+        assertCreateRefused(400, "InvalidRequest");
+
+        // as for a name in a domain that the account has not verified
+        refusal = 403;
+        refusalMessage = "You must verify site or domain ownership";
+        try (BlobStore blobStore = store()) {
+            assertThatThrownBy(() -> blobStore.createContainer("reports"))
+                    .isInstanceOfSatisfying(S3Exception.class,
+                            e -> assertThat(e.statusCode()).isEqualTo(403));
+        }
+
+        // GCS lets a project create a bucket about every two seconds
+        refusal = 429;
+        refusalMessage = "The project exceeded the rate limit";
+        assertCreateRefused(503, "SlowDown");
+    }
+
+    private void assertCreateRefused(int status, String errorCode) {
+        try (BlobStore blobStore = store()) {
+            assertThatThrownBy(() -> blobStore.createContainer("reports"))
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(status);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo(errorCode);
+                    });
+        }
+    }
+
     private BlobStore store() {
         return new GCloudBlobStore(Suppliers.ofInstance(
                 new Credentials("project", /*credential=*/ "")),
@@ -122,8 +175,8 @@ public final class GCloudCreateBucketTest {
             status = 404;
             response = error(status, "Not Found");
         } else if (exchange.getRequestMethod().equals("POST")) {
-            status = 409;
-            response = error(status, "conflict");
+            status = refusal;
+            response = error(status, refusalMessage);
         } else if (!mayList) {
             status = 403;
             response = error(status, "forbidden");
