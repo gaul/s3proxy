@@ -72,9 +72,13 @@ import org.slf4j.LoggerFactory;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
@@ -2102,6 +2106,49 @@ public final class EncryptedBlobStoreTest {
             assertThat(stated.get(0) == null).isEqualTo(!states);
             assertThat(encrypted.blobMetadata(containerName, blobName)
                 .contentLength()).isEqualTo(size);
+        }
+    }
+
+    /**
+     * A store that keeps checksums itself, as S3 does, refuses a part that
+     * comes without the one its upload was created with.  The parts it is
+     * handed carry none, so it must not be told of the algorithm; a store
+     * that only records it still is.
+     */
+    @Test
+    public void testChecksumAlgorithmIsKeptFromAStoreThatJudgesIt()
+            throws Exception {
+        for (boolean judges : new boolean[] {false, true}) {
+            var created = new ArrayList<CreateMultipartUploadRequest>();
+            BlobStore recording = new ForwardingBlobStore(blobStore) {
+                @Override
+                public MultipartUpload initiateMultipartUpload(
+                        CreateMultipartUploadRequest request) {
+                    created.add(request);
+                    return super.initiateMultipartUpload(request);
+                }
+
+                @Override
+                public boolean judgesCompletionChecksum() {
+                    return judges;
+                }
+            };
+            BlobStore encrypted = EncryptedBlobStore.newEncryptedBlobStore(
+                recording, encryptionProperties);
+            String blobName = TestUtils.createRandomBlobName();
+            MultipartUpload mpu = encrypted.initiateMultipartUpload(
+                TestUtils.createRequest(containerName, blobName).toBuilder()
+                    .checksumAlgorithm(ChecksumAlgorithm.SHA256)
+                    .checksumType(ChecksumType.COMPOSITE)
+                    .build());
+            encrypted.abortMultipartUpload(mpu,
+                AbortMultipartUploadRequest.builder().build());
+
+            assertThat(created).hasSize(1);
+            assertThat(created.get(0).checksumAlgorithm()).isEqualTo(
+                judges ? null : ChecksumAlgorithm.SHA256);
+            assertThat(created.get(0).checksumType()).isEqualTo(
+                judges ? null : ChecksumType.COMPOSITE);
         }
     }
 

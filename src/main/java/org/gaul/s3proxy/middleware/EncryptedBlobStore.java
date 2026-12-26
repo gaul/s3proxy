@@ -1197,11 +1197,20 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         checkNoCustomerKey(request.sseCustomerAlgorithm(),
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
         String key = request.key();
+        var stored = request.toBuilder()
+            .key(blobNameWithSuffix(key))
+            .metadata(withoutReservedMetadata(request.metadata()));
+        if (delegate().judgesCompletionChecksum()) {
+            // Such a store holds each part to the algorithm the upload names,
+            // and uploadMultipartPart drops the checksums a client sends, as
+            // they describe the plaintext: S3 refuses every part of a
+            // composite upload that comes without one.  Other stores only
+            // record the algorithm, for the frontend to compute with.
+            stored.checksumAlgorithm((String) null)
+                .checksumType((String) null);
+        }
         MultipartUpload created = delegate().initiateMultipartUpload(
-            request.toBuilder()
-                .key(blobNameWithSuffix(key))
-                .metadata(withoutReservedMetadata(request.metadata()))
-                .build());
+            stored.build());
         // Answer under the key the caller named rather than the one the parts
         // are stored beneath, the way listMultipartUploads does.  A caller
         // hands this upload straight back to uploadMultipartPart, complete
