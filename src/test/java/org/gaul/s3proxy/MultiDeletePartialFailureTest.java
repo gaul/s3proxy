@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.List;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
@@ -53,6 +54,7 @@ public final class MultiDeletePartialFailureTest {
     /** Refuses one key the way a backend nobody anticipated might. */
     private static final class RefuseOneKey extends ForwardingBlobStore {
         private final String refusedKey;
+        private final List<DeleteObjectRequest> requests = new ArrayList<>();
 
         RefuseOneKey(BlobStore blobStore, String refusedKey) {
             super(blobStore);
@@ -65,7 +67,13 @@ public final class MultiDeletePartialFailureTest {
         }
 
         @Override
+        public boolean supportsObjectLock() {
+            return true;
+        }
+
+        @Override
         public DeleteObjectResponse removeBlob(DeleteObjectRequest request) {
+            requests.add(request);
             if (request.key().equals(refusedKey)) {
                 throw S3Exceptions.invalidArgument(
                         "Invalid version id specified");
@@ -82,7 +90,7 @@ public final class MultiDeletePartialFailureTest {
     }
 
     private S3Proxy s3Proxy;
-    private BlobStore blobStore;
+    private RefuseOneKey blobStore;
     private S3Client client;
     private String containerName;
 
@@ -149,6 +157,35 @@ public final class MultiDeletePartialFailureTest {
         assertThat(error.key()).isEqualTo("refused");
         assertThat(error.code()).isEqualTo("InvalidArgument");
         assertThat(error.message()).isEqualTo("Invalid version id specified");
+    }
+
+    /**
+     * A condition has the keys deleted one by one, and the bypass the
+     * request asks for goes with each: dropped, it left every version under
+     * a GOVERNANCE retention refused.
+     */
+    @Test
+    public void testBypassGoesWithEachKeyOfAConditionalRequest() {
+        String eTag = client.putObject(
+                b -> b.bucket(containerName).key("first"),
+                RequestBody.fromString("content")).eTag();
+
+        for (Boolean bypass : new Boolean[] {true, null}) {
+            blobStore.requests.clear();
+            client.deleteObjects(b -> b.bucket(containerName)
+                    .bypassGovernanceRetention(bypass)
+                    .delete(d -> d.objects(
+                            ObjectIdentifier.builder().key("first")
+                                    .eTag(eTag).build(),
+                            ObjectIdentifier.builder().key("last").build())));
+
+            assertThat(blobStore.requests)
+                    .extracting(DeleteObjectRequest::key)
+                    .containsExactly("first", "last");
+            assertThat(blobStore.requests)
+                    .extracting(DeleteObjectRequest::bypassGovernanceRetention)
+                    .containsExactly(bypass, bypass);
+        }
     }
 
     /**

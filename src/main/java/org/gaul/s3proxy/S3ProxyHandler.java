@@ -4523,6 +4523,8 @@ public class S3ProxyHandler {
                                     .ifMatchSize(s3Object.parsedSize())
                                     .ifMatchLastModifiedTime(
                                             s3Object.parsedLastModifiedTime())
+                                    .bypassGovernanceRetention(
+                                            parseBypassGovernance(request))
                                     .build());
                     var builder = DeletedObject.builder()
                             .key(key)
@@ -6421,17 +6423,8 @@ public class S3ProxyHandler {
                     ifMatch);
         }
 
-        ObjectCannedACL access;
-        String cannedAcl = request.getHeader(AwsHttpHeaders.ACL);
-        if (cannedAcl == null || cannedAcl.equalsIgnoreCase("private")) {
-            access = ObjectCannedACL.PRIVATE;
-        } else if (cannedAcl.equalsIgnoreCase("public-read")) {
-            access = ObjectCannedACL.PUBLIC_READ;
-        } else if (CANNED_ACLS.contains(cannedAcl)) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
-        } else {
-            throw invalidCannedAcl(cannedAcl);
-        }
+        ObjectCannedACL access = parseObjectAcl(
+                request.getHeader(AwsHttpHeaders.ACL));
 
         var putRequest = PutObjectRequest.builder()
                 .bucket(containerName)
@@ -6450,16 +6443,8 @@ public class S3ProxyHandler {
                 .objectLockLegalHoldStatus(request.getHeader(
                         AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD));
 
-        String storageClass = request.getHeader(AwsHttpHeaders.STORAGE_CLASS);
-        if (storageClass == null || storageClass.equalsIgnoreCase("STANDARD")) {
-            // defaults to STANDARD
-        } else {
-            try {
-                putRequest.storageClass(StorageClass.valueOf(storageClass));
-            } catch (IllegalArgumentException iae) {
-                throw new S3ProxyException(S3ErrorCode.INVALID_STORAGE_CLASS, iae);
-            }
-        }
+        putRequest.storageClass(parseStorageClass(
+                request.getHeader(AwsHttpHeaders.STORAGE_CLASS)));
 
         // Rides verbatim: the backend performs the encryption and judges
         // the values, and its answer rides back on the response below.
@@ -6883,6 +6868,13 @@ public class S3ProxyHandler {
         // policy is answered as S3 answers it: the upload proceeds only when
         // the bucket grants AllUsers WRITE, and is refused otherwise.
         if (policy == null && signature == null && identity == null) {
+            // As for an anonymous PUT: leave to add an object is not leave
+            // to publish it.
+            String acl = fields.get("acl");
+            if (!Strings.isNullOrEmpty(acl) &&
+                    !acl.equalsIgnoreCase("private")) {
+                throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+            }
             checkPublicWriteAccess(anonymousBlobStore, containerName);
             finishPostBlob(request, response, anonymousBlobStore,
                     containerName, blobName, contentType, fields, payload,
@@ -7060,6 +7052,33 @@ public class S3ProxyHandler {
                         "ArgumentValue", cannedAcl));
     }
 
+    /** The access an object is written with, by its canned ACL if any. */
+    private static ObjectCannedACL parseObjectAcl(@Nullable String cannedAcl) {
+        if (cannedAcl == null || cannedAcl.equalsIgnoreCase("private")) {
+            return ObjectCannedACL.PRIVATE;
+        } else if (cannedAcl.equalsIgnoreCase("public-read")) {
+            return ObjectCannedACL.PUBLIC_READ;
+        } else if (CANNED_ACLS.contains(cannedAcl)) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+        } else {
+            throw invalidCannedAcl(cannedAcl);
+        }
+    }
+
+    /** The storage class an object is written with, or null for STANDARD. */
+    @Nullable
+    private static StorageClass parseStorageClass(
+            @Nullable String storageClass) {
+        if (storageClass == null || storageClass.equalsIgnoreCase("STANDARD")) {
+            return null;
+        }
+        try {
+            return StorageClass.valueOf(storageClass);
+        } catch (IllegalArgumentException iae) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_STORAGE_CLASS, iae);
+        }
+    }
+
     /**
      * Store what a form POST uploaded and answer it the way the form asked to
      * be answered.  Shared by the authenticated path and the anonymous one,
@@ -7126,6 +7145,14 @@ public class S3ProxyHandler {
                 putRequest.expires(Instant.ofEpochMilli(expiresMillis));
             }
         }
+        // The canned ACL goes by its own name in a form, where S3 ignores an
+        // x-amz-acl field and takes an empty acl for none.
+        if (parseObjectAcl(Strings.emptyToNull(fields.get("acl"))) ==
+                ObjectCannedACL.PUBLIC_READ) {
+            putRequest.acl(ObjectCannedACL.PUBLIC_READ);
+        }
+        putRequest.storageClass(parseStorageClass(
+                fields.get(AwsHttpHeaders.STORAGE_CLASS)));
         // The form's encryption fields ride the way the header family does
         // on a PUT: the backend performs the encryption and judges the
         // values.  A store that cannot encrypt refuses them here the way

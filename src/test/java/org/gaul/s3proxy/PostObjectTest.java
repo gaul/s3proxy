@@ -44,6 +44,7 @@ import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
+import software.amazon.awssdk.services.s3.model.StorageClass;
 
 /**
  * A browser cannot set headers on a form submission, so everything a PUT says
@@ -170,6 +171,69 @@ public final class PostObjectTest {
                 HttpResponse.BodyHandlers.ofString());
         assertThat(response.statusCode()).isEqualTo(400);
         assertThat(response.body()).contains("KeyTooLongError");
+    }
+
+    /** The ACL and storage class a form names are the object's, as a PUT's. */
+    @Test
+    public void testAclAndStorageClassFields() throws Exception {
+        assertThat(post("key", "public", "acl", "public-read",
+                "x-amz-storage-class", "STANDARD_IA").statusCode())
+                .isEqualTo(204);
+        assertThat(blobStore.getBlobAccess(containerName, "public"))
+                .isEqualTo(ObjectCannedACL.PUBLIC_READ);
+        assertThat(blobStore.blobMetadata(containerName, "public")
+                .storageClass()).isEqualTo(StorageClass.STANDARD_IA);
+
+        // as S3 takes them: an empty acl is none, and x-amz-acl no field
+        assertThat(post("key", "private", "acl", "", "x-amz-acl",
+                "public-read").statusCode()).isEqualTo(204);
+        assertThat(blobStore.getBlobAccess(containerName, "private"))
+                .isEqualTo(ObjectCannedACL.PRIVATE);
+    }
+
+    @Test
+    public void testUnusableAclAndStorageClassFieldsAreRefused()
+            throws Exception {
+        HttpResponse<String> response = post("key", "foo.txt",
+                "acl", "bogus");
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body())
+                .contains("<Code>InvalidArgument</Code>")
+                .contains("<ArgumentName>x-amz-acl</ArgumentName>");
+        assertThat(post("key", "foo.txt", "acl", "authenticated-read")
+                .statusCode()).isEqualTo(501);
+        for (String storageClass : List.of("BOGUS", "")) {
+            response = post("key", "foo.txt",
+                    "x-amz-storage-class", storageClass);
+            assertThat(response.statusCode()).isEqualTo(400);
+            assertThat(response.body()).contains(
+                    "<Code>InvalidStorageClass</Code>");
+        }
+        assertThat(blobStore.blobExists(containerName, "foo.txt")).isFalse();
+    }
+
+    /** A policy that does not mention the ACL does not let one be chosen. */
+    @Test
+    public void testAclNotNamedByThePolicyIsRefused() throws Exception {
+        String policy = policy("{\"bucket\": \"" + containerName + "\"}," +
+                "{\"key\": \"foo.txt\"}");
+        HttpResponse<String> response = post("key", "foo.txt",
+                "acl", "public-read", "AWSAccessKeyId", IDENTITY,
+                "policy", policy, "signature", sign(policy));
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(blobStore.blobExists(containerName, "foo.txt")).isFalse();
+    }
+
+    /** Anyone may add an object to such a bucket, but not publish it. */
+    @Test
+    public void testUnsignedPostMayNotPublish() throws Exception {
+        blobStore.setContainerAccess(containerName,
+                BucketCannedACL.PUBLIC_READ_WRITE);
+        assertThat(postUnsigned("key", "foo.txt", "acl", "public-read")
+                .statusCode()).isEqualTo(403);
+        assertThat(blobStore.blobExists(containerName, "foo.txt")).isFalse();
+        assertThat(postUnsigned("key", "foo.txt", "acl", "private")
+                .statusCode()).isEqualTo(204);
     }
 
     /** The browser has nowhere to show a body, so the form picks a status. */
