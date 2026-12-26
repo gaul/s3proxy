@@ -374,4 +374,42 @@ public final class NullBlobStoreTest {
         assertThat(metadata.metadata())
                 .isEqualTo(Map.of("key", "value"));
     }
+
+    /**
+     * A read of a range says which it is, without which the frontend answers
+     * 200 for a part as though it were the whole.
+     */
+    @Test
+    public void testGetBlobRangeIsReported() throws Exception {
+        String blobName = createRandomBlobName();
+        nullBlobStore.putBlob(PutObjectRequest.builder()
+                .bucket(containerName).key(blobName).build(),
+                new ByteArrayInputStream(new byte[10]));
+        for (var entry : Map.of("bytes=2-4", "bytes 2-4/10",
+                "bytes=2-", "bytes 2-9/10", "bytes=-3", "bytes 7-9/10",
+                "bytes=8-50", "bytes 8-9/10",
+                "bytes=-50", "bytes 0-9/10").entrySet()) {
+            try (var blob = nullBlobStore.getBlob(getRange(blobName,
+                    entry.getKey()))) {
+                assertThat(blob.response().contentRange())
+                        .isEqualTo(entry.getValue());
+                assertThat(blob.readAllBytes()).hasSize(
+                        blob.response().contentLength().intValue());
+            }
+        }
+        for (String range : List.of("bytes=10-", "bytes=50-60", "bytes=-0")) {
+            assertThatThrownBy(() -> nullBlobStore.getBlob(getRange(blobName,
+                    range))).as(range).isInstanceOfSatisfying(
+                            S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(416));
+        }
+        try (var blob = nullBlobStore.getBlob(containerName, blobName)) {
+            assertThat(blob.response().contentRange()).isNull();
+        }
+    }
+
+    private GetObjectRequest getRange(String blobName, String range) {
+        return GetObjectRequest.builder()
+                .bucket(containerName).key(blobName).range(range).build();
+    }
 }

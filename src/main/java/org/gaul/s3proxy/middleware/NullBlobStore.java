@@ -121,22 +121,10 @@ final class NullBlobStore extends ForwardingBlobStore {
         }
 
         long fullLength = Longs.fromByteArray(array);
-        long length = fullLength;
-        if (range != null) {
-            if (range.first() == null) {
-                // bytes=-N: last N bytes
-                length = Math.min(requireNonNull(range.last()),
-                        fullLength);
-            } else if (range.last() == null) {
-                // bytes=A-: from offset to end
-                length = Math.max(0, fullLength - range.first());
-            } else {
-                // bytes=A-B
-                length = Math.max(0,
-                        Math.min(range.last() + 1, fullLength) -
-                                range.first());
-            }
-        }
+        var served = range == null ? null : range.within(fullLength);
+        long length = served == null ? fullLength :
+                requireNonNull(served.last()) -
+                requireNonNull(served.first()) + 1;
 
         try {
             // the zeros are not what any stored checksum describes: the
@@ -145,6 +133,8 @@ final class NullBlobStore extends ForwardingBlobStore {
             return SdkResponses.getResponse(
                     FlexChecksum.withoutChecksums(blob.response())
                             .contentLength(length)
+                            .contentRange(served == null ? null :
+                                    served.contentRange(fullLength))
                             .build(),
                     new NullByteSource().slice(0, length).openStream());
         } catch (IOException ioe) {

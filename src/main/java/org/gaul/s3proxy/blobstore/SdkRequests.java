@@ -16,6 +16,8 @@
 
 package org.gaul.s3proxy.blobstore;
 
+import static java.util.Objects.requireNonNull;
+
 import java.util.Base64;
 import java.util.List;
 
@@ -90,6 +92,31 @@ public final class SdkRequests {
          */
         public boolean wholeOfEmpty(long size) {
             return size == 0 && first == null && last != null && last > 0;
+        }
+
+        /**
+         * The first and last byte this range names of an object of
+         * {@code size} bytes, or null where it names the whole of an empty
+         * one.  Throws the 416 InvalidRange shape where it names none.
+         */
+        @Nullable
+        public ByteRange within(long size) {
+            if (wholeOfEmpty(size)) {
+                return null;
+            }
+            long from = first != null ? first :
+                    Math.max(0, size - requireNonNull(last));
+            long to = first == null || last == null ? size - 1 :
+                    Math.min(last, size - 1);
+            if (from > to) {
+                throw S3Exceptions.fromStatusCode(416);
+            }
+            return new ByteRange(from, to);
+        }
+
+        /** The Content-Range of a range {@link #within} answered. */
+        public String contentRange(long size) {
+            return "bytes " + first + "-" + last + "/" + size;
         }
     }
 
