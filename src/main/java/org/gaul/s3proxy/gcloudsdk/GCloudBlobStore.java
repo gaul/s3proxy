@@ -1934,6 +1934,13 @@ public final class GCloudBlobStore implements BlobStore {
                     reportedVersionId(fromContainer, sourceBlob,
                             request.sourceVersionId()));
         } catch (StorageException se) {
+            // GCS says only that something is missing.  The source was there
+            // a moment ago, so the destination's bucket is the likelier.
+            if (se.getCode() == 404 &&
+                    storage.get(request.destinationBucket()) == null) {
+                throw S3Exceptions.noSuchBucket(request.destinationBucket(),
+                        "while copying", se);
+            }
             throw translate(se, fromContainer, fromName);
         }
     }
