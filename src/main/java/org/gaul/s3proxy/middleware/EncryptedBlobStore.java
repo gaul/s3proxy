@@ -867,6 +867,40 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         }
     }
 
+    /**
+     * Judges a write's If-Match against an object written before encryption
+     * was turned on, which rests under the key itself, where the store below
+     * finds nothing under the suffixed name the write goes to and answers
+     * that there is no such key.
+     *
+     * @return whether such an object met the condition.  The write is then
+     *     to go under If-None-Match "*" instead, so that it is refused if
+     *     another write has replaced the object by the time it lands.
+     */
+    private boolean unencryptedBlobMeetsIfMatch(String container, String name,
+            @Nullable String ifMatch) {
+        if (ifMatch == null) {
+            return false;
+        }
+        String stored = blobNameWithSuffix(container, name);
+        if (isEncrypted(stored)) {
+            // the name the write goes to, which the store below judges
+            return false;
+        }
+        HeadObjectResponse head = delegate().blobMetadataIfPresent(container,
+                stored);
+        if (head == null) {
+            return false;
+        }
+        String eTag = head.eTag();
+        CharMatcher quote = CharMatcher.is('"');
+        if (!ifMatch.equals("*") && (eTag == null ||
+                !quote.trimFrom(ifMatch).equals(quote.trimFrom(eTag)))) {
+            throw S3Exceptions.preconditionFailed(/*cause=*/ null);
+        }
+        return true;
+    }
+
     @Override
     public PutObjectResponse putBlob(PutObjectRequest request,
         InputStream payload) {
@@ -874,6 +908,11 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                 request.sseCustomerKey(), request.sseCustomerKeyMD5());
         checkIfNoneMatch(request.bucket(), request.key(),
                 request.ifNoneMatch());
+        if (unencryptedBlobMeetsIfMatch(request.bucket(), request.key(),
+                request.ifMatch())) {
+            request = request.toBuilder().ifMatch(null).ifNoneMatch("*")
+                    .build();
+        }
         long contentLength = requireNonNull(request.contentLength());
         InputStream encrypted;
         try {
@@ -929,6 +968,11 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                 delegate().blobExists(request.sourceBucket(), blobName)) {
             checkIfNoneMatch(request.destinationBucket(),
                     request.destinationKey(), request.ifNoneMatch());
+            if (unencryptedBlobMeetsIfMatch(request.destinationBucket(),
+                    request.destinationKey(), request.ifMatch())) {
+                request = request.toBuilder().ifMatch(null).ifNoneMatch("*")
+                        .build();
+            }
             String destinationKey = request.destinationKey();
             CopyObjectResponse response = delegate().copyBlob(
                     request.toBuilder()
@@ -1336,6 +1380,11 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
 
         String key = request.key();
         checkIfNoneMatch(request.bucket(), key, request.ifNoneMatch());
+        if (unencryptedBlobMeetsIfMatch(request.bucket(), key,
+                request.ifMatch())) {
+            request = request.toBuilder().ifMatch(null).ifNoneMatch("*")
+                    .build();
+        }
         // The client's size is the plaintext's, and a store beneath that
         // judges it does so by what it holds: a padding more for each part.
         Long objectSize = request.mpuObjectSize();

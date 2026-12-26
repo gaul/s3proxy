@@ -970,6 +970,150 @@ public final class EncryptedBlobStoreTest {
     }
 
     /**
+     * If-Match is about the key as well: a write conditioned on an object
+     * written before encryption was turned on replaces it when the ETag is
+     * the one the key answers, and is refused as unmet when it is not.  It
+     * was answered 404, the suffixed name holding nothing.
+     */
+    @Test
+    public void testIfMatchSeesBlobNotEncrypted() throws Exception {
+        // judges no If-Match, and the frontend refuses one for it
+        assumeTrue(!provider.equals("openstack-swift"));
+
+        byte[] content = filler(0, LAST_PART_SIZE);
+        byte[] replacement = filler(1, LAST_PART_SIZE);
+        String sourceName = TestUtils.createRandomBlobName();
+        encryptedBlobStore.putBlob(
+            makeRequest(containerName, sourceName, replacement.length),
+            new ByteArrayInputStream(replacement));
+        String plainSourceName = TestUtils.createRandomBlobName();
+        blobStore.putBlob(
+            makeRequest(containerName, plainSourceName, replacement.length),
+            new ByteArrayInputStream(replacement));
+
+        for (String write : List.of("put", "copy", "copy-plaintext",
+                "complete")) {
+            String blobName = TestUtils.createRandomBlobName();
+            blobStore.putBlob(
+                makeRequest(containerName, blobName, content.length),
+                new ByteArrayInputStream(content));
+            String eTag = encryptedBlobStore.blobMetadata(containerName,
+                blobName).eTag();
+            // Azurite takes the parts of an upload for an object that an
+            // If-None-Match is to spare, so only "complete" uploads one.
+            MultipartUpload mpu = encryptedBlobStore.initiateMultipartUpload(
+                TestUtils.createRequest(containerName, blobName));
+            if (write.equals("complete")) {
+                TestUtils.uploadPart(encryptedBlobStore, mpu, 1,
+                    new ByteArrayInputStream(replacement),
+                    replacement.length);
+            }
+            var parts = encryptedBlobStore.listMultipartUpload(mpu);
+
+            java.util.function.Consumer<String> writer = ifMatch -> {
+                switch (write) {
+                case "put" -> encryptedBlobStore.putBlob(
+                    makeRequest(containerName, blobName, replacement.length)
+                        .toBuilder().ifMatch(ifMatch).build(),
+                    new ByteArrayInputStream(replacement));
+                case "complete" -> encryptedBlobStore.completeMultipartUpload(
+                    mpu, TestUtils.completeRequest(mpu, parts).toBuilder()
+                        .ifMatch(ifMatch).build());
+                default -> encryptedBlobStore.copyBlob(
+                    CopyObjectRequest.builder()
+                        .sourceBucket(containerName)
+                        .sourceKey(write.equals("copy") ? sourceName :
+                                plainSourceName)
+                        .destinationBucket(containerName)
+                        .destinationKey(blobName)
+                        .ifMatch(ifMatch)
+                        .build());
+                }
+            };
+
+            assertThatThrownBy(() -> writer.accept(
+                    "\"0123456789abcdef0123456789abcdef\""))
+                .as(write)
+                .isInstanceOfSatisfying(AwsServiceException.class,
+                    e -> assertThat(e.statusCode()).isEqualTo(412));
+            try (var is = encryptedBlobStore.getBlob(containerName,
+                    blobName)) {
+                assertThat(is.readAllBytes()).as(write).isEqualTo(content);
+            }
+
+            writer.accept(eTag);
+            try (var is = encryptedBlobStore.getBlob(containerName,
+                    blobName)) {
+                assertThat(is.readAllBytes()).as(write)
+                    .isEqualTo(replacement);
+            }
+            assertThat(blobStore.blobExists(containerName, blobName))
+                .as(write).isFalse();
+
+            // replaced, the ETag is no longer the key's
+            assertThatThrownBy(() -> encryptedBlobStore.putBlob(
+                    makeRequest(containerName, blobName, content.length)
+                        .toBuilder().ifMatch(eTag).build(),
+                    new ByteArrayInputStream(content)))
+                .as(write)
+                .isInstanceOfSatisfying(AwsServiceException.class,
+                    e -> assertThat(e.statusCode()).isEqualTo(412));
+
+            if (!write.equals("complete")) {
+                encryptedBlobStore.abortMultipartUpload(mpu,
+                    SdkRequests.abortRequest(mpu));
+            }
+        }
+
+        // a key with no object under either name is absent
+        assertThatThrownBy(() -> encryptedBlobStore.putBlob(
+                makeRequest(containerName, TestUtils.createRandomBlobName(),
+                    content.length).toBuilder()
+                    .ifMatch("\"0123456789abcdef0123456789abcdef\"").build(),
+                new ByteArrayInputStream(content)))
+            .isInstanceOfSatisfying(AwsServiceException.class,
+                e -> assertThat(e.statusCode()).isEqualTo(404));
+    }
+
+    /**
+     * A write that lands between the judging of an If-Match and the write it
+     * let through has replaced the object the condition was about.
+     */
+    @Test
+    public void testIfMatchLosesToAWriteInBetween() throws Exception {
+        String blobName = TestUtils.createRandomBlobName();
+        byte[] content = filler(0, LAST_PART_SIZE);
+        byte[] winner = filler(1, LAST_PART_SIZE);
+        blobStore.putBlob(
+            makeRequest(containerName, blobName, content.length),
+            new ByteArrayInputStream(content));
+        String eTag = encryptedBlobStore.blobMetadata(containerName,
+            blobName).eTag();
+        BlobStore racing = new ForwardingBlobStore(blobStore) {
+            @Override
+            public PutObjectResponse putBlob(PutObjectRequest request,
+                InputStream payload) {
+
+                encryptedBlobStore.putBlob(
+                    makeRequest(containerName, blobName, winner.length),
+                    new ByteArrayInputStream(winner));
+                return super.putBlob(request, payload);
+            }
+        };
+
+        assertThatThrownBy(() -> EncryptedBlobStore.newEncryptedBlobStore(
+                racing, encryptionProperties).putBlob(
+                    makeRequest(containerName, blobName, content.length)
+                        .toBuilder().ifMatch(eTag).build(),
+                    new ByteArrayInputStream(content)))
+            .isInstanceOfSatisfying(AwsServiceException.class,
+                e -> assertThat(e.statusCode()).isEqualTo(412));
+        try (var is = encryptedBlobStore.getBlob(containerName, blobName)) {
+            assertThat(is.readAllBytes()).isEqualTo(winner);
+        }
+    }
+
+    /**
      * A copy is a write like any other, so the copy of an object that rests
      * in plaintext -- one written before encryption was turned on -- is
      * stored encrypted and under the suffixed name, where the backend's own
