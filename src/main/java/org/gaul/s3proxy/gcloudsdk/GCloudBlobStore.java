@@ -206,6 +206,8 @@ public final class GCloudBlobStore implements BlobStore {
     private static final BucketGetOption TRAITS_FIELDS =
             BucketGetOption.fields(BucketField.VERSIONING,
                     BucketField.IAMCONFIGURATION);
+    /** How many times to ask for a listing of buckets that answers 404. */
+    private static final int MAX_BUCKET_LISTINGS = 5;
     /** How many deletes GCS accepts in one batch request. */
     private static final int MAX_BATCH_DELETES = 100;
     /** How many entries GCS answers one listing request with at most. */
@@ -423,10 +425,35 @@ public final class GCloudBlobStore implements BlobStore {
         return buckets.build();
     }
 
+    /**
+     * Lists buckets again when GCS answers 404.  The SDK asks for each
+     * bucket's ACL, and GCS then fails the whole listing if one of the
+     * buckets is deleted while it is made, whoever deleted it.  Every such
+     * failure measured was gone by the next request.
+     *
+     * @param listing reads every page it needs, as any of them can fail
+     */
+    private static <T> T listBuckets(Supplier<T> listing) {
+        for (int attempt = 1;; ++attempt) {
+            try {
+                return listing.get();
+            } catch (StorageException se) {
+                if (se.getCode() != 404) {
+                    throw se;
+                }
+                if (attempt == MAX_BUCKET_LISTINGS) {
+                    // not a missing bucket, as the listing names none
+                    throw S3Exceptions.serviceUnavailable(se);
+                }
+            }
+        }
+    }
+
     @Override
     public ListBucketsResponse list() {
         return ListBucketsResponse.builder()
-                .buckets(toBuckets(storage.list().iterateAll()))
+                .buckets(listBuckets(
+                        () -> toBuckets(storage.list().iterateAll())))
                 .build();
     }
 
@@ -448,8 +475,8 @@ public final class GCloudBlobStore implements BlobStore {
                     request.continuationToken()));
         }
 
-        Page<Bucket> page = storage.list(
-                gcsOptions.toArray(new BucketListOption[0]));
+        Page<Bucket> page = listBuckets(() -> storage.list(
+                gcsOptions.toArray(new BucketListOption[0])));
         return ListBucketsResponse.builder()
                 .buckets(toBuckets(page.getValues()))
                 // An exhausted listing can end on an empty cursor rather
@@ -676,21 +703,18 @@ public final class GCloudBlobStore implements BlobStore {
      */
     private boolean ownsBucket(String container) {
         try {
-            for (Bucket bucket : storage.list(
+            return listBuckets(() -> storage.list(
                     BucketListOption.prefix(container),
-                    BucketListOption.fields(BucketField.NAME)).iterateAll()) {
-                if (bucket.getName().equals(container)) {
-                    return true;
-                }
-            }
+                    BucketListOption.fields(BucketField.NAME)).streamAll()
+                    .anyMatch(bucket -> bucket.getName().equals(container)));
         } catch (StorageException se) {
             // An account that may not list the project's buckets cannot
             // tell, and must not be told it owns one that may be another's.
             if (se.getCode() != 403) {
                 throw se;
             }
+            return false;
         }
-        return false;
     }
 
     /**
