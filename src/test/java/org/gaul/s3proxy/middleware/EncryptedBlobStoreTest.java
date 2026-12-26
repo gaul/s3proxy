@@ -1149,6 +1149,20 @@ public final class EncryptedBlobStoreTest {
         }
     }
 
+    /** The suffix marks a blob; a bucket that ends in it is named so. */
+    @Test
+    public void testListBucketNamedWithTheSuffix() {
+        String name = containerName + Constants.S3_ENC_SUFFIX;
+        blobStore.createContainer(name);
+        try {
+            assertThat(encryptedBlobStore.list().buckets())
+                    .extracting(bucket -> bucket.name())
+                    .contains(name, containerName);
+        } finally {
+            blobStore.deleteContainer(name);
+        }
+    }
+
     @Test
     public void testListEncrypted() {
         var contents = new String[] {

@@ -71,7 +71,6 @@ import org.jspecify.annotations.Nullable;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
-import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
@@ -92,7 +91,6 @@ import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
-import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
@@ -192,21 +190,6 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         } catch (GeneralSecurityException e) {
             throw new IllegalArgumentException(e);
         }
-    }
-
-    // filter the list by showing the unencrypted blob size
-    private ListBucketsResponse filteredBuckets(ListBucketsResponse page) {
-        var builder = ImmutableList.<Bucket>builder();
-        for (Bucket bucket : page.buckets()) {
-            if (isEncrypted(bucket.name())) {
-                builder.add(bucket.toBuilder()
-                        .name(removeEncryptedSuffix(bucket.name()))
-                        .build());
-            } else {
-                builder.add(bucket);
-            }
-        }
-        return page.toBuilder().buckets(builder.build()).build();
     }
 
     private ListObjectsV2Response filteredList(String container,
@@ -1163,11 +1146,6 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         ObjectCannedACL access) {
         name = blobNameWithSuffix(container, name);
         delegate().setBlobAccess(container, name, access);
-    }
-
-    @Override
-    public ListBucketsResponse list() {
-        return filteredBuckets(delegate().list());
     }
 
     @Override
