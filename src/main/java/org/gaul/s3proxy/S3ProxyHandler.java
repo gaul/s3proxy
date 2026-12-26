@@ -5899,8 +5899,10 @@ public class S3ProxyHandler {
             }
         }
 
-        ResponseInputStream<GetObjectResponse> blob = blobStore.getBlob(
-                getRequest.build());
+        ResponseInputStream<GetObjectResponse> blob =
+                ranged && request.getHeader(HttpHeaders.IF_RANGE) != null ?
+                getBlobIfRange(request, blobStore, getRequest.build()) :
+                blobStore.getBlob(getRequest.build());
 
         // Judged here rather than in the store, whose reads also serve the
         // frontend's own bookkeeping -- the stub before a completion, the
@@ -5946,6 +5948,71 @@ public class S3ProxyHandler {
              OutputStream os = response.getOutputStream()) {
             is.transferTo(os);
             os.flush();
+        }
+    }
+
+    /**
+     * Reads a range for a caller whose If-Range says which object it has the
+     * rest of: any other object is answered whole, since a part of it joined
+     * to what the caller holds would be neither.  Each read is judged by
+     * what it returned itself, so an overwrite between the two is answered
+     * whole as well.  A range the object does not reach is refused only
+     * where the object is the caller's.
+     */
+    private static ResponseInputStream<GetObjectResponse> getBlobIfRange(
+            HttpServletRequest request, BlobStore blobStore,
+            GetObjectRequest read) {
+        AwsServiceException unsatisfiable = null;
+        try {
+            var blob = blobStore.getBlob(read);
+            if (ifRangeHolds(request, blob.response())) {
+                return blob;
+            }
+            closeAbandoned(blob);
+        } catch (AwsServiceException ase) {
+            if (ase.statusCode() !=
+                    HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE) {
+                throw ase;
+            }
+            unsatisfiable = ase;
+        }
+        var whole = blobStore.getBlob(read.toBuilder().range(null).build());
+        if (unsatisfiable != null && ifRangeHolds(request, whole.response())) {
+            closeAbandoned(whole);
+            throw unsatisfiable;
+        }
+        return whole;
+    }
+
+    /**
+     * Whether an object is the one If-Range names, by its ETag or by a date
+     * it has not been modified since.  As measured on S3: a weak ETag is
+     * compared as a strong one, and a value that is neither a quoted ETag
+     * nor a date names no object.
+     */
+    private static boolean ifRangeHolds(HttpServletRequest request,
+            GetObjectResponse object) {
+        String ifRange = requireNonNull(
+                request.getHeader(HttpHeaders.IF_RANGE)).strip();
+        if (ifRange.startsWith("W/")) {
+            ifRange = ifRange.substring("W/".length());
+        }
+        if (ifRange.startsWith("\"")) {
+            String eTag = object.eTag();
+            return eTag != null && ifRange.equals(maybeQuoteETag(eTag));
+        }
+        long date = dateHeaderIfValid(request, HttpHeaders.IF_RANGE);
+        Instant lastModified = object.lastModified();
+        return date != -1 && lastModified != null &&
+                httpDateMillis(lastModified) <= date;
+    }
+
+    /** Closes a payload nobody will read. */
+    private static void closeAbandoned(InputStream is) {
+        try {
+            is.close();
+        } catch (IOException ioe) {
+            // The stream is being abandoned; ignore close failures.
         }
     }
 
