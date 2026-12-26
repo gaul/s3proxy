@@ -91,7 +91,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
 
+import org.eclipse.jetty.ee10.servlet.ServletContextResponse;
 import org.eclipse.jetty.http.HttpDateTime;
+import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.MultiPartFormData;
 import org.eclipse.jetty.io.ByteBufferPool;
 import org.eclipse.jetty.io.Content;
@@ -8970,6 +8972,19 @@ public class S3ProxyHandler {
         }
     }
 
+    /**
+     * Names an object's type as it was stored.  The servlet's response reads
+     * a charset out of the type and spells it over again -- text/html;
+     * charset=UTF-8 became text/html;charset=utf-8, which a client comparing
+     * the two took for a change -- so go to the response beneath it.
+     */
+    private static void setObjectContentType(HttpServletResponse response,
+            String contentType) {
+        ServletContextResponse.getServletContextResponse(response)
+                .getWrapped().getHeaders()
+                .put(HttpHeader.CONTENT_TYPE, contentType);
+    }
+
     @SuppressWarnings("deprecation")
     private static void addMetadataToResponse(HttpServletRequest request,
             HttpServletResponse response,
@@ -9003,7 +9018,7 @@ public class S3ProxyHandler {
         // require one -- answers with the default rather than with no
         // Content-Type at all.  An empty type names none either, and would
         // leave a browser to guess one from the object's bytes.
-        response.setContentType(Strings.isNullOrEmpty(contentType) ?
+        setObjectContentType(response, Strings.isNullOrEmpty(contentType) ?
                 ContentMetadata.DEFAULT_CONTENT_TYPE : contentType);
         String eTag = metadata.eTag();
         if (eTag != null) {
