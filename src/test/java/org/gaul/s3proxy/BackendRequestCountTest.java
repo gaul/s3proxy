@@ -117,7 +117,10 @@ public final class BackendRequestCountTest {
             "s3proxy-azurite-versioning", Map.ofEntries(
                     Map.entry("HeadBucket", 1),
                     Map.entry("PutObject", 1),
-                    Map.entry("PutObjectIfMatch", 1),
+                    // Reads the key first: with no current version Azure
+                    // cannot judge the one S3 has, and says so only once it
+                    // has had the body.
+                    Map.entry("PutObjectIfMatch", 2),
                     Map.entry("HeadObject", 1),
                     Map.entry("GetObject", 1),
                     Map.entry("GetObjectRange", 1),

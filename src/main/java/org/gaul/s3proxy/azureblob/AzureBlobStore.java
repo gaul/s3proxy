@@ -2436,7 +2436,7 @@ public final class AzureBlobStore implements BlobStore {
             String container = base.getContainerName();
             if (bse.getStatusCode() == 403 || bse.getStatusCode() == 401) {
                 throw S3Exceptions.accessDenied(("s3proxy.azureblob." +
-                        "versioning is on, so a read, copy, If-None-Match" +
+                        "versioning is on, so a read, copy, conditional" +
                         " write or If-Match delete of key %s, which has no" +
                         " current version," +
                         " lists its versions in container %s to find the" +
@@ -2465,18 +2465,18 @@ public final class AzureBlobStore implements BlobStore {
     }
 
     /**
-     * The condition a write's If-None-Match: * stands for on a versioned
-     * store.  A key whose current version is a delete marker holds no
-     * object, so the write must succeed -- replacing that marker, under its
-     * ETag -- and a key whose current version was deleted by id still holds
-     * the newest remaining one, so the write must fail.
+     * The condition a write's If-Match or If-None-Match: * stands for on a
+     * versioned store, where the blob Azure judges by is not always the
+     * object S3 has at the key.  A key whose current version is a delete
+     * marker holds no object, so If-None-Match must succeed -- replacing
+     * that marker, under its ETag -- and If-Match is NoSuchKey.  A key whose
+     * current version was deleted by id still holds the newest remaining
+     * one, so If-None-Match must fail and If-Match is judged by that one's
+     * ETag, the write then holding Azure to there being no current version
+     * still.  Any other key is left to Azure to judge as it writes.
      *
-     * <p>An If-Match is left to Azure to judge, unread.  On a key whose
-     * current version is a delete marker Azure judges it against the empty
-     * blob the marker is, whose ETag S3Proxy never reports, so it fails; the
-     * refusal then looks to see whether the key holds an object, and answers
-     * NoSuchKey, as S3 does, when it does not -- see translateWrite and
-     * isMissingDestination.  Only a refusal pays for that look.
+     * <p>An If-Match thus costs a versioned store a read.  Azure's refusal
+     * comes too late to look only then: the body has been sent.
      */
     private @Nullable BlobRequestConditions writeConditions(
             BlobClientBase base,
@@ -2484,26 +2484,47 @@ public final class AzureBlobStore implements BlobStore {
         if (ifMatch == null && ifNoneMatch == null) {
             return null;
         }
+        String backendIfMatch = backendCondition(ifMatch);
         var conditions = new BlobRequestConditions()
-                .setIfMatch(backendCondition(ifMatch))
+                .setIfMatch(backendIfMatch)
                 .setIfNoneMatch(backendCondition(ifNoneMatch));
-        if (!versioning || ifMatch != null || !"*".equals(ifNoneMatch)) {
+        if (!versioning || (ifMatch == null && !"*".equals(ifNoneMatch))) {
             return conditions;
         }
+        String container = base.getContainerName();
+        String key = base.getBlobName();
+        BlobProperties current;
         try {
-            var current = base.getProperties();
-            if (isDeleteMarker(current.getMetadata())) {
-                return new BlobRequestConditions().setIfMatch(
-                        current.getETag());
-            }
+            current = base.getProperties();
         } catch (BlobStorageException bse) {
             if (!BlobErrorCode.BLOB_NOT_FOUND.equals(bse.getErrorCode())) {
-                throw bse;
+                throw translate(bse, container, key);
             }
             BlobItem newest = newestVersion(base);
-            if (newest != null && !isDeleteMarker(newest.getMetadata())) {
+            boolean absent = newest == null ||
+                    isDeleteMarker(newest.getMetadata());
+            if (backendIfMatch == null) {
+                if (!absent) {
+                    throw S3Exceptions.fromStatusCode(412);
+                }
+                return conditions;
+            }
+            if (absent) {
+                throw S3Exceptions.noSuchKey(container, key, "", bse);
+            }
+            if (!backendIfMatch.equals("*") && !unquote(backendIfMatch).equals(
+                    unquote(requireNonNull(newest).getProperties()
+                            .getETag()))) {
                 throw S3Exceptions.fromStatusCode(412);
             }
+            return new BlobRequestConditions().setIfNoneMatch("*");
+        }
+        if (isDeleteMarker(current.getMetadata())) {
+            if (ifMatch != null) {
+                throw S3Exceptions.noSuchKey(container, key,
+                        "current version is a delete marker");
+            }
+            return new BlobRequestConditions().setIfMatch(current.getETag());
         }
         return conditions;
     }

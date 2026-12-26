@@ -356,8 +356,6 @@ public final class VersionedBlobStoreTest {
     /** Nor is its ETag any other's, to a write that names the one to match. */
     @Test
     public void testObjectBroughtBackHonorsIfMatch() {
-        // Azure judges the condition itself, by the current version alone
-        assumeTrue(!blobStoreType.equals("azureblob"));
         enableVersioning();
         String eTag = bringBack("blob");
 
@@ -369,6 +367,17 @@ public final class VersionedBlobStoreTest {
         client.putObject(b -> b.bucket(containerName).key("blob")
                 .ifMatch(eTag), RequestBody.fromBytes(SECOND));
         assertThat(get("blob")).isEqualTo(SECOND);
+
+        String copied = bringBack("copy");
+        assertPreconditionFailed(() -> client.copyObject(
+                b -> b.sourceBucket(containerName).sourceKey("blob")
+                        .destinationBucket(containerName)
+                        .destinationKey("copy")
+                        .ifMatch("\"" + "0".repeat(32) + "\"")));
+        client.copyObject(b -> b.sourceBucket(containerName).sourceKey("blob")
+                .destinationBucket(containerName).destinationKey("copy")
+                .ifMatch(copied));
+        assertThat(get("copy")).isEqualTo(SECOND);
     }
 
     /**
