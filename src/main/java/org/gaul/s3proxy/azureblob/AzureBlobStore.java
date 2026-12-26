@@ -1970,6 +1970,8 @@ public final class AzureBlobStore implements BlobStore {
 
         var headers = new BlobHttpHeaders();
         if (replace) {
+            // what S3 gives an object stored without a type
+            headers.setContentType(ContentMetadata.DEFAULT_CONTENT_TYPE);
             var cacheControl = request.cacheControl();
             if (cacheControl != null) {
                 headers.setCacheControl(cacheControl);
@@ -2017,7 +2019,7 @@ public final class AzureBlobStore implements BlobStore {
                             request.sourceVersionId());
                 }
             }
-            headers = copiedHeaders(sourceProperties, headers);
+            headers = copiedHeaders(sourceProperties, headers, replace);
             azureOptions.setCopySourceBlobProperties(false);
             context = new Context(
                     AddHeadersFromContextPolicy.AZURE_REQUEST_HTTP_HEADERS_KEY,
@@ -2574,31 +2576,24 @@ public final class AzureBlobStore implements BlobStore {
     }
 
     /**
-     * The content headers a copy on a versioned store lands with: the
-     * source's, each overridden by the one REPLACE names, as Put Blob From
-     * URL merges them when it copies the source's properties itself.  A
-     * versioned copy declines that, because it would copy the source's
-     * metadata along with them, and the copy's own metadata must travel in
-     * the same request.
+     * The content headers a copy lands with: the request's under REPLACE,
+     * where S3 clears whichever it does not name, else the source's.  The
+     * copy declines to take the source's properties itself, which would
+     * bring the source's metadata along with them, when its own metadata
+     * must travel in the same request.  Either way the bytes are the
+     * source's, and so is their MD5.
      */
-    private static BlobHttpHeaders copiedHeaders(BlobProperties source,
-            BlobHttpHeaders requested) {
+    static BlobHttpHeaders copiedHeaders(BlobProperties source,
+            BlobHttpHeaders requested, boolean replace) {
+        if (replace) {
+            return requested.setContentMd5(source.getContentMd5());
+        }
         return new BlobHttpHeaders()
-                .setCacheControl(requested.getCacheControl() != null ?
-                        requested.getCacheControl() :
-                        source.getCacheControl())
-                .setContentDisposition(
-                        requested.getContentDisposition() != null ?
-                        requested.getContentDisposition() :
-                        source.getContentDisposition())
-                .setContentEncoding(requested.getContentEncoding() != null ?
-                        requested.getContentEncoding() :
-                        source.getContentEncoding())
-                .setContentLanguage(requested.getContentLanguage() != null ?
-                        requested.getContentLanguage() :
-                        source.getContentLanguage())
-                .setContentType(requested.getContentType() != null ?
-                        requested.getContentType() : source.getContentType())
+                .setCacheControl(source.getCacheControl())
+                .setContentDisposition(source.getContentDisposition())
+                .setContentEncoding(source.getContentEncoding())
+                .setContentLanguage(source.getContentLanguage())
+                .setContentType(source.getContentType())
                 .setContentMd5(source.getContentMd5());
     }
 

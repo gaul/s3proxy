@@ -42,8 +42,10 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.rest.PagedIterable;
 import com.azure.core.http.rest.PagedResponse;
 import com.azure.core.http.rest.PagedResponseBase;
+import com.azure.storage.blob.models.BlobHttpHeaders;
 import com.azure.storage.blob.models.BlobItem;
 import com.azure.storage.blob.models.BlobItemProperties;
+import com.azure.storage.blob.models.BlobProperties;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -1031,5 +1033,32 @@ public final class AzureBlobStoreTest {
 
     private static List<String> names(AzureBlobStore.Page<BlobItem> page) {
         return page.values().stream().map(BlobItem::getName).toList();
+    }
+
+    /** A copy lands with the source's headers, or the request's alone. */
+    @Test
+    public void testCopiedHeaders() {
+        byte[] md5 = {1, 2, 3};
+        var source = new BlobProperties(null, null, null, 0, "text/plain",
+                md5, "gzip", "attachment", "fr", "max-age=60", null, null,
+                null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null, null);
+
+        var copied = AzureBlobStore.copiedHeaders(source,
+                new BlobHttpHeaders(), /*replace=*/ false);
+        assertThat(copied.getCacheControl()).isEqualTo("max-age=60");
+        assertThat(copied.getContentEncoding()).isEqualTo("gzip");
+        assertThat(copied.getContentType()).isEqualTo("text/plain");
+        assertThat(copied.getContentMd5()).isEqualTo(md5);
+
+        var replaced = AzureBlobStore.copiedHeaders(source,
+                new BlobHttpHeaders().setContentType("text/html"),
+                /*replace=*/ true);
+        assertThat(replaced.getCacheControl()).isNull();
+        assertThat(replaced.getContentDisposition()).isNull();
+        assertThat(replaced.getContentEncoding()).isNull();
+        assertThat(replaced.getContentLanguage()).isNull();
+        assertThat(replaced.getContentType()).isEqualTo("text/html");
+        assertThat(replaced.getContentMd5()).isEqualTo(md5);
     }
 }

@@ -4535,6 +4535,43 @@ public final class AwsSdkTest {
     }
 
     /**
+     * REPLACE replaces the content headers with the rest of the metadata: S3
+     * clears those the copy does not name.  Azure kept all of the source's,
+     * and Swift its Cache-Control and Expires.
+     */
+    @Test
+    public void testCopyObjectReplaceDropsContentHeaders() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("headers-source")
+                .cacheControl("max-age=3600")
+                .contentDisposition("attachment; filename=old.jpg")
+                .contentEncoding("compress")
+                .contentLanguage("fr")
+                .contentType("text/plain")
+                .expires(Instant.parse("2040-01-01T00:00:00Z")),
+                RequestBody.fromString("content"));
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("headers-source").destinationBucket(containerName)
+                .destinationKey("headers-copy")
+                .metadataDirective("REPLACE")
+                .contentType("text/html"));
+
+        var head = client.headObject(b -> b.bucket(containerName)
+                .key("headers-copy"));
+        assertThat(head.cacheControl()).isNull();
+        assertThat(head.contentDisposition()).isNull();
+        assertThat(head.contentEncoding()).isNull();
+        assertThat(head.contentLanguage()).isNull();
+        assertThat(head.expiresString()).isNull();
+        // sftp keeps none of an object's metadata
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            assertThat(head.contentType()).isEqualTo("text/html");
+        }
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("headers-copy")).asUtf8String()).isEqualTo("content");
+    }
+
+    /**
      * A copy that replaces the metadata may not set the entry this proxy
      * keeps a validated checksum under, which a checksum-mode read reports
      * back as the object's checksum.
