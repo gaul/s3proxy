@@ -177,4 +177,19 @@ public final class DefaultContentTypeTest {
             return response.toString(StandardCharsets.UTF_8);
         }
     }
+
+    /**
+     * The type is the client's to name, charset and all: Jetty refused one
+     * whose charset Java does not know, where S3 stores it.
+     */
+    @Test
+    public void testUnknownCharset() throws Exception {
+        for (String type : new String[] {
+            "text/plain; charset=unknown-8bit",
+            "text/plain; charset=no such charset"}) {
+            put("blob", type);
+            assertThat(contentTypeOf(head("blob"))).isEqualToIgnoringCase(
+                    type);
+        }
+    }
 }

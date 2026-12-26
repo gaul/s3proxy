@@ -81,6 +81,12 @@ final class S3ProxyHandlerJetty extends HttpServlet {
         long startNanos = System.nanoTime();
         var ctx = new S3ProxyHandler.RequestContext();
 
+        // Jetty looks up the charset a Content-Type names when it is asked
+        // for the request's parameters, and fails the request where Java
+        // has none by that name.  Here the type is only an object's metadata,
+        // to be stored whatever it says, so give Jetty its answer instead.
+        request.setCharacterEncoding("UTF-8");
+
         // Opened only when an operation reads it, so that a request refused
         // first is never sent a 100 Continue, and counted so that the drain
         // after the response knows how much of the body is left; see
