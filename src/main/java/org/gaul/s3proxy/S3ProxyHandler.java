@@ -5888,22 +5888,19 @@ public class S3ProxyHandler {
                     .split("-", 2);
             // A range that is not one -- "bytes=-", "bytes=a-b" -- is
             // ignored and the whole object served, as RFC 9110 has it and
-            // as an unknown unit or a list of ranges already is.  One that
-            // parses and names no bytes is a different matter: 416.
+            // as an unknown unit or a list of ranges already is.  So is one
+            // that ends before it begins, and one whose first byte is too
+            // long for a long, as measured on S3.  One that begins past the
+            // end of the object is a different matter: 416.
             boolean wellFormed = isRangeOffset(ranges[0]) &&
                     isRangeOffset(ranges[1]) &&
-                    !(ranges[0].isEmpty() && ranges[1].isEmpty());
+                    !(ranges[0].isEmpty() && ranges[1].isEmpty()) &&
+                    (ranges[0].isEmpty() || ranges[1].isEmpty() ||
+                    compareRangeOffsets(ranges[1], ranges[0]) >= 0) &&
+                    ranges[0].length() <= MAX_RANGE_OFFSET.length();
             if (wellFormed) {
-                if (!ranges[0].isEmpty() && !ranges[1].isEmpty() &&
-                        compareRangeOffsets(ranges[1], ranges[0]) < 0) {
-                    throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
-                }
-                // An offset too long for a long is past the end of any
-                // object: no first byte is there, and a last byte or a
-                // suffix length that large means "to the end".
-                if (ranges[0].length() > MAX_RANGE_OFFSET.length()) {
-                    throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
-                }
+                // A last byte or a suffix length too long for a long means
+                // "to the end".
                 if (ranges[1].length() > MAX_RANGE_OFFSET.length()) {
                     range = "bytes=" + ranges[0] + "-" + MAX_RANGE_OFFSET;
                 }

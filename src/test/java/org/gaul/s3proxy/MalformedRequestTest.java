@@ -250,7 +250,9 @@ public final class MalformedRequestTest {
     public void testRangeThatIsNotARange() throws Exception {
         put(bucket + "/key", "0123456789");
         for (String range : List.of("bytes=-", "bytes=a-b", "bytes=2-b",
-                "bytes=--3", "bytes=2", "bytes=0-1,3-4", "lines=1-2")) {
+                "bytes=--3", "bytes=2", "bytes=0-1,3-4", "lines=1-2",
+                "bytes=5-2", "bytes=50-2",
+                "bytes=99999999999999999999999999-")) {
             var get = get(bucket + "/key", range);
             assertThat(get.statusCode()).as(range).isEqualTo(200);
             assertThat(get.body()).as(range).isEqualTo("0123456789");
@@ -262,12 +264,9 @@ public final class MalformedRequestTest {
                 "bytes=8-99999999999999999999999999");
         assertThat(toTheEnd.statusCode()).isEqualTo(206);
         assertThat(toTheEnd.body()).isEqualTo("89");
-        for (String range : List.of("bytes=5-2",
-                "bytes=99999999999999999999999999-")) {
-            var get = get(bucket + "/key", range);
-            assertThat(get.statusCode()).as(range).isEqualTo(416);
-            assertThat(get.body()).contains("InvalidRange");
-        }
+        var pastTheEnd = get(bucket + "/key", "bytes=50-60");
+        assertThat(pastTheEnd.statusCode()).isEqualTo(416);
+        assertThat(pastTheEnd.body()).contains("InvalidRange");
     }
 
     /**
