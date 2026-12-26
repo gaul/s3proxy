@@ -44,6 +44,8 @@ import software.amazon.awssdk.checksums.SdkChecksum;
  */
 public final class ChunkedInputStream extends FilterInputStream {
     private static final int MAX_LINE_LENGTH = 4096;
+    private static final String CHECKSUM_TRAILER_PREFIX =
+            "x-amz-checksum-";
     private static final String TRAILER_SIGNATURE = "x-amz-trailer-signature";
     /** The most the chunk buffer grows to before any of a chunk has arrived,
      * however large a chunk its header announces. */
@@ -163,7 +165,7 @@ public final class ChunkedInputStream extends FilterInputStream {
                         S3ErrorCode.INCOMPLETE_BODY));
             }
             String[] parts = line.split(";", 2);
-            if (parts[0].startsWith("x-amz-checksum-")) {
+            if (isChecksumTrailer(parts[0])) {
                 if (checksum == null) {
                     throw malformed("unexpected trailer: " + parts[0]);
                 }
@@ -441,7 +443,7 @@ public final class ChunkedInputStream extends FilterInputStream {
      */
     private void validateTrailerHash(String line) throws IOException {
         String[] parts = line.split(":", 2);
-        if (parts.length != 2 || !parts[0].startsWith("x-amz-checksum-")) {
+        if (parts.length != 2 || !isChecksumTrailer(parts[0])) {
             return;
         }
         String expectedHash = parts[1].trim();
@@ -454,6 +456,12 @@ public final class ChunkedInputStream extends FilterInputStream {
             throw new IOException(new S3ProxyException(S3ErrorCode.BAD_DIGEST));
         }
         trailerValue = expectedHash;
+    }
+
+    /** Whether a trailing header is a checksum, in any case, as on S3. */
+    private static boolean isChecksumTrailer(String line) {
+        return line.regionMatches(/*ignoreCase=*/ true, 0,
+                CHECKSUM_TRAILER_PREFIX, 0, CHECKSUM_TRAILER_PREFIX.length());
     }
 
     /**

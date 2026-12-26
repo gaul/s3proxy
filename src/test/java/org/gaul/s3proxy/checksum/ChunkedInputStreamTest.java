@@ -627,4 +627,31 @@ public final class ChunkedInputStreamTest {
                     .isEqualTo(S3ErrorCode.INCOMPLETE_BODY);
         }
     }
+
+    /**
+     * A trailer is a header, whose name S3 reads in any case.  One spelled
+     * X-Amz-Checksum-Crc32 was passed over, and the upload refused as having
+     * no trailer.
+     */
+    @Test
+    public void checksumTrailerIsReadInAnyCase() throws IOException {
+        String chunk = "5\r\nhello\r\n0\r\n";
+        try (var in = new ChunkedInputStream(new ByteArrayInputStream(
+                (chunk + "X-Amz-Checksum-Crc32:NhCmhg==\r\n\r\n")
+                        .getBytes(StandardCharsets.UTF_8)),
+                MAX_CHUNK_SIZE, "x-amz-checksum-crc32")) {
+            assertThat(in.readAllBytes()).isEqualTo(
+                    "hello".getBytes(StandardCharsets.UTF_8));
+        }
+        try (var in = new ChunkedInputStream(new ByteArrayInputStream(
+                (chunk + "X-Amz-Checksum-Crc32:AAAAAA==\r\n\r\n")
+                        .getBytes(StandardCharsets.UTF_8)),
+                MAX_CHUNK_SIZE, "x-amz-checksum-crc32")) {
+            assertThatThrownBy(in::readAllBytes)
+                    .hasCauseInstanceOf(S3ProxyException.class)
+                    .cause()
+                    .extracting(c -> ((S3ProxyException) c).getError())
+                    .isEqualTo(S3ErrorCode.BAD_DIGEST);
+        }
+    }
 }
