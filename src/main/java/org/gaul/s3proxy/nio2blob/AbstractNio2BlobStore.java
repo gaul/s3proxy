@@ -2530,6 +2530,12 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                     clearDirectoryMarker(path);
                     return;
                 }
+                if (hasFileAncestor(requireNonNull(path.getParent()))) {
+                    // Nothing can lie beneath an object, so the key is
+                    // absent, which Linux and macOS word as "Not a
+                    // directory" rather than as NoSuchFileException.
+                    return;
+                }
                 throw new RuntimeException(ioe);
             }
         } finally {
