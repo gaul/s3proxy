@@ -371,6 +371,33 @@ public final class VersionedBlobStoreTest {
         assertThat(get("blob")).isEqualTo(SECOND);
     }
 
+    /**
+     * Nor to a delete, which lays a marker over it when the ETag is its own.
+     * As measured on AWS.
+     */
+    @Test
+    public void testObjectBroughtBackHonorsConditionalDelete() {
+        assumeConditionalDeletes();
+        enableVersioning();
+        String eTag = bringBack("blob");
+
+        assertPreconditionFailed(() -> client.deleteObject(
+                b -> b.bucket(containerName).key("blob")
+                        .ifMatch("\"" + "0".repeat(32) + "\"")));
+        assertThat(get("blob")).isEqualTo(FIRST);
+
+        var deleted = client.deleteObject(b -> b.bucket(containerName)
+                .key("blob").ifMatch(eTag));
+        assertThat(deleted.deleteMarker()).isTrue();
+        assertThatThrownBy(() -> get("blob"))
+                .isInstanceOf(NoSuchKeyException.class);
+        var listing = client.listObjectVersions(b -> b.bucket(containerName));
+        assertThat(listing.deleteMarkers()).hasSize(1);
+        assertThat(listing.deleteMarkers().get(0).versionId())
+                .isEqualTo(deleted.versionId());
+        assertThat(listing.versions()).hasSize(1);
+    }
+
     /** Puts, deletes and restores the key, answering its ETag. */
     private String bringBack(String key) {
         String eTag = client.putObject(b -> b.bucket(containerName).key(key),

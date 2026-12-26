@@ -2281,19 +2281,8 @@ public final class AzureBlobStore implements BlobStore {
                 // nothing, and keeps every version under it.  Azure keeps no
                 // markers, so one is written: an empty blob tagged as one,
                 // which Azure versions over the current blob like any write.
-                var options = new BlockBlobSimpleUploadOptions(
-                        new ByteArrayInputStream(new byte[0]), 0)
-                        .setMetadata(Map.of(DELETE_MARKER_KEY, "true"));
-                if (ifMatch != null) {
-                    options.setRequestConditions(
-                            new BlobRequestConditions().setIfMatch(ifMatch));
-                }
-                var marker = client.getBlockBlobClient().uploadWithResponse(
-                        options, /*timeout=*/ null, Context.NONE).getValue();
-                return DeleteObjectResponse.builder()
-                        .deleteMarker(true)
-                        .versionId(marker.getVersionId())
-                        .build();
+                return layDeleteMarker(client, ifMatch == null ? null :
+                        new BlobRequestConditions().setIfMatch(ifMatch));
             } else if (ifMatch == null) {
                 client.delete();
             } else {
@@ -2315,6 +2304,15 @@ public final class AzureBlobStore implements BlobStore {
             }
             if (BlobErrorCode.CONDITION_NOT_MET.equals(bse.getErrorCode())) {
                 if (!Boolean.TRUE.equals(client.exists())) {
+                    // A key whose current version was deleted by id has no
+                    // blob for Azure to judge, but still holds an object.
+                    BlobItem newest = versioning ? newestVersion(client) :
+                            null;
+                    if (newest != null &&
+                            !isDeleteMarker(newest.getMetadata())) {
+                        return deletePromoted(client, newest,
+                                requireNonNull(ifMatch));
+                    }
                     // Azure judges an ETag against a blob that is not there
                     // and fails it, where a delete stays idempotent
                     // everywhere else in S3Proxy: an object already gone
@@ -2334,6 +2332,48 @@ public final class AzureBlobStore implements BlobStore {
             builder.versionId(versionId);
         }
         return builder.build();
+    }
+
+    /** Lays a delete marker over a key, under a condition if one is given. */
+    private static DeleteObjectResponse layDeleteMarker(BlobClient client,
+            @Nullable BlobRequestConditions conditions) {
+        var marker = client.getBlockBlobClient().uploadWithResponse(
+                new BlockBlobSimpleUploadOptions(
+                        new ByteArrayInputStream(new byte[0]), 0)
+                        .setMetadata(Map.of(DELETE_MARKER_KEY, "true"))
+                        .setRequestConditions(conditions),
+                /*timeout=*/ null, Context.NONE).getValue();
+        return DeleteObjectResponse.builder()
+                .deleteMarker(true)
+                .versionId(marker.getVersionId())
+                .build();
+    }
+
+    /**
+     * Deletes, if its ETag is the one named, the object of a key that has no
+     * current version: {@code newest}, which reads fall to.  Azure has no
+     * blob to judge the ETag against, so it is compared here, and the marker
+     * is written only if the key still has no current version.
+     */
+    private DeleteObjectResponse deletePromoted(BlobClient client,
+            BlobItem newest, String ifMatch) {
+        if (!ifMatch.equals("*") && !unquote(ifMatch).equals(
+                unquote(newest.getProperties().getETag()))) {
+            throw S3Exceptions.fromStatusCode(412);
+        }
+        try {
+            return layDeleteMarker(client,
+                    new BlobRequestConditions().setIfNoneMatch("*"));
+        } catch (BlobStorageException bse) {
+            if (BlobErrorCode.BLOB_ALREADY_EXISTS.equals(bse.getErrorCode()) ||
+                    BlobErrorCode.CONDITION_NOT_MET.equals(
+                            bse.getErrorCode())) {
+                // another write has given the key a current version since
+                throw S3Exceptions.preconditionFailed(bse);
+            }
+            throw translate(bse, client.getContainerName(),
+                    client.getBlobName());
+        }
     }
 
     /**
@@ -2388,8 +2428,9 @@ public final class AzureBlobStore implements BlobStore {
             String container = base.getContainerName();
             if (bse.getStatusCode() == 403 || bse.getStatusCode() == 401) {
                 throw S3Exceptions.accessDenied(("s3proxy.azureblob." +
-                        "versioning is on, so a read, copy or If-None-Match" +
-                        " write of key %s, which has no current version," +
+                        "versioning is on, so a read, copy, If-None-Match" +
+                        " write or If-Match delete of key %s, which has no" +
+                        " current version," +
                         " lists its versions in container %s to find the" +
                         " newest remaining one, and Azure refused the" +
                         " listing (%s).  Grant Microsoft.Storage/" +
