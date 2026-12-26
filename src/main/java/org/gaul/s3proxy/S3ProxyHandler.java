@@ -1387,11 +1387,8 @@ public class S3ProxyHandler {
                         String scope = authHeader.getDate() + "/" +
                                 authHeader.getRegion() + "/" +
                                 authHeader.getService() + "/aws4_request";
-                        String timestamp = request.getHeader(
-                                AwsHttpHeaders.DATE);
-                        if (timestamp == null) {
-                            timestamp = request.getParameter("X-Amz-Date");
-                        }
+                        String timestamp = requireNonNull(
+                                AwsSignature.requestTimestampV4(request));
                         String trailer = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
                                 .equals(contentSha256) ?
                                 request.getHeader(AwsHttpHeaders.TRAILER) :

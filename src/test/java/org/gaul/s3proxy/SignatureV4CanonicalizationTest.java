@@ -112,6 +112,23 @@ public final class SignatureV4CanonicalizationTest {
         assertThat(response.body()).contains("AccessDenied");
     }
 
+    /**
+     * The time may be given by Date alone, which signs as it was sent, in
+     * the format of an HTTP date or of x-amz-date.
+     */
+    @Test
+    public void testDateAlone() throws Exception {
+        Instant now = Instant.now();
+        String httpDate = DateTimeFormatter.RFC_1123_DATE_TIME.format(
+                now.atZone(ZoneOffset.UTC));
+        for (String date : new String[] {httpDate, ISO8601.format(now)}) {
+            assertThat(put(date, now, "Date", date).statusCode())
+                    .as(date).isEqualTo(200);
+        }
+        assertThat(put(ISO8601.format(now), now, "Date", httpDate)
+                .statusCode()).isEqualTo(403);
+    }
+
     /** Signs a PUT of an empty object as sent at the given time. */
     private HttpResponse<String> put(String timestamp, Instant now,
             String... headers) throws Exception {

@@ -665,6 +665,20 @@ public final class AwsSignature {
     }
 
     /**
+     * The time a V4 signature covers, as the request spells it.  One that
+     * gives no x-amz-date is timed by its Date, whose own text S3 signs
+     * whether it is an HTTP date or in the format of x-amz-date.
+     */
+    @Nullable
+    public static String requestTimestampV4(HttpServletRequest request) {
+        String date = request.getHeader(AwsHttpHeaders.DATE);
+        if (date == null) {
+            date = request.getParameter("X-Amz-Date");
+        }
+        return date != null ? date : request.getHeader(HttpHeaders.DATE);
+    }
+
+    /**
      * Create v4 signature.  Reference:
      * http://docs.aws.amazon.com/general/latest/gr/signature-version-4.html
      */
@@ -680,10 +694,7 @@ public final class AwsSignature {
                 hashAlgorithm, presignedUrl, pinnedHash, verifiedHash);
         String algorithm = requireNonNull(authHeader.getHmacAlgorithm());
         byte[] signingKey = deriveSigningKeyV4(authHeader, credential);
-        String date = request.getHeader(AwsHttpHeaders.DATE);
-        if (date == null) {
-            date = request.getParameter("X-Amz-Date");
-        }
+        String date = requestTimestampV4(request);
         String signatureString = "AWS4-HMAC-SHA256\n" +
                 date + "\n" +
                 authHeader.getDate() + "/" + authHeader.getRegion() + "/" +
