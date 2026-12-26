@@ -1383,8 +1383,10 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             }
             var builder = blob.toBuilder().name(toName);
             builder.contentType(request.contentType())
+                    .cacheControl(request.cacheControl())
                     .contentDisposition(request.contentDisposition())
-                    .contentEncoding(request.contentEncoding());
+                    .contentEncoding(request.contentEncoding())
+                    .expires(request.expires());
             builder.userMetadata(request.metadata());
             return SdkResponses.copyResponse(putBlobInternal(toContainer,
                     builder.build(), /*ifNoneMatch=*/ null).eTag());
