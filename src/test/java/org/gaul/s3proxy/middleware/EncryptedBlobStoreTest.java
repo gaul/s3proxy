@@ -1152,6 +1152,9 @@ public final class EncryptedBlobStoreTest {
     /** The suffix marks a blob; a bucket that ends in it is named so. */
     @Test
     public void testListBucketNamedWithTheSuffix() {
+        // Azure takes no "." in a container's name
+        assumeTrue(!provider.equals("azureblob"));
+
         String name = containerName + Constants.S3_ENC_SUFFIX;
         blobStore.createContainer(name);
         try {
