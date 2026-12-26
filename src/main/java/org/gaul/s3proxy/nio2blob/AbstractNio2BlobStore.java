@@ -1206,7 +1206,10 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 // to the file that is the object "key", which is another
                 // object and not this one.
                 return null;
-            } else if (view != null &&
+            }
+            // A marker has the ETag it was written with, as any object does;
+            // without it the conditions below had nothing to judge.
+            if (view != null &&
                     attributes.contains(XATTR_CONTENT_MD5)) {
                 var etagBytes = readAttribute(view, XATTR_CONTENT_MD5);
                 if (etagBytes.length == 16) {
