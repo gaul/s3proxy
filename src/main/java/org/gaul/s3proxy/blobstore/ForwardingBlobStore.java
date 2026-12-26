@@ -20,6 +20,7 @@ package org.gaul.s3proxy.blobstore;
 import java.io.Closeable;
 import java.io.InputStream;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 
@@ -129,6 +130,11 @@ public abstract class ForwardingBlobStore extends ForwardingObject
     @Override
     public void close() {
         delegate().close();
+    }
+
+    @Override
+    public Comparator<String> keyOrder() {
+        return delegate().keyOrder();
     }
 
     @Override

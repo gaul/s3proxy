@@ -610,6 +610,12 @@ public final class AzureBlobStore implements BlobStore {
         return eTag;
     }
 
+    /** By UTF-16 code unit, as measured against the service. */
+    @Override
+    public Comparator<String> keyOrder() {
+        return Comparator.naturalOrder();
+    }
+
     @Override
     public ListBucketsResponse list() {
         var buckets = ImmutableList.<Bucket>builder();

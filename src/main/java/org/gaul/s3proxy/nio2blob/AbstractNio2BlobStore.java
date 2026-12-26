@@ -93,6 +93,7 @@ import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.ContentMetadata;
 import org.gaul.s3proxy.blobstore.CustomerKeys;
 import org.gaul.s3proxy.blobstore.DeleteConditions;
+import org.gaul.s3proxy.blobstore.KeyOrder;
 import org.gaul.s3proxy.blobstore.MD5;
 import org.gaul.s3proxy.blobstore.ReservedNames;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
@@ -649,7 +650,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
         @Override
         public int compareTo(ListEntry other) {
-            return name.compareTo(other.name);
+            return KeyOrder.UTF_8.compare(name, other.name);
         }
     }
 
@@ -691,11 +692,11 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
         @Override
         public boolean wants(String name) {
-            if (marker != null && name.compareTo(marker) <= 0) {
+            if (marker != null && KeyOrder.UTF_8.compare(name, marker) <= 0) {
                 return false;
             }
             return entries.size() < limit ||
-                    name.compareTo(entries.last().name()) < 0;
+                    KeyOrder.UTF_8.compare(name, entries.last().name()) < 0;
         }
 
         /**
@@ -709,12 +710,13 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
          */
         @Override
         public boolean wantsUnder(String prefix) {
-            if (marker != null && marker.compareTo(prefix) > 0 &&
+            if (marker != null && KeyOrder.UTF_8.compare(marker, prefix) > 0 &&
                     !marker.startsWith(prefix)) {
                 return false;
             }
             return entries.size() < limit ||
-                    prefix.compareTo(entries.last().name()) < 0;
+                    KeyOrder.UTF_8.compare(prefix,
+                            entries.last().name()) < 0;
         }
 
         @Override
@@ -2908,7 +2910,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             for (int i = 0; i < rows.size(); i++) {
                 var candidate = rows.get(i);
                 if (versionIdMarker == null) {
-                    if (candidate.key().compareTo(keyMarker) > 0) {
+                    if (KeyOrder.UTF_8.compare(candidate.key(),
+                            keyMarker) > 0) {
                         start = i;
                         break;
                     }
@@ -3005,7 +3008,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             boolean deleteMarker, @Nullable String eTag, Instant lastModified,
             @Nullable Long size, long sequence) {
         static final Comparator<VersionRow> ORDER =
-                Comparator.comparing(VersionRow::key)
+                Comparator.comparing(VersionRow::key, KeyOrder.UTF_8)
                         .thenComparing(VersionRow::lastModified,
                                 Comparator.reverseOrder())
                         .thenComparingLong(VersionRow::sequence);
@@ -3050,12 +3053,13 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
         /** Whether a row of this key could be kept, whatever its time. */
         boolean wantsKey(String key) {
-            int order = keyMarker == null ? 1 : key.compareTo(keyMarker);
+            int order = keyMarker == null ? 1 :
+                    KeyOrder.UTF_8.compare(key, keyMarker);
             if (order <= 0) {
                 return order == 0;
             }
             return after.size() < limit ||
-                    key.compareTo(after.last().key()) <= 0;
+                    KeyOrder.UTF_8.compare(key, after.last().key()) <= 0;
         }
 
         /** Whether the next row of this key and time could be kept. */
@@ -3073,7 +3077,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
         void add(VersionRow row) {
             int order = keyMarker == null ? 1 :
-                    row.key().compareTo(keyMarker);
+                    KeyOrder.UTF_8.compare(row.key(), keyMarker);
             if (order < 0) {
                 return;
             }
@@ -5087,7 +5091,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      */
     private static boolean isPastMarker(VersionRow row, String keyMarker,
             String versionIdMarker) {
-        int order = row.key().compareTo(keyMarker);
+        int order = KeyOrder.UTF_8.compare(row.key(), keyMarker);
         if (order != 0) {
             return order > 0;
         }

@@ -232,6 +232,14 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * The order this store lists keys in: S3's, by their UTF-8 bytes,
+     * unless its backend has one of its own.
+     */
+    default Comparator<String> keyOrder() {
+        return KeyOrder.UTF_8;
+    }
+
+    /**
      * Lists one page with V1 marker semantics: the marker and NextMarker
      * are keys, not tokens.  The default bridges over the V2 listing --
      * marker rides as startAfter, which every store reads as a key --
@@ -260,7 +268,7 @@ public interface BlobStore extends AutoCloseable {
             } else if (lastKey.equals(token) || lastPrefix.equals(token)) {
                 nextMarker = token;
             } else {
-                nextMarker = lastKey.compareTo(lastPrefix) < 0 ?
+                nextMarker = keyOrder().compare(lastKey, lastPrefix) < 0 ?
                         lastPrefix : lastKey;
             }
         }

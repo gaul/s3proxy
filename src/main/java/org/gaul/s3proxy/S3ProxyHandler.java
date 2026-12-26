@@ -44,6 +44,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -3552,13 +3553,15 @@ public class S3ProxyHandler {
         }
 
         /**
-         * S3 listing order: keys ascending, then newest first.  Times are
+         * Listing order: keys ascending in the order the store lists
+         * them, which is S3's or its own, then newest first.  Times are
          * compared whole, not to the millisecond, since a store may know
          * them more finely than it reports them; and of two stamped alike,
          * the latest goes first, as nothing written after it can be.
          */
-        static int compareOrder(VersionEntry left, VersionEntry right) {
-            int compare = left.name().compareTo(right.name());
+        static int compareOrder(Comparator<String> keyOrder,
+                VersionEntry left, VersionEntry right) {
+            int compare = keyOrder.compare(left.name(), right.name());
             if (compare != 0) {
                 return compare;
             }
@@ -3630,7 +3633,7 @@ public class S3ProxyHandler {
 
         // The service interleaves Version and DeleteMarker elements in one
         // ordered document, but the SDK models them as two lists, each still
-        // in that order.  Merge them back by S3's order -- keys ascending,
+        // in that order.  Merge them back by that order -- keys ascending,
         // then newest first -- which recovers the original sequence except
         // for a non-latest version and marker of the same key stamped at the
         // same instant.
@@ -3655,8 +3658,8 @@ public class S3ProxyHandler {
             } else if (mi == markerEntries.size()) {
                 takeVersion = true;
             } else {
-                takeVersion = VersionEntry.compareOrder(versionEntries.get(vi),
-                        markerEntries.get(mi)) <= 0;
+                takeVersion = VersionEntry.compareOrder(blobStore.keyOrder(),
+                        versionEntries.get(vi), markerEntries.get(mi)) <= 0;
             }
             merged.add(takeVersion ?
                     versionEntries.get(vi++) : markerEntries.get(mi++));
