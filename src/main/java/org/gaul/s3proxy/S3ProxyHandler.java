@@ -7610,6 +7610,39 @@ public class S3ProxyHandler {
                 "NoSuchUpload".equals(S3Exceptions.errorCodeOrStatus(e));
     }
 
+    /**
+     * Whether the store lists an upload of this key as in progress.  The
+     * key is the first that begins with itself, so its uploads lead the
+     * listing.
+     */
+    private static boolean isUploadOpen(BlobStore blobStore,
+            String containerName, String blobName, String uploadId) {
+        String keyMarker = null;
+        String uploadIdMarker = null;
+        while (true) {
+            var page = blobStore.listMultipartUploads(
+                    ListMultipartUploadsRequest.builder()
+                            .bucket(containerName)
+                            .prefix(blobName)
+                            .keyMarker(keyMarker)
+                            .uploadIdMarker(uploadIdMarker)
+                            .build());
+            for (var upload : page.uploads()) {
+                if (!blobName.equals(upload.key())) {
+                    return false;
+                }
+                if (uploadId.equals(upload.uploadId())) {
+                    return true;
+                }
+            }
+            if (!Boolean.TRUE.equals(page.isTruncated())) {
+                return false;
+            }
+            keyMarker = page.nextKeyMarker();
+            uploadIdMarker = page.nextUploadIdMarker();
+        }
+    }
+
     /** Completes an upload whose parts the caller holds as they are. */
     private void completeHeldMultipartUpload(HttpServletRequest request,
             HttpServletResponse response, final BlobStore blobStore,
@@ -7670,7 +7703,13 @@ public class S3ProxyHandler {
                         containerName, blobName, cmu)) {
                     return;
                 }
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
+                // Some stores list no parts for an upload that is gone, too.
+                // One still open is judged below like any other: the part
+                // the request names is not there.
+                if (!isUploadOpen(blobStore, containerName, blobName,
+                        uploadId)) {
+                    throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
+                }
             }
             SortedMap<Integer, CompleteMultipartUploadRequest.Part>
                     requestParts = cmu.parts() == null ? new TreeMap<>() :
