@@ -6738,7 +6738,14 @@ public class S3ProxyHandler {
                 // are one checksum to the digest check and two fields to
                 // the policy, and so verify the payload against a value
                 // the policy never saw.
-                var name = part.getName().toLowerCase(Locale.ROOT);
+                String partName = part.getName();
+                if (Strings.isNullOrEmpty(partName)) {
+                    // A part's Content-Disposition need not name it, nor
+                    // need it have one.  Such a part is no field of the
+                    // form, and S3 passes over it.
+                    continue;
+                }
+                var name = partName.toLowerCase(Locale.ROOT);
                 if (name.equals("file")) {
                     // TODO: buffers entire payload
                     // The bytes as they were sent: read as a string, they

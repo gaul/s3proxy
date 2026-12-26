@@ -809,6 +809,36 @@ public final class PostObjectTest {
                 .contains("<Code>MalformedPOSTRequest</Code>");
     }
 
+    /** A part without a name is no field, and S3 passes over it. */
+    @Test
+    public void testPartWithoutANameIsPassedOver() throws Exception {
+        blobStore.setContainerAccess(containerName,
+                BucketCannedACL.PUBLIC_READ_WRITE);
+        for (String header : List.of("Content-Disposition: form-data",
+                "Content-Disposition: form-data; name=\"\"",
+                "Content-Type: text/plain")) {
+            HttpResponse<String> response = httpClient.send(
+                    HttpRequest.newBuilder(URI.create(bucketUri))
+                            .header("Content-Type",
+                                    "multipart/form-data; boundary=" +
+                                    BOUNDARY)
+                            .POST(HttpRequest.BodyPublishers.ofString(
+                                    "--" + BOUNDARY + "\r\n" + header +
+                                    "\r\n\r\nvalue\r\n--" + BOUNDARY +
+                                    "\r\nContent-Disposition: form-data;" +
+                                    " name=\"key\"\r\n\r\nfoo.txt\r\n--" +
+                                    BOUNDARY + "\r\nContent-Disposition:" +
+                                    " form-data; name=\"file\";" +
+                                    " filename=\"x\"\r\n\r\nbar\r\n--" +
+                                    BOUNDARY + "--\r\n"))
+                            .build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).as(header).isEqualTo(204);
+            assertThat(blobStore.blobExists(containerName, "foo.txt"))
+                    .as(header).isTrue();
+            blobStore.removeBlob(containerName, "foo.txt");
+        }
+    }
+
     /**
      * The refusals of a form built wrong say what is wrong with it, as S3's
      * do.  Each was a 400 with no body, which a client reports as an
