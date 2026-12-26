@@ -46,6 +46,10 @@ public final class ChunkedInputStream extends FilterInputStream {
     private static final int MAX_LINE_LENGTH = 4096;
     private static final String CHECKSUM_TRAILER_PREFIX =
             "x-amz-checksum-";
+    /** The most the lines after the final chunk may come to.  They are held
+     * until the last of them, and a request declares a checksum and its
+     * signature there, a few hundred bytes. */
+    private static final int MAX_TRAILER_LENGTH = 64 * 1024;
     private static final String TRAILER_SIGNATURE = "x-amz-trailer-signature";
     /** The most the chunk buffer grows to before any of a chunk has arrived,
      * however large a chunk its header announces. */
@@ -238,10 +242,15 @@ public final class ChunkedInputStream extends FilterInputStream {
                 if (checksum != null) {
                     var signedTrailers = new StringBuilder();
                     String trailerSignature = null;
+                    int trailerLength = 0;
                     while (true) {
                         String trailerLine = readLine(delegate);
                         if (trailerLine == null || trailerLine.isEmpty()) {
                             break;
+                        }
+                        trailerLength += trailerLine.length() + 2;
+                        if (trailerLength > MAX_TRAILER_LENGTH) {
+                            throw malformed("trailers too long");
                         }
                         String[] trailer = trailerLine.split(":", 2);
                         if (trailer.length == 2 && trailer[0].trim()

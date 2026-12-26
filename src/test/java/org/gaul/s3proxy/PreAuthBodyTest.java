@@ -146,6 +146,49 @@ public final class PreAuthBodyTest {
         assertBudgetWhole();
     }
 
+    /**
+     * What frames an aws-chunked form comes from the budget as well: chunk
+     * extensions and trailers decode to nothing, so a count of what was
+     * decoded let any amount of either by.
+     */
+    @Test
+    public void testFormPostFramingCountsAgainstBudget() throws Exception {
+        start(S3Proxy.builder().preAuthBodyBudget(64 * 1024));
+
+        HttpResponse<String> response = postChunkedForm(
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                ("1;x=" + "A".repeat(3800) + "\r\na\r\n").repeat(30) +
+                "0\r\n\r\n");
+        assertThat(response.statusCode()).isEqualTo(503);
+        assertThat(response.body()).contains("<Code>SlowDown</Code>");
+
+        response = postChunkedForm("STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+                "0\r\n" + ("x-t: " + "A".repeat(3900) + "\r\n").repeat(30) +
+                "\r\n");
+        assertThat(response.statusCode()).isIn(400, 503);
+
+        // a form framed as clients frame one is still taken
+        String form = form("framed", 1024);
+        response = postChunkedForm("STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                Integer.toHexString(form.length()) + "\r\n" + form +
+                "\r\n0\r\n\r\n");
+        assertThat(response.statusCode()).isEqualTo(204);
+        assertBudgetWhole();
+    }
+
+    /** With a budget to spare, trailers alone cannot fill the heap. */
+    @Test
+    public void testFormPostTrailersAreBounded() throws Exception {
+        start(S3Proxy.builder().preAuthBodyBudget(64 * 1024 * 1024));
+
+        // The checksum of nothing is right, so only the length is wrong.
+        HttpResponse<String> response = postChunkedForm(
+                "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+                "0\r\n" + ("x-t: " + "A".repeat(3900) + "\r\n").repeat(30) +
+                "x-amz-checksum-crc32:AAAAAA==\r\n\r\n");
+        assertThat(response.statusCode()).isEqualTo(400);
+    }
+
     @Test
     public void testSignedBodyBeyondBudgetIsSlowDown() throws Exception {
         start(S3Proxy.builder().preAuthBodyBudget(64 * 1024));
@@ -203,7 +246,16 @@ public final class PreAuthBodyTest {
     /** An unsigned form uploading {@code size} bytes as {@code key}. */
     private HttpResponse<String> postForm(String key, int size)
             throws Exception {
-        String form = "--" + BOUNDARY + "\r\n" +
+        return httpClient.send(HttpRequest.newBuilder(
+                URI.create(base() + "/" + CONTAINER))
+                .header("Content-Type",
+                        "multipart/form-data; boundary=" + BOUNDARY)
+                .POST(HttpRequest.BodyPublishers.ofString(form(key, size)))
+                .build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String form(String key, int size) {
+        return "--" + BOUNDARY + "\r\n" +
                 "Content-Disposition: form-data; name=\"key\"\r\n\r\n" +
                 key + "\r\n" +
                 "--" + BOUNDARY + "\r\n" +
@@ -211,11 +263,18 @@ public final class PreAuthBodyTest {
                 " filename=\"f\"\r\n\r\n" +
                 "x".repeat(size) + "\r\n" +
                 "--" + BOUNDARY + "--\r\n";
+    }
+
+    /** An unsigned form whose body is sent in the aws-chunked frames given. */
+    private HttpResponse<String> postChunkedForm(String contentSha256,
+            String body) throws Exception {
         return httpClient.send(HttpRequest.newBuilder(
                 URI.create(base() + "/" + CONTAINER))
                 .header("Content-Type",
                         "multipart/form-data; boundary=" + BOUNDARY)
-                .POST(HttpRequest.BodyPublishers.ofString(form))
+                .header("x-amz-content-sha256", contentSha256)
+                .header("x-amz-trailer", "x-amz-checksum-crc32")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build(), HttpResponse.BodyHandlers.ofString());
     }
 }

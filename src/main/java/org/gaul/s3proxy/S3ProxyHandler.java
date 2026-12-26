@@ -2418,12 +2418,6 @@ public class S3ProxyHandler {
             throws IOException {
         String method = request.getMethod();
 
-        // An unsigned request encodes its body the same way a signed one
-        // does, so it is decoded the same way: this path answers before the
-        // authenticated one gets to, and a body left in its aws-chunked
-        // frames is stored with the frames in it.
-        is = maybeDecodeChunked(request, is);
-
         // The authenticated path refuses a name no bucket can have rather
         // than asking a backend about it, and so does this one: the two
         // disagreeing about what a bucket is called is how a request comes to
@@ -2650,8 +2644,13 @@ public class S3ProxyHandler {
                 String blobName = path[2];
                 setOperation(ctx, S3Operation.PUT_OBJECT);
                 checkPublicWriteAccess(blobStore, containerName);
-                handlePutBlob(request, response, is, blobStore, containerName,
-                        blobName);
+                // An unsigned request encodes its body the same way a signed
+                // one does, so it is decoded the same way: this path answers
+                // before the authenticated one gets to, and a body left in
+                // its aws-chunked frames is stored with the frames in it.
+                handlePutBlob(request, response,
+                        maybeDecodeChunked(request, is), blobStore,
+                        containerName, blobName);
                 return;
             }
             setOperation(ctx, S3Operation.PUT_OBJECT);
@@ -6823,8 +6822,11 @@ public class S3ProxyHandler {
         // to a chunk would hold a buffer for each byte.  Fill every buffer
         // instead, so that what is held is what is counted.
         // A form is read whole before its policy is checked, held before
-        // anything has said who sent it.
-        InputStream tracked = preAuthBodyBudget.track(request, is);
+        // anything has said who sent it.  The budget counts what arrives,
+        // aws-chunked framing and all: counting what is decoded from it
+        // would leave chunk extensions and trailers free.
+        InputStream tracked = maybeDecodeChunked(request,
+                preAuthBodyBudget.track(request, is));
         parser.parse(new InputStreamContentSource(tracked,
                 ByteBufferPool.SIZED_NON_POOLING) {
             @Override

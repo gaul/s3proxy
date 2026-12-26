@@ -427,6 +427,31 @@ public final class ChunkedInputStreamTest {
         }
     }
 
+    /** Trailers are held until the last, so there is an end to them. */
+    @Test
+    public void trailersWithoutEndAreRefused() throws Exception {
+        byte[] line = ("x-t: " + "A".repeat(3900) + "\r\n")
+                .getBytes(StandardCharsets.UTF_8);
+        var out = new ByteArrayOutputStream();
+        out.write("0\r\n".getBytes(StandardCharsets.UTF_8));
+        for (int i = 0; i < 1000; ++i) {
+            out.write(line);
+        }
+
+        var body = new ByteArrayInputStream(out.toByteArray());
+        try (var in = new ChunkedInputStream(body, MAX_CHUNK_SIZE,
+                "x-amz-checksum-crc32")) {
+            assertThatThrownBy(in::readAllBytes)
+                    .isInstanceOf(IOException.class)
+                    .hasCauseInstanceOf(S3ProxyException.class)
+                    .cause()
+                    .extracting(c -> ((S3ProxyException) c).getError())
+                    .isEqualTo(S3ErrorCode.INVALID_REQUEST);
+        }
+        // refused early on, not once all of them were read
+        assertThat(body.available()).isGreaterThan(900 * line.length);
+    }
+
     /**
      * The trailer of a signed upload is signed too, against the signature
      * of the final chunk; one with no signature, or the wrong one, is
