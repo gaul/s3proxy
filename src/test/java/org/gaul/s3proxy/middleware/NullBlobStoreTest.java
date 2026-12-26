@@ -23,6 +23,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,7 @@ import org.gaul.s3proxy.TestUtils;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.MD5;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.gaul.s3proxy.checksum.FlexChecksum;
@@ -53,6 +55,7 @@ import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -484,5 +487,33 @@ public final class NullBlobStoreTest {
         assertThat(blobStore.list(containerName).contents())
                 .extracting(S3Object::key).containsExactly(blobName);
         assertThat(blobStore.listMultipartUploads(containerName)).isEmpty();
+    }
+
+    /** The store beneath judges an anonymous read by the mark on it. */
+    @Test
+    public void testBlobMetadataHandsOnTheRequest() throws Exception {
+        String blobName = createRandomBlobName();
+        nullBlobStore.putBlob(makeRequest(containerName, blobName),
+                BYTE_SOURCE.openStream());
+        var requests = new ArrayList<GetObjectRequest>();
+        var recorder = NullBlobStore.newNullBlobStore(
+                new ForwardingBlobStore(blobStore) {
+                    @Override
+                    public ResponseInputStream<GetObjectResponse> getBlob(
+                            GetObjectRequest request) {
+                        requests.add(request);
+                        return super.getBlob(GetObjectRequest.builder()
+                                .bucket(request.bucket())
+                                .key(request.key()).build());
+                    }
+                });
+        recorder.blobMetadata(HeadObjectRequest.builder()
+                .bucket(containerName).key(blobName)
+                .sseCustomerKey("key")
+                .overrideConfiguration(SdkRequests.ONLY_IF_PUBLIC_READ)
+                .build());
+        assertThat(requests).hasSize(1);
+        assertThat(SdkRequests.onlyIfPublicRead(requests.get(0))).isTrue();
+        assertThat(requests.get(0).sseCustomerKey()).isEqualTo("key");
     }
 }

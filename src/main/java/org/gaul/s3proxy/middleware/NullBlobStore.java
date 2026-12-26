@@ -106,7 +106,19 @@ final class NullBlobStore extends ForwardingBlobStore {
 
     @Override
     public HeadObjectResponse blobMetadata(HeadObjectRequest request) {
-        try (var blob = getBlob(request.bucket(), request.key())) {
+        // with all the caller asked by: the mark of an anonymous read, on
+        // which the store beneath refuses a private object, and the key of
+        // one that is encrypted under the caller's
+        try (var blob = getBlob(GetObjectRequest.builder()
+                .bucket(request.bucket())
+                .key(request.key())
+                .versionId(request.versionId())
+                .sseCustomerAlgorithm(request.sseCustomerAlgorithm())
+                .sseCustomerKey(request.sseCustomerKey())
+                .sseCustomerKeyMD5(request.sseCustomerKeyMD5())
+                .overrideConfiguration(request.overrideConfiguration()
+                        .orElse(null))
+                .build())) {
             return SdkResponses.toHead(blob.response());
         } catch (IOException ioe) {
             throw new UncheckedIOException(ioe);
