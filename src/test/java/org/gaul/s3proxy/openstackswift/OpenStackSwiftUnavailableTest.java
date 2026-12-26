@@ -19,6 +19,7 @@ package org.gaul.s3proxy.openstackswift;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -29,6 +30,7 @@ import com.google.common.base.Suppliers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Credentials;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
@@ -37,6 +39,15 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
+import software.amazon.awssdk.services.s3.model.ListBucketsRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 /**
  * Swift throttling or unable to serve answers 429, 498 -- what its ratelimit
@@ -108,6 +119,82 @@ public final class OpenStackSwiftUnavailableTest {
                                             .isEqualTo(400);
                                     assertThat(S3Exceptions.errorCode(e))
                                             .isEqualTo(entry.getValue());
+                                });
+            }
+        }
+    }
+
+    /**
+     * openstack4j tells a caller nothing of the status of most requests, and
+     * the store took what was missing from the answer for a container or an
+     * object that was: NoSuchBucket for a bucket Swift could not look up,
+     * and success for the delete of one.
+     */
+    @Test
+    public void testUnavailableIsNotAbsent() {
+        status = 503;
+        try (BlobStore blobStore = store()) {
+            Map<String, ThrowingCallable> calls = Map.ofEntries(
+                    Map.entry("list buckets", blobStore::list),
+                    Map.entry("list buckets by page", () -> blobStore.list(
+                            ListBucketsRequest.builder().build())),
+                    Map.entry("head bucket", () -> blobStore.headBucket(
+                            HeadBucketRequest.builder().bucket("bucket")
+                                    .build())),
+                    Map.entry("bucket exists",
+                            () -> blobStore.containerExists("bucket")),
+                    Map.entry("bucket access",
+                            () -> blobStore.getContainerAccess("bucket")),
+                    Map.entry("set bucket access",
+                            () -> blobStore.setContainerAccess("bucket",
+                                    BucketCannedACL.PRIVATE)),
+                    Map.entry("delete bucket", () -> blobStore.deleteBucket(
+                            DeleteBucketRequest.builder().bucket("bucket")
+                                    .build())),
+                    Map.entry("list objects",
+                            () -> blobStore.list("bucket")),
+                    Map.entry("get", () -> blobStore.getBlob(
+                            GetObjectRequest.builder().bucket("bucket")
+                                    .key("key").build())),
+                    Map.entry("get if match", () -> blobStore.getBlob(
+                            GetObjectRequest.builder().bucket("bucket")
+                                    .key("key").ifMatch("etag").build())),
+                    Map.entry("head", () -> blobStore.blobMetadata("bucket",
+                            "key")),
+                    Map.entry("exists", () -> blobStore.blobExists("bucket",
+                            "key")),
+                    Map.entry("put", () -> blobStore.putBlob(
+                            PutObjectRequest.builder().bucket("bucket")
+                                    .key("key").contentLength(1L)
+                                    .contentMD5("AAAAAAAAAAAAAAAAAAAAAA==")
+                                    .build(),
+                            new ByteArrayInputStream(new byte[1]))),
+                    Map.entry("copy", () -> blobStore.copyBlob(
+                            CopyObjectRequest.builder()
+                                    .sourceBucket("bucket").sourceKey("key")
+                                    .destinationBucket("bucket")
+                                    .destinationKey("copy").build())),
+                    Map.entry("delete", () -> blobStore.removeBlob(
+                            DeleteObjectRequest.builder().bucket("bucket")
+                                    .key("key").build())),
+                    Map.entry("create upload",
+                            () -> blobStore.initiateMultipartUpload(
+                                    CreateMultipartUploadRequest.builder()
+                                            .bucket("bucket").key("key")
+                                            .build())),
+                    Map.entry("list uploads",
+                            () -> blobStore.listMultipartUploads("bucket")));
+            for (var call : calls.entrySet()) {
+                assertThatThrownBy(call.getValue())
+                        .as(call.getKey())
+                        .isInstanceOfSatisfying(AwsServiceException.class,
+                                e -> {
+                                    assertThat(e.statusCode())
+                                            .as(call.getKey())
+                                            .isEqualTo(503);
+                                    assertThat(S3Exceptions.errorCode(e))
+                                            .as(call.getKey())
+                                            .isEqualTo("ServiceUnavailable");
                                 });
             }
         }
