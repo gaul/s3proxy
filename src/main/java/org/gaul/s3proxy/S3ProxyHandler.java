@@ -6223,8 +6223,9 @@ public class S3ProxyHandler {
             }
         }
 
-        copyRequest.copySourceIfMatch(
-                request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_MATCH));
+        checkCopySourceIfNoneMatchAny(request, blobStore, sourceContainerName,
+                sourceBlobName, sourceVersionId);
+        copyRequest.copySourceIfMatch(copySourceIfMatch(request));
         copyRequest.copySourceIfNoneMatch(
                 request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH));
         long ifModifiedSince = copySourceIfModifiedSince(request);
@@ -6232,8 +6233,7 @@ public class S3ProxyHandler {
             copyRequest.copySourceIfModifiedSince(
                     Instant.ofEpochMilli(ifModifiedSince));
         }
-        long ifUnmodifiedSince = copySourceDateHeader(request,
-                AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+        long ifUnmodifiedSince = copySourceIfUnmodifiedSince(request);
         if (ifUnmodifiedSince != -1) {
             copyRequest.copySourceIfUnmodifiedSince(
                     Instant.ofEpochMilli(ifUnmodifiedSince));
@@ -8571,6 +8571,8 @@ public class S3ProxyHandler {
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
 
+        checkCopySourceIfNoneMatchAny(request, blobStore, sourceContainerName,
+                sourceBlobName, sourceVersionId);
         if (blobStore.supportsCopyMultipartPart()) {
             // Backends report overlong ranges inconsistently; enforce the
             // same InvalidRange semantics as the emulated path below, which
@@ -8601,8 +8603,8 @@ public class S3ProxyHandler {
                 }
             }
             long nativeIfModifiedSince = copySourceIfModifiedSince(request);
-            long nativeIfUnmodifiedSince = copySourceDateHeader(request,
-                    AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+            long nativeIfUnmodifiedSince =
+                    copySourceIfUnmodifiedSince(request);
             var partCopyRequest = UploadPartCopyRequest.builder()
                     .sourceBucket(sourceContainerName)
                     .sourceKey(sourceBlobName)
@@ -8612,8 +8614,7 @@ public class S3ProxyHandler {
                     .uploadId(uploadId)
                     .partNumber(partNumber)
                     .copySourceRange(rawCopySourceRange)
-                    .copySourceIfMatch(request.getHeader(
-                            AwsHttpHeaders.COPY_SOURCE_IF_MATCH))
+                    .copySourceIfMatch(copySourceIfMatch(request))
                     .copySourceIfNoneMatch(request.getHeader(
                             AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH))
                     .copySourceIfModifiedSince(nativeIfModifiedSince == -1 ?
@@ -8682,13 +8683,11 @@ public class S3ProxyHandler {
                 throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
             }
 
-            String ifMatch = request.getHeader(
-                    AwsHttpHeaders.COPY_SOURCE_IF_MATCH);
+            String ifMatch = copySourceIfMatch(request);
             String ifNoneMatch = request.getHeader(
                     AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH);
             long ifModifiedSince = copySourceIfModifiedSince(request);
-            long ifUnmodifiedSince = copySourceDateHeader(request,
-                    AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+            long ifUnmodifiedSince = copySourceIfUnmodifiedSince(request);
             if (eTag != null) {
                 eTag = maybeQuoteETag(eTag);
                 // Both sides quoted, as the store's own copy compares them.
@@ -9727,6 +9726,66 @@ public class S3ProxyHandler {
                 AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
         return request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH) ==
                 null ? date : -1;
+    }
+
+    /**
+     * The x-amz-copy-source-if-match ETag, or null where there is none to
+     * compare.  "*" is any source that exists, which the copy finds out for
+     * itself; compared as an ETag it matched no source at all.
+     */
+    @Nullable
+    private static String copySourceIfMatch(HttpServletRequest request) {
+        String ifMatch = request.getHeader(
+                AwsHttpHeaders.COPY_SOURCE_IF_MATCH);
+        return "*".equals(ifMatch) ? null : ifMatch;
+    }
+
+    /**
+     * The x-amz-copy-source-if-unmodified-since date, or -1 where there is
+     * none to consult: S3 does not beside an if-match that holds, which "*"
+     * does.  One naming an ETag goes to the store, which knows whether it
+     * holds.
+     */
+    private static long copySourceIfUnmodifiedSince(
+            HttpServletRequest request) {
+        long date = copySourceDateHeader(request,
+                AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+        return "*".equals(request.getHeader(
+                AwsHttpHeaders.COPY_SOURCE_IF_MATCH)) ? -1 : date;
+    }
+
+    /**
+     * Refuses a copy whose x-amz-copy-source-if-none-match is "*", which no
+     * source that exists meets.  Nothing is copied either way, so the source
+     * is only looked at: a missing one is NoSuchKey, as on S3, and one under
+     * a customer's key answers to that key first.
+     */
+    private static void checkCopySourceIfNoneMatchAny(
+            HttpServletRequest request, BlobStore blobStore,
+            String containerName, String blobName,
+            @Nullable String versionId) {
+        if (!"*".equals(request.getHeader(
+                AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH))) {
+            return;
+        }
+        String algorithm = request.getHeader(AwsHttpHeaders
+                .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM);
+        String key = request.getHeader(AwsHttpHeaders
+                .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY);
+        String keyMD5 = request.getHeader(AwsHttpHeaders
+                .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5);
+        HeadObjectResponse source = blobStore.blobMetadata(
+                HeadObjectRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(versionId)
+                        .sseCustomerAlgorithm(algorithm)
+                        .sseCustomerKey(key)
+                        .sseCustomerKeyMD5(keyMD5)
+                        .build());
+        CustomerKeys.enforce(source.sseCustomerKeyMD5(), algorithm, key,
+                keyMD5);
+        throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
     }
 
     /** Whether one side of a byte range is empty or all digits. */

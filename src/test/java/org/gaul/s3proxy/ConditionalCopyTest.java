@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.net.URI;
+import java.time.Instant;
 import java.util.Random;
 
 import org.gaul.s3proxy.auth.AuthenticationType;
@@ -199,5 +200,58 @@ public final class ConditionalCopyTest {
                 .copySourceIfMatch(sourceETag)
                 .ifMatch(destETag));
         assertThat(readDest()).isEqualTo(CONTENT);
+    }
+
+    /**
+     * "*" stands for any source on the x-amz-copy-source conditions, as S3
+     * takes it.  Compared as an ETag it matched none, so that if-match
+     * always refused the copy and if-none-match never did.
+     */
+    @Test
+    public void testSourceWildcards() {
+        client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(SOURCE)
+                .destinationBucket(containerName).destinationKey(DEST)
+                .copySourceIfMatch("*")
+                .copySourceIfUnmodifiedSince(Instant.EPOCH));
+        assertThat(readDest()).isEqualTo(CONTENT);
+
+        putDest(OLD);
+        assertStatus(412, "PreconditionFailed", () -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(SOURCE)
+                .destinationBucket(containerName).destinationKey(DEST)
+                .copySourceIfNoneMatch("*")));
+        assertThat(readDest()).isEqualTo(OLD);
+
+        assertStatus(404, "NoSuchKey", () -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("missing")
+                .destinationBucket(containerName).destinationKey(DEST)
+                .copySourceIfNoneMatch("*")));
+    }
+
+    @Test
+    public void testPartSourceWildcards() {
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(DEST)).uploadId();
+        assertThat(client.uploadPartCopy(b -> b
+                .sourceBucket(containerName).sourceKey(SOURCE)
+                .destinationBucket(containerName).destinationKey(DEST)
+                .uploadId(uploadId).partNumber(1)
+                .copySourceIfMatch("*")).copyPartResult().eTag()).isNotNull();
+        assertStatus(412, "PreconditionFailed", () -> client.uploadPartCopy(
+                b -> b.sourceBucket(containerName).sourceKey(SOURCE)
+                        .destinationBucket(containerName).destinationKey(DEST)
+                        .uploadId(uploadId).partNumber(2)
+                        .copySourceIfNoneMatch("*")));
+    }
+
+    private static void assertStatus(int status, String code,
+            Runnable call) {
+        assertThatThrownBy(call::run).isInstanceOfSatisfying(
+                S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(status);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo(code);
+                });
     }
 }
