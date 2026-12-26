@@ -4534,6 +4534,26 @@ public final class AwsSdkTest {
         assertThat(copy.copyObjectResult().eTag()).isEqualTo(head.eTag());
     }
 
+    /** The bucket is what is missing, not the source, which is there. */
+    @Test
+    public void testCopyObjectToAMissingBucket() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("copy-source"),
+                RequestBody.fromString("content"));
+        String missing = createRandomContainerName();
+        for (String directive : List.of("COPY", "REPLACE")) {
+            assertThatThrownBy(() -> client.copyObject(b -> b
+                    .sourceBucket(containerName).sourceKey("copy-source")
+                    .destinationBucket(missing).destinationKey("copy")
+                    .metadataDirective(directive)))
+                    .as(directive)
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(404);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("NoSuchBucket");
+                    });
+        }
+    }
+
     /**
      * REPLACE replaces the content headers with the rest of the metadata: S3
      * clears those the copy does not name.  Azure kept all of the source's,

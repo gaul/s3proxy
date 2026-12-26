@@ -1315,7 +1315,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         }
         HeadObjectResponse metadata = blobMetadataIfPresent(container, name);
         if (metadata == null) {
-            throw S3Exceptions.noSuchKey(container, name, "while copying");
+            throw absentFromCopy(request);
         }
         String eTag = metadata.eTag();
         if (eTag != null) {
@@ -1340,6 +1340,22 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                 throw preconditionFailed();
             }
         }
+    }
+
+    /**
+     * What a copy that Swift answered 404 did not find.  Swift says no more
+     * than that, and it may be either container as well as the source.  S3
+     * names the destination first.
+     */
+    private S3Exception absentFromCopy(CopyObjectRequest request) {
+        for (String container : List.of(request.destinationBucket(),
+                request.sourceBucket())) {
+            if (!containerExists(container)) {
+                return S3Exceptions.noSuchBucket(container, "while copying");
+            }
+        }
+        return S3Exceptions.noSuchKey(request.sourceBucket(),
+                request.sourceKey(), "while copying");
     }
 
     private static S3Exception preconditionFailed() {
@@ -1398,8 +1414,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                         objectPath(fromContainer, fromName),
                         HttpHeaders.CONTENT_LENGTH, "0"))) {
             if (response.status() == STATUS_NOT_FOUND) {
-                throw S3Exceptions.noSuchKey(fromContainer, fromName,
-                        "while copying");
+                throw absentFromCopy(request);
             } else if (!response.isSuccess()) {
                 throw translate(response, fromContainer, fromName);
             }
