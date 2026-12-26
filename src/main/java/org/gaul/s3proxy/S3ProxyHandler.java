@@ -1480,27 +1480,8 @@ public class S3ProxyHandler {
         // Emit NotImplemented for unknown x-amz- headers.  This comes after
         // authentication so that a header the request did not sign is
         // refused as that, 403, the way S3 refuses it, rather than as a
-        // feature the proxy lacks -- and so that only a caller who has
-        // authenticated learns which headers the proxy knows.
-        for (String headerName : Collections.list(request.getHeaderNames())) {
-            headerName = headerName.toLowerCase();
-            if (ignoreUnknownHeaders) {
-                continue;
-            }
-            if (!headerName.startsWith("x-amz-")) {
-                continue;
-            }
-            if (headerName.startsWith(USER_METADATA_PREFIX)) {
-                continue;
-            }
-            if (!SUPPORTED_X_AMZ_HEADERS.contains(headerName) &&
-                    !(stsHandler != null && headerName.equals(
-                            AwsHttpHeaders.SECURITY_TOKEN))) {
-                logger.error("Unknown header {} with URI {}",
-                        headerName, request.getRequestURI());
-                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
-            }
-        }
+        // feature the proxy lacks.
+        checkUnknownHeaders(request);
 
         // Validate container name
         if (uri.equals("/")) {
@@ -2407,6 +2388,30 @@ public class S3ProxyHandler {
         }
     }
 
+    /**
+     * Refuses an x-amz- header the proxy does not know, which asks for
+     * something the request would otherwise be answered success without.
+     */
+    private void checkUnknownHeaders(HttpServletRequest request) {
+        if (ignoreUnknownHeaders) {
+            return;
+        }
+        for (String headerName : Collections.list(request.getHeaderNames())) {
+            headerName = headerName.toLowerCase(Locale.ROOT);
+            if (!headerName.startsWith("x-amz-") ||
+                    headerName.startsWith(USER_METADATA_PREFIX)) {
+                continue;
+            }
+            if (!SUPPORTED_X_AMZ_HEADERS.contains(headerName) &&
+                    !(stsHandler != null && headerName.equals(
+                            AwsHttpHeaders.SECURITY_TOKEN))) {
+                logger.error("Unknown header {} with URI {}",
+                        headerName, request.getRequestURI());
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+            }
+        }
+    }
+
     private void doHandleAnonymous(HttpServletRequest request,
             HttpServletResponse response, InputStream is, String uri,
             String[] path, BlobStore blobStore, @Nullable RequestContext ctx)
@@ -2442,6 +2447,10 @@ public class S3ProxyHandler {
             checkNoResponseHeaderOverrides(request);
         }
 
+        // A header left unread is a request half answered whoever sent it: an
+        // append, x-amz-write-offset-bytes, was carried out as an ordinary
+        // PUT and replaced the object it was to add to.
+        checkUnknownHeaders(request);
         checkVersionId(request, blobStore);
         // Asked of an unsigned request for the reason it is asked of a signed
         // one: the store either performs the encryption these headers name or
