@@ -6298,7 +6298,8 @@ public class S3ProxyHandler {
                     // be reported back as the object's checksum.
                     if (!startsWithIgnoreCase(key,
                             FlexChecksum.METADATA_PREFIX)) {
-                        userMetadata.put(key, headerValue);
+                        userMetadata.put(key,
+                                userMetadataValue(request, headerName));
                     }
                 }
             }
@@ -9497,6 +9498,16 @@ public class S3ProxyHandler {
             @Nullable Instant expires) {
     }
 
+    /**
+     * The value of an x-amz-meta- header, one sent on several lines joined
+     * with commas as S3 stores it and as both signatures sign it.
+     */
+    private static String userMetadataValue(HttpServletRequest request,
+            String headerName) {
+        return String.join(",", Collections.list(
+                request.getHeaders(headerName)));
+    }
+
     private static RequestContentMetadata parseContentMetadata(
             HttpServletRequest request,
             @Nullable FlexChecksum checksum,
@@ -9511,7 +9522,7 @@ public class S3ProxyHandler {
                     continue;
                 }
                 userMetadata.put(key,
-                        Strings.nullToEmpty(request.getHeader(headerName)));
+                        userMetadataValue(request, headerName));
             }
         }
         if (checksum != null && checksumValue != null) {

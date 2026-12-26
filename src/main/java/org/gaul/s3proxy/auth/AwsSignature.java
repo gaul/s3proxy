@@ -498,9 +498,11 @@ public final class AwsSignature {
             // first line alone, so a signed value cut at one of its commas
             // would verify and yet say something else -- an
             // x-amz-copy-source of bucket/a,b copying bucket/a.  Refuse the
-            // repeat, save for the one such header the handlers read line
-            // by line, which an AWS SDK may split.
+            // repeat, save for those the handlers read every line of: the
+            // object attributes, which an AWS SDK may split, and user
+            // metadata, which is stored joined the way it is signed.
             if (values.size() > 1 && header.startsWith("x-amz-") &&
+                    !header.startsWith("x-amz-meta-") &&
                     !header.equals(AwsHttpHeaders.OBJECT_ATTRIBUTES)) {
                 throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
                         "The request repeats a header it declares as" +
