@@ -3339,7 +3339,10 @@ public final class GCloudBlobStore implements BlobStore {
                 return S3Exceptions.noSuchBucket(container, "", se);
             }
         }
-        case 412 -> {
+        // GCS answers a write whose ifGenerationNotMatch does not hold 304,
+        // as it does a read, where S3 answers either sort of condition on a
+        // write 412.  The store evaluates the conditions of a read itself.
+        case 304, 412 -> {
             return S3Exceptions.fromStatusCode(412, se);
         }
         case 401, 403 -> {

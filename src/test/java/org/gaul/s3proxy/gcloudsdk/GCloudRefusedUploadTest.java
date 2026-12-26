@@ -153,6 +153,29 @@ public final class GCloudRefusedUploadTest {
         assertThat(sessions).hasValue(1);
     }
 
+    /**
+     * GCS answers an ifGenerationNotMatch that does not hold 304, whichever
+     * way the object is sent.
+     */
+    @Test
+    public void testPutBlobFailedNotMatchIsPreconditionFailed() {
+        refusal = 304;
+        try (BlobStore blobStore = store()) {
+            for (long contentLength : new long[] {5, LARGE}) {
+                assertThatThrownBy(() -> blobStore.putBlob(put(contentLength),
+                        stream("hello")))
+                        .isInstanceOfSatisfying(S3Exception.class,
+                                s3e -> assertThat(s3e.statusCode())
+                                        .isEqualTo(412))
+                        .satisfies(
+                                GCloudRefusedUploadTest::assertNamesNoSession);
+            }
+        }
+
+        assertThat(directUploads).hasValue(1);
+        assertThat(sessions).hasValue(1);
+    }
+
     @Test
     public void testUploadPartRefusalDoesNotNameTheSession() {
         var mpu = new MultipartUpload(UPLOAD_ID,
@@ -238,6 +261,10 @@ public final class GCloudRefusedUploadTest {
         } else {
             status = 404;
             response = "{\"error\":{\"code\":404,\"message\":\"Not Found\"}}";
+        }
+        if (status == 304) {
+            // which has no body
+            response = "";
         }
         byte[] body = response.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type",
