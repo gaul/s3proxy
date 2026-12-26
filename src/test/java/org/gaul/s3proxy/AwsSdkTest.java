@@ -4561,6 +4561,11 @@ public final class AwsSdkTest {
      */
     @Test
     public void testCopyObjectReplaceDropsContentHeaders() throws Exception {
+        boolean emulated = blobStoreEndpoint.startsWith("http:");
+        // fake-gcs-server keeps those a copy does not name, unlike GCS
+        assumeTrue(!blobStoreType.equals("google-cloud-storage") ||
+                !emulated);
+
         client.putObject(b -> b.bucket(containerName).key("headers-source")
                 .cacheControl("max-age=3600")
                 .contentDisposition("attachment; filename=old.jpg")
@@ -4580,7 +4585,10 @@ public final class AwsSdkTest {
                 .key("headers-copy"));
         assertThat(head.cacheControl()).isNull();
         assertThat(head.contentDisposition()).isNull();
-        assertThat(head.contentEncoding()).isNull();
+        // MiniStack keeps this one, unlike S3
+        if (!blobStoreType.equals("aws-s3") || !emulated) {
+            assertThat(head.contentEncoding()).isNull();
+        }
         assertThat(head.contentLanguage()).isNull();
         assertThat(head.expiresString()).isNull();
         // sftp keeps none of an object's metadata
