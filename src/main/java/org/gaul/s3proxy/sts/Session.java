@@ -88,6 +88,10 @@ public final class Session {
                         Map.of());
                 requireBucket("s3:PutBucketVersioning", bucket, Map.of());
             }
+            if (request.getHeader(AwsHttpHeaders.OBJECT_OWNERSHIP) != null) {
+                requireBucket("s3:PutBucketOwnershipControls", bucket,
+                        Map.of());
+            }
         }
         case DELETE_BUCKET -> requireBucket("s3:DeleteBucket", bucket,
                 Map.of());

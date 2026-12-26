@@ -153,6 +153,28 @@ public final class SessionTest {
         }
     }
 
+    /** S3 refuses it whichever ownership the bucket is created with. */
+    @Test
+    public void testCreateBucketOwnershipNeedsItsAction() {
+        Session create = session("""
+                {"Statement": {"Effect": "Allow", "Action": "s3:CreateBucket",
+                  "Resource": "arn:aws:s3:::b"}}""");
+        Session ownership = session("""
+                {"Statement": {"Effect": "Allow",
+                  "Action": ["s3:CreateBucket",
+                             "s3:PutBucketOwnershipControls"],
+                  "Resource": "arn:aws:s3:::b"}}""");
+        create.authorize(S3Operation.CREATE_BUCKET, request(Map.of()), "b",
+                null);
+        for (String value : List.of("ObjectWriter", "BucketOwnerEnforced")) {
+            var headers = Map.of(AwsHttpHeaders.OBJECT_OWNERSHIP, value);
+            assertDenied(() -> create.authorize(S3Operation.CREATE_BUCKET,
+                    request(headers), "b", null));
+            ownership.authorize(S3Operation.CREATE_BUCKET, request(headers),
+                    "b", null);
+        }
+    }
+
     private static Session session(String policy) {
         return new Session(new SessionToken("parent", "ASIAEXAMPLE",
                 Instant.MAX, "n", policy), SessionPolicy.parse(policy));
