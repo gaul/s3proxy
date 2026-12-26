@@ -6868,14 +6868,11 @@ public class S3ProxyHandler {
         // policy is answered as S3 answers it: the upload proceeds only when
         // the bucket grants AllUsers WRITE, and is refused otherwise.
         if (policy == null && signature == null && identity == null) {
-            // As for an anonymous PUT: leave to add an object is not leave
-            // to publish it.
-            String acl = fields.get("acl");
-            if (!Strings.isNullOrEmpty(acl) &&
-                    !acl.equalsIgnoreCase("private")) {
-                throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
-            }
             checkPublicWriteAccess(anonymousBlobStore, containerName);
+            // Leave to add an object is not leave to publish it, so the
+            // object is private whatever ACL the form asks for.  s3-tests
+            // expects such a form to be taken rather than refused.
+            fields.remove("acl");
             finishPostBlob(request, response, anonymousBlobStore,
                     containerName, blobName, contentType, fields, payload,
                     checksum, checksumValue);

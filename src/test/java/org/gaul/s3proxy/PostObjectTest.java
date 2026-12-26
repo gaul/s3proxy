@@ -230,10 +230,9 @@ public final class PostObjectTest {
         blobStore.setContainerAccess(containerName,
                 BucketCannedACL.PUBLIC_READ_WRITE);
         assertThat(postUnsigned("key", "foo.txt", "acl", "public-read")
-                .statusCode()).isEqualTo(403);
-        assertThat(blobStore.blobExists(containerName, "foo.txt")).isFalse();
-        assertThat(postUnsigned("key", "foo.txt", "acl", "private")
                 .statusCode()).isEqualTo(204);
+        assertThat(blobStore.getBlobAccess(containerName, "foo.txt"))
+                .isEqualTo(ObjectCannedACL.PRIVATE);
     }
 
     /** The browser has nowhere to show a body, so the form picks a status. */
