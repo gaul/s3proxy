@@ -269,8 +269,15 @@ public final class ChunkedInputStream extends FilterInputStream {
                 finished = true;
                 return -1;
             }
-            // consume trailing \r\n
-            readLine(delegate);
+            // The line ending that closes the chunk.  Anything before it is
+            // more than the header announced; skipped, it left the object
+            // short of what the client sent, and reported it stored.
+            String extra = readLine(delegate);
+            if (extra != null && !extra.isEmpty()) {
+                currentLength = 0;
+                throw new IOException(new S3ProxyException(
+                        S3ErrorCode.INCOMPLETE_BODY));
+            }
         }
         return chunk[currentIndex++] & 0xFF;
     }

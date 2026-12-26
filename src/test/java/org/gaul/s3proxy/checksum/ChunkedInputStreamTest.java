@@ -606,4 +606,25 @@ public final class ChunkedInputStreamTest {
         }
         return -1;
     }
+
+    /**
+     * Bytes past the size a chunk's header gave are data the object would be
+     * missing.  They were skipped, and the upload answered 200; S3 answers
+     * IncompleteBody.
+     */
+    @Test
+    public void chunkLongerThanItsHeaderIsRejected() throws IOException {
+        byte[] body = "5\r\nhelloextra\r\n0\r\n\r\n".getBytes(
+                StandardCharsets.UTF_8);
+
+        try (var in = new ChunkedInputStream(new ByteArrayInputStream(body),
+                MAX_CHUNK_SIZE)) {
+            assertThatThrownBy(in::readAllBytes)
+                    .isInstanceOf(IOException.class)
+                    .hasCauseInstanceOf(S3ProxyException.class)
+                    .cause()
+                    .extracting(c -> ((S3ProxyException) c).getError())
+                    .isEqualTo(S3ErrorCode.INCOMPLETE_BODY);
+        }
+    }
 }
