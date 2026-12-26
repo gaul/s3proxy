@@ -43,6 +43,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
@@ -2283,6 +2284,78 @@ public final class AwsSdkTest {
         }
         assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
                 .key(key)).asUtf8String()).isEqualTo("second");
+    }
+
+    /**
+     * Pages of a delimited listing join up wherever they end, on a key or
+     * on a common prefix, with and without a prefix to list.  Azure listed
+     * nothing after a common prefix when there was one, and a versioned
+     * listing passed over a common prefix that a page ended just before.
+     */
+    @Test
+    public void testListPagesAcrossCommonPrefixes() throws Exception {
+        for (String key : List.of("a-1", "a.txt", "a/1", "a/2", "aa", "ab/1",
+                "ab/2", "b")) {
+            client.putObject(b -> b.bucket(containerName).key(key),
+                    RequestBody.empty());
+        }
+        for (String prefix : new String[] {null, "a"}) {
+            var expected = new ArrayList<String>(
+                    List.of("a-1", "a.txt", "a/", "aa", "ab/"));
+            if (prefix == null) {
+                expected.add("b");
+            }
+            for (int maxKeys = 1; maxKeys <= 6; ++maxKeys) {
+                int pageKeys = maxKeys;
+                var namesV1 = new ArrayList<String>();
+                String marker = null;
+                do {
+                    String pageMarker = marker;
+                    var page = client.listObjects(b -> b.bucket(containerName)
+                            .prefix(prefix).delimiter("/").maxKeys(pageKeys)
+                            .marker(pageMarker));
+                    var names = new TreeSet<String>();
+                    page.contents().forEach(object ->
+                            names.add(object.key()));
+                    page.commonPrefixes().forEach(group ->
+                            names.add(group.prefix()));
+                    namesV1.addAll(names);
+                    marker = page.nextMarker();
+                } while (marker != null);
+                assertThat(namesV1).as("V1 prefix %s max-keys %s", prefix,
+                        maxKeys).isEqualTo(expected);
+
+                var namesV2 = new ArrayList<String>();
+                for (var page : client.listObjectsV2Paginator(b -> b
+                        .bucket(containerName).prefix(prefix).delimiter("/")
+                        .maxKeys(pageKeys))) {
+                    var names = new TreeSet<String>();
+                    page.contents().forEach(object ->
+                            names.add(object.key()));
+                    page.commonPrefixes().forEach(group ->
+                            names.add(group.prefix()));
+                    namesV2.addAll(names);
+                }
+                assertThat(namesV2).as("V2 prefix %s max-keys %s", prefix,
+                        maxKeys).isEqualTo(expected);
+            }
+        }
+        // a start-after before the prefix, and one after all it covers
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName)
+                .prefix("ab").startAfter("a-1")).contents())
+                .extracting(S3Object::key).containsExactly("ab/1", "ab/2");
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName)
+                .prefix("a").startAfter("b")).contents()).isEmpty();
+        // S3 lists no common prefix that start-after lies in
+        for (String startAfter : List.of("a/", "a/1", "a/2")) {
+            var page = client.listObjectsV2(b -> b.bucket(containerName)
+                    .prefix("a").delimiter("/").startAfter(startAfter));
+            assertThat(page.contents()).as(startAfter)
+                    .extracting(S3Object::key).containsExactly("aa");
+            assertThat(page.commonPrefixes()).as(startAfter)
+                    .extracting(group -> group.prefix())
+                    .containsExactly("ab/");
+        }
     }
 
     /** A delimiter of several characters groups keys where it occurs. */

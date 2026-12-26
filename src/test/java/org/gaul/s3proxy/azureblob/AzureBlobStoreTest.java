@@ -168,6 +168,34 @@ public final class AzureBlobStoreTest {
         assertThat(requested).containsExactly((String) null);
     }
 
+    /** A start-after in a common prefix starts past all it covers. */
+    @Test
+    public void testStartsPastTheCommonPrefixStartAfterLiesIn() {
+        assertThat(AzureBlobStore.startFrom("a/", "a", "/")).isEqualTo("a0");
+        assertThat(AzureBlobStore.startFrom("a/b/c", null, "/"))
+                .isEqualTo("a0");
+        assertThat(AzureBlobStore.startFrom("a/b/c", "a/", "/"))
+                .isEqualTo("a/b0");
+        assertThat(AzureBlobStore.startFrom("a--b", null, "--"))
+                .isEqualTo("a-.");
+        // in none: a name, a flat listing, and one after the prefix
+        assertThat(AzureBlobStore.startFrom("a/b", "a/", "/"))
+                .isEqualTo("a/b");
+        assertThat(AzureBlobStore.startFrom("a/b", null, null))
+                .isEqualTo("a/b");
+        assertThat(AzureBlobStore.startFrom("c/b", "b", "/"))
+                .isEqualTo("c/b");
+        // before every name there is to list
+        assertThat(AzureBlobStore.startFrom("a/b", "b", "/")).isNull();
+        assertThat(AzureBlobStore.startFrom("a", "ab", null)).isNull();
+        assertThat(AzureBlobStore.startFrom(null, "a", "/")).isNull();
+        // no character comes right after these
+        assertThat(AzureBlobStore.startFrom("a\uFFFF", null, "\uFFFF"))
+                .isEqualTo("a\uFFFF");
+        assertThat(AzureBlobStore.startFrom("a\uD7FF", null, "\uD7FF"))
+                .isEqualTo("a\uD7FF");
+    }
+
     /**
      * A delimiter rolls the blobs start-after names up into the prefix it
      * lives under, so the page comes back naming a prefix S3 has already

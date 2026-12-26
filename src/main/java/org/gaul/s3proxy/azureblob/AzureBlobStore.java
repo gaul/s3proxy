@@ -689,7 +689,8 @@ public final class AzureBlobStore implements BlobStore {
         // the error this parameter exists to avoid.  Pass the continuation
         // token through verbatim: decoding it corrupts one containing '+'
         // (turned into a space) or '%'.
-        azureOptions.setStartFrom(startAfter);
+        azureOptions.setStartFrom(startFrom(startAfter, request.prefix(),
+                request.delimiter()));
         var marker = request.continuationToken();
 
         var contents = ImmutableList.<S3Object>builder();
@@ -754,7 +755,8 @@ public final class AzureBlobStore implements BlobStore {
         int maxKeys = request.maxKeys() == null ? 1000 : request.maxKeys();
         var options = new ListBlobsOptions()
                 .setPrefix(request.prefix())
-                .setStartFrom(after)
+                .setStartFrom(startFrom(after, request.prefix(),
+                        request.delimiter()))
                 .setMaxResultsPerPage(
                         Math.max(1, Math.min(maxKeys + 1, 5000)))
                 .setDetails(new BlobListDetails()
@@ -861,6 +863,12 @@ public final class AzureBlobStore implements BlobStore {
      * #LATER_ROWS_PAGE_SIZE} rows: at the length the client's max-keys asks
      * for, max-keys=1 cost a request to Azure for every two versions of a
      * key.
+     *
+     * <p>The SDK names the common prefixes of a page after its blobs, so
+     * each page is put in the order of the names: a listing that ended
+     * among the blobs resumed past the prefixes sorting before its end, and
+     * no page had them.  The sort is stable, and leaves a key's versions in
+     * the order Azure lists them.
      */
     static Iterator<BlobItem> rows(PagedIterable<BlobItem> listing) {
         return new AbstractIterator<BlobItem>() {
@@ -886,7 +894,9 @@ public final class AzureBlobStore implements BlobStore {
                     } else {
                         return endOfData();
                     }
-                    page = response.getValue().iterator();
+                    page = response.getValue().stream()
+                            .sorted(Comparator.comparing(BlobItem::getName))
+                            .iterator();
                     marker = Strings.emptyToNull(
                             response.getContinuationToken());
                 }
@@ -946,15 +956,46 @@ public final class AzureBlobStore implements BlobStore {
     record Page<T>(List<T> values, @Nullable String continuationToken) { }
 
     /**
+     * Where Azure is to start a listing that S3 starts after a name: at the
+     * name, which Azure includes and the caller drops, or where the name is
+     * a common prefix or lies in one, at the first name past all it covers.
+     * S3 lists no such prefix again.  Started at the prefix itself, Azure
+     * mostly does, and when the listing has a prefix of its own it answers
+     * nothing at all, as though the bucket ended there.  So it does for a
+     * start before every name with the listing's prefix, which leaves
+     * nothing out and is not passed on.
+     */
+    static @Nullable String startFrom(@Nullable String after,
+            @Nullable String prefix, @Nullable String delimiter) {
+        String from = Strings.nullToEmpty(prefix);
+        if (after == null || (!after.startsWith(from) &&
+                after.compareTo(from) < 0)) {
+            return null;
+        }
+        if (Strings.isNullOrEmpty(delimiter)) {
+            return after;
+        }
+        int index = after.startsWith(from) ?
+                after.indexOf(delimiter, from.length()) : -1;
+        if (index < 0) {
+            return after;
+        }
+        int end = index + delimiter.length() - 1;
+        char last = after.charAt(end);
+        if (Character.isSurrogate(last) || last >= '\uD7FF') {
+            // what follows it is no character; the caller drops the prefix
+            return after;
+        }
+        return after.substring(0, end) + (char) (last + 1);
+    }
+
+    /**
      * The entries of a page with the names start-after excludes dropped from
      * its front.  Azure's startFrom includes the name it is given where S3's
-     * start-after excludes it, and a delimiter squashes blobs into a prefix
-     * after startFrom has selected them, so a start-after naming a blob
-     * inside one brings its prefix back too: listing after {@code boo/}
-     * returns {@code boo/} again, the very prefix S3 hands out as the marker
-     * to page past that group with.  S3 compares start-after against the name
-     * it reports rather than the blob behind it, so both cases are the one
-     * rule -- drop what is not greater -- and the entries being sorted, only
+     * start-after excludes it.  A start-after in a common prefix is started
+     * past all of it by {@link #startFrom}.  S3 compares start-after against the name
+     * it reports rather than the blob behind it, so what is not greater is
+     * dropped, and the entries being sorted, only
      * the front of a page can hold any.
      */
     static List<BlobItem> afterStartAfter(List<BlobItem> blobs,
@@ -1414,7 +1455,8 @@ public final class AzureBlobStore implements BlobStore {
         int maxKeys = request.maxKeys() == null ? 1000 : request.maxKeys();
         var options = new ListBlobsOptions()
                 .setPrefix(request.prefix())
-                .setStartFrom(request.keyMarker())
+                .setStartFrom(startFrom(request.keyMarker(),
+                        request.prefix(), request.delimiter()))
                 .setMaxResultsPerPage(
                         Math.max(1, Math.min(maxKeys + 1, 5000)))
                 .setDetails(new BlobListDetails()
