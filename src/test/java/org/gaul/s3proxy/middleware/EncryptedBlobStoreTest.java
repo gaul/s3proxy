@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1416,15 +1417,210 @@ public final class EncryptedBlobStoreTest {
     }
 
     /**
+     * Keys are listed in the order S3 lists them, which is not that of the
+     * names they are stored under: "a-b.s3enc" sorts before "a.s3enc".  A
+     * page that ended on "a" was resumed past "a-b", which no page listed.
+     * Every way of paging is held to what S3 answers for the same keys.
+     */
+    @Test
+    public void testListInTheOrderOfTheKeys() throws Exception {
+        var keys = new java.util.TreeSet<String>(List.of(
+                "a", "a!", "a-", "a-b", "a-b-c", "a-b.json", "a.", "a.b",
+                "a.json", "a.s", "a.s3", "a.s3enc", "a.s3enc-x", "a.txt",
+                "a/1", "a/1-2", "a/1.gz", "aa", "b", "b-1/x", "b-1/y", "b.c/z",
+                "c-1", "c-1-1", "old", "old-1", "old.txt"));
+        for (String key : keys) {
+            byte[] content = new byte[key.length()];
+            // some were written before encryption was turned on
+            (key.startsWith("old") ? blobStore : encryptedBlobStore).putBlob(
+                makeRequest(containerName, key, content.length),
+                new ByteArrayInputStream(content));
+        }
+        // and one is there under both names, as an interrupted write leaves
+        blobStore.putBlob(makeRequest(containerName, "a-b", 1),
+            new ByteArrayInputStream(new byte[1]));
+
+        var startAfters = new ArrayList<String>(keys);
+        startAfters.add(null);
+        startAfters.addAll(List.of("a/", "a/0", "b-1/", "b-", "c", "zz"));
+        var prefixes = new ArrayList<String>(List.of("a", "a.s3", "a-b", "b",
+                "old", "a.s3encz"));
+        prefixes.add(null);
+        var delimiters = new ArrayList<String>(List.of("/", ".", "3"));
+        delimiters.add(null);
+        if (!Set.of("transient", "transient-nio2", "filesystem",
+                "filesystem-nio2").contains(provider)) {
+            // The local stores group by "/" alone, and are asked for every
+            // combination; the others are across a connection.
+            delimiters.add("-");
+            startAfters.retainAll(java.util.Arrays.asList(
+                    null, "a", "a-b", "a.s3", "a/", "a/1", "b-"));
+            prefixes.retainAll(java.util.Arrays.asList(null, "a", "a.s3"));
+        }
+        for (String delimiter : delimiters) {
+            for (String prefix : prefixes) {
+                for (String startAfter : startAfters) {
+                    var expected = expectedListing(keys, prefix, delimiter,
+                            startAfter);
+                    // paging differs by position alone, so every start is
+                    // paged once and the whole listing at every size
+                    for (int maxKeys : startAfter == null ?
+                            new int[] {1, 2, 3, 5, 1000} : new int[] {4}) {
+                        String description = ("delimiter %s, prefix %s," +
+                                " start-after %s, max-keys %s").formatted(
+                                delimiter, prefix, startAfter, maxKeys);
+                        assertThat(pagesV2(prefix, delimiter, startAfter,
+                                maxKeys)).as("V2 " + description)
+                                .isEqualTo(expected);
+                        assertThat(pagesV1(prefix, delimiter, startAfter,
+                                maxKeys)).as("V1 " + description)
+                                .isEqualTo(expected);
+                    }
+                }
+            }
+        }
+    }
+
+    /** What S3 lists: the keys and common prefixes, in order. */
+    private static List<String> expectedListing(
+            java.util.SortedSet<String> keys, String prefix,
+            String delimiter, String startAfter) {
+        var expected = new java.util.LinkedHashSet<String>();
+        for (String key : keys) {
+            String from = prefix == null ? "" : prefix;
+            if (!key.startsWith(from) || (startAfter != null &&
+                    key.compareTo(startAfter) <= 0)) {
+                continue;
+            }
+            int index = delimiter == null ? -1 :
+                    key.indexOf(delimiter, from.length());
+            if (index < 0) {
+                expected.add(key + "=" + key.length());
+                continue;
+            }
+            String group = key.substring(0, index + delimiter.length());
+            if (startAfter == null || !startAfter.startsWith(group)) {
+                expected.add(group + "*");
+            }
+        }
+        return new ArrayList<>(expected);
+    }
+
+    private List<String> pagesV2(String prefix, String delimiter,
+            String startAfter, int maxKeys) {
+        var listed = new ArrayList<String>();
+        String token = null;
+        do {
+            var page = encryptedBlobStore.list(ListObjectsV2Request.builder()
+                    .bucket(containerName).prefix(prefix)
+                    .delimiter(delimiter).startAfter(startAfter)
+                    .continuationToken(token).maxKeys(maxKeys).build());
+            addPage(listed, page.contents(), page.commonPrefixes(), maxKeys,
+                    Boolean.TRUE.equals(page.isTruncated()));
+            token = page.nextContinuationToken();
+        } while (token != null);
+        return listed;
+    }
+
+    private List<String> pagesV1(String prefix, String delimiter,
+            String startAfter, int maxKeys) {
+        var listed = new ArrayList<String>();
+        String marker = startAfter;
+        do {
+            var page = encryptedBlobStore.listV1(
+                    software.amazon.awssdk.services.s3.model.ListObjectsRequest
+                            .builder().bucket(containerName).prefix(prefix)
+                            .delimiter(delimiter).marker(marker)
+                            .maxKeys(maxKeys).build());
+            addPage(listed, page.contents(), page.commonPrefixes(), maxKeys,
+                    Boolean.TRUE.equals(page.isTruncated()));
+            marker = page.nextMarker();
+        } while (marker != null);
+        return listed;
+    }
+
+    /** Adds a page's keys and common prefixes in their joint order. */
+    private static void addPage(List<String> listed, List<S3Object> contents,
+            List<software.amazon.awssdk.services.s3.model.CommonPrefix>
+                    prefixes, int maxKeys, boolean truncated) {
+        var names = new ArrayList<String>();
+        contents.forEach(object -> names.add(object.key()));
+        assertThat(names).isSorted();
+        var page = new java.util.TreeMap<String, String>();
+        contents.forEach(object -> page.put(object.key(),
+                object.key() + "=" + object.size()));
+        prefixes.forEach(group -> page.put(group.prefix(),
+                group.prefix() + "*"));
+        assertThat(page).hasSizeLessThanOrEqualTo(maxKeys);
+        if (truncated) {
+            assertThat(page).hasSize(maxKeys);
+        }
+        listed.addAll(page.values());
+    }
+
+    /**
+     * What a full page costs the backend: one listing, and one look at each
+     * key that belongs before the end of the page and is stored after it.
+     */
+    @Test
+    public void testListInTheOrderOfTheKeysCostsLittle() throws Exception {
+        for (int i = 0; i < 30; ++i) {
+            String key = "log-2026-%02d.gz".formatted(i);
+            encryptedBlobStore.putBlob(makeRequest(containerName, key, 1),
+                new ByteArrayInputStream(new byte[1]));
+        }
+        var lists = new java.util.concurrent.atomic.AtomicInteger();
+        var looks = new java.util.concurrent.atomic.AtomicInteger();
+        BlobStore counting = new ForwardingBlobStore(blobStore) {
+            @Override
+            public ListObjectsV2Response list(ListObjectsV2Request request) {
+                lists.incrementAndGet();
+                return super.list(request);
+            }
+
+            @Override
+            public boolean blobExists(String container, String name) {
+                looks.incrementAndGet();
+                return super.blobExists(container, name);
+            }
+        };
+        BlobStore encrypted = EncryptedBlobStore.newEncryptedBlobStore(
+            counting, encryptionProperties);
+
+        var first = encrypted.list(ListObjectsV2Request.builder()
+                .bucket(containerName).maxKeys(10).build());
+        assertThat(first.contents()).hasSize(10);
+        assertThat(lists.get()).isEqualTo(1);
+        // "log", "log-2026" and "log-2026-11"
+        assertThat(looks.get()).isEqualTo(3);
+
+        var second = encrypted.list(ListObjectsV2Request.builder()
+                .bucket(containerName).maxKeys(10)
+                .continuationToken(first.nextContinuationToken()).build());
+        assertThat(second.contents()).hasSize(10);
+        assertThat(lists.get()).isEqualTo(2);
+        // the first two are known to lie behind
+        assertThat(looks.get()).isEqualTo(4);
+
+        var third = encrypted.list(ListObjectsV2Request.builder()
+                .bucket(containerName).maxKeys(10)
+                .continuationToken(second.nextContinuationToken()).build());
+        assertThat(third.contents()).hasSize(10);
+        assertThat(third.isTruncated()).isFalse();
+        assertThat(lists.get()).isEqualTo(3);
+        assertThat(looks.get()).isEqualTo(4);
+    }
+
+    /**
      * A continuation token this store never issued is refused as S3
      * refuses one, InvalidArgument.  It was an IllegalArgumentException,
      * which reached the client as a bare InvalidRequest.
      */
     @Test
     public void testListForeignContinuationTokenIsInvalidArgument() {
-        // the second has the prefix this store's tokens carry, and no
+        // the latter two have the prefix this store's tokens carry, and no
         // base64 after it
-        for (String token : List.of("foreign", "s3enc-!!!")) {
+        for (String token : List.of("foreign", "s3enc-!!!", "s3enc-!.!")) {
             assertThatThrownBy(() -> encryptedBlobStore.list(
                     ListObjectsV2Request.builder().bucket(containerName)
                             .delimiter(".").continuationToken(token)

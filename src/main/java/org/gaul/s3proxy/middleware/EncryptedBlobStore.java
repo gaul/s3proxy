@@ -29,7 +29,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -47,6 +46,7 @@ import com.google.common.base.Throwables;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterators;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 
 import org.gaul.s3proxy.S3ProxyConstants;
@@ -108,8 +108,11 @@ import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 
 @SuppressWarnings("UnstableApiUsage")
 public final class EncryptedBlobStore extends ForwardingBlobStore {
-    /** Marks a continuation token minted by {@link #listGroupingHere}. */
-    private static final String GROUPING_TOKEN_PREFIX = "s3enc-";
+    /** Marks a continuation token minted by {@link #list}. */
+    private static final String LIST_TOKEN_PREFIX = "s3enc-";
+
+    /** The most entries a backend is asked for at once, as S3 allows. */
+    private static final int MAX_LIST_KEYS = 1000;
 
     /**
      * How often a read starts over because the object was overwritten under
@@ -192,18 +195,6 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         }
     }
 
-    private ListObjectsV2Response filteredList(String container,
-            ListObjectsV2Response page) {
-        var builder = ImmutableList.<S3Object>builder();
-        for (S3Object object : page.contents()) {
-            builder.add(clientObject(container, object));
-        }
-
-        return page.toBuilder()
-                .contents(builder.build())
-                .build();
-    }
-
     /**
      * A listed object as the client knows it: an encrypted blob drops the
      * .s3enc suffix and reports the plaintext size rather than the padded
@@ -260,104 +251,299 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
     }
 
     /**
-     * Lists with the delimiter applied here, to the keys, rather than by
-     * the backend to the stored names.  The backend is listed flat and
-     * resumed by start-after, so the continuation token this answers is its
-     * own: the last stored name it consumed.
+     * One entry of a backend's listing: an object, or a common prefix when
+     * {@code object} is null.
+     *
+     * @param stored the name the backend lists it by
+     * @param key the key it is to the client, or the common prefix
+     * @param index its place in the page it came in, past the end of the
+     *     page for an object looked up ahead of the listing
      */
-    private ListObjectsV2Response listGroupingHere(
-            ListObjectsV2Request request) {
-        String container = request.bucket();
-        String delimiter = requireNonNull(request.delimiter());
-        String prefix = Strings.nullToEmpty(request.prefix());
-        int maxKeys = request.maxKeys() == null ? 1000 : request.maxKeys();
+    private record Listed(String stored, String key,
+            @Nullable S3Object object, int index) {
+    }
 
-        String after = request.startAfter();
-        // the group the previous page ended in, already reported there
-        String skipPrefix = null;
-        if (after != null) {
-            // A start-after that is itself a common prefix is how a V1
-            // listing resumes after one: the whole group is behind it.
-            if (after.equals(commonPrefixOf(after, prefix, delimiter))) {
-                skipPrefix = after;
-            } else {
-                after = blobNameWithSuffix(after);
-            }
+    /**
+     * Where a listing goes on.
+     *
+     * @param after the stored name the backend resumes after, null for the
+     *     beginning
+     * @param last the last key or common prefix the client was given
+     */
+    private record ListPosition(@Nullable String after, String last) {
+        String toToken() {
+            return LIST_TOKEN_PREFIX + encode(Strings.nullToEmpty(after)) +
+                    "." + encode(last);
         }
-        String token = request.continuationToken();
-        if (token != null) {
+
+        static ListPosition fromToken(String token) {
+            int separator = token.indexOf('.');
             // as S3 answers a token it never issued
             var foreign = S3Exceptions.invalidArgument(
                     "The continuation token provided is incorrect");
-            if (!token.startsWith(GROUPING_TOKEN_PREFIX)) {
+            if (!token.startsWith(LIST_TOKEN_PREFIX) || separator < 0) {
                 throw foreign;
             }
             try {
-                after = new String(Base64.getUrlDecoder().decode(
-                        token.substring(GROUPING_TOKEN_PREFIX.length())),
-                        StandardCharsets.UTF_8);
+                return new ListPosition(Strings.emptyToNull(decode(
+                        token.substring(LIST_TOKEN_PREFIX.length(),
+                                separator))),
+                        decode(token.substring(separator + 1)));
             } catch (IllegalArgumentException iae) {
                 // The prefix, but no base64 after it: not one this store
                 // minted either.  Uncaught, it reached the client as a 500.
                 throw foreign;
             }
-            skipPrefix = commonPrefixOf(clientKey(after), prefix, delimiter);
+        }
+
+        private static String encode(String name) {
+            return Base64.getUrlEncoder().encodeToString(
+                    name.getBytes(StandardCharsets.UTF_8));
+        }
+
+        private static String decode(String encoded) {
+            return new String(Base64.getUrlDecoder().decode(encoded),
+                    StandardCharsets.UTF_8);
+        }
+    }
+
+    /**
+     * Lists in the order of the keys.  The backend lists in the order of the
+     * stored names, and the suffix makes the two differ: "a-b" sorts after
+     * "a", yet "a-b.s3enc" before "a.s3enc", as does "a.json.s3enc".  Only a
+     * key and one that extends it are ever exchanged.  Each page of the backend is put in order by {@link #inKeyOrder}, and
+     * the page answered is cut from that.
+     *
+     * <p>A key that is a prefix of the last one answered thus was answered
+     * too, or lies at or before where the client asked to start, and is
+     * passed over when the backend comes to it.  That holds equally of a
+     * common prefix, which S3 lists only when start-after does not lie in it.
+     *
+     * <p>A delimiter that can match in the stored suffix is applied here,
+     * to the keys of a flat listing, rather than by the backend.
+     */
+    @Override
+    public ListObjectsV2Response list(ListObjectsV2Request request) {
+        String container = request.bucket();
+        String prefix = Strings.nullToEmpty(request.prefix());
+        String delimiter = Strings.emptyToNull(request.delimiter());
+        int maxKeys = request.maxKeys() == null ? MAX_LIST_KEYS :
+                Math.min(request.maxKeys(), MAX_LIST_KEYS);
+        if (maxKeys == 0) {
+            return delegate().list(ListObjectsV2Request.builder()
+                    .bucket(container)
+                    .prefix(request.prefix())
+                    .maxKeys(0)
+                    .build());
+        }
+        boolean groupHere = delimiter != null &&
+                delimiterMeetsSuffix(delimiter);
+
+        // Any object after this key is stored after the key itself, though
+        // not after its suffixed form.
+        String after = request.startAfter();
+        String last = after;
+        if (request.continuationToken() != null) {
+            var position = ListPosition.fromToken(
+                    request.continuationToken());
+            after = position.after();
+            last = position.last();
         }
 
         var contents = ImmutableList.<S3Object>builder();
-        var prefixes = new LinkedHashSet<String>();
+        var prefixes = ImmutableList.<CommonPrefix>builder();
         int count = 0;
-        String lastConsumed = null;
-        boolean truncated = false;
-        while (maxKeys > 0 && !truncated) {
+        String backendToken = null;
+        // What there is to answer, one more to tell whether that is all, and
+        // one for the start-after key's own object.  The keys that a group
+        // applied here passes over are any number.
+        int pageSize = groupHere ? MAX_LIST_KEYS :
+                Math.min(maxKeys + 2, MAX_LIST_KEYS);
+        ListPosition next = null;
+        while (true) {
             var page = delegate().list(ListObjectsV2Request.builder()
                     .bucket(container)
                     .prefix(request.prefix())
-                    .startAfter(after)
+                    .delimiter(groupHere ? null : delimiter)
+                    .maxKeys(pageSize)
+                    .startAfter(backendToken == null ? after : null)
+                    .continuationToken(backendToken)
                     .build());
-            for (S3Object object : page.contents()) {
-                String group = commonPrefixOf(clientKey(object.key()),
-                        prefix, delimiter);
-                boolean reported = group != null && (group.equals(
-                        skipPrefix) || prefixes.contains(group));
-                if (!reported) {
-                    if (count == maxKeys) {
-                        truncated = true;
-                        break;
-                    }
-                    ++count;
-                    if (group != null) {
-                        prefixes.add(group);
-                    } else {
-                        contents.add(clientObject(container, object));
-                    }
+            boolean more = Boolean.TRUE.equals(page.isTruncated());
+            List<Listed> stored = storedEntries(page);
+            // the entries not answered, once the page is full
+            int firstLeft = Integer.MAX_VALUE;
+            for (Listed entry : inKeyOrder(container, stored, prefix,
+                    delimiter, more, last)) {
+                String name = entry.key();
+                S3Object object = entry.object();
+                String group = delimiter == null || object == null ? null :
+                        commonPrefixOf(name, prefix, delimiter);
+                if (group != null) {
+                    name = group;
+                    object = null;
                 }
-                lastConsumed = object.key();
+                if (last != null && last.startsWith(name)) {
+                    continue;
+                }
+                if (count == maxKeys) {
+                    firstLeft = Math.min(firstLeft, entry.index());
+                    continue;
+                }
+                if (object == null) {
+                    prefixes.add(CommonPrefix.builder().prefix(name).build());
+                } else {
+                    contents.add(clientObject(container, object));
+                }
+                last = name;
+                ++count;
             }
-            if (truncated || page.contents().isEmpty() ||
-                    !Boolean.TRUE.equals(page.isTruncated())) {
+
+            if (firstLeft != Integer.MAX_VALUE) {
+                // Go on with the first of them the backend lists; those
+                // after it that were answered are prefixes of the last.
+                int consumed = Math.min(firstLeft, stored.size());
+                next = new ListPosition(consumed == 0 ? after :
+                        stored.get(consumed - 1).stored(),
+                        requireNonNull(last));
                 break;
             }
-            after = page.contents().get(page.contents().size() - 1).key();
+            if (!more) {
+                break;
+            }
+            if (!stored.isEmpty()) {
+                after = stored.get(stored.size() - 1).stored();
+            }
+            if (count == maxKeys) {
+                next = new ListPosition(after, requireNonNull(last));
+                break;
+            }
+            backendToken = page.nextContinuationToken();
+            if (!groupHere) {
+                pageSize = Math.min(Math.max(maxKeys - count + 2, 100),
+                        MAX_LIST_KEYS);
+            }
         }
 
         return ListObjectsV2Response.builder()
                 .name(container)
                 .prefix(request.prefix())
-                .delimiter(delimiter)
+                .delimiter(request.delimiter())
                 .maxKeys(maxKeys)
                 .keyCount(count)
                 .contents(contents.build())
-                .commonPrefixes(prefixes.stream()
-                        .map(group -> CommonPrefix.builder()
-                                .prefix(group).build())
-                        .toList())
-                .isTruncated(truncated)
-                .nextContinuationToken(!truncated || lastConsumed == null ?
-                        null : GROUPING_TOKEN_PREFIX +
-                        Base64.getUrlEncoder().encodeToString(
-                                lastConsumed.getBytes(StandardCharsets.UTF_8)))
+                .commonPrefixes(prefixes.build())
+                .isTruncated(next != null)
+                .nextContinuationToken(next == null ? null : next.toToken())
                 .build();
+    }
+
+    /** A backend's page as the one sequence its two lists are drawn from. */
+    private List<Listed> storedEntries(ListObjectsV2Response page) {
+        var order = delegate().keyOrder();
+        var entries = new ArrayList<Listed>();
+        var groups = Iterators.peekingIterator(
+                page.commonPrefixes().iterator());
+        for (S3Object object : page.contents()) {
+            while (groups.hasNext() && order.compare(groups.peek().prefix(),
+                    object.key()) < 0) {
+                String group = groups.next().prefix();
+                entries.add(new Listed(group, group, /*object=*/ null,
+                        entries.size()));
+            }
+            entries.add(new Listed(object.key(), clientKey(object.key()),
+                    object, entries.size()));
+        }
+        while (groups.hasNext()) {
+            String group = groups.next().prefix();
+            entries.add(new Listed(group, group, /*object=*/ null,
+                    entries.size()));
+        }
+        return entries;
+    }
+
+    /**
+     * Puts a page of the backend in the order of the keys, by moving each
+     * encrypted object ahead of the entries that extend its key.  Those are
+     * the ones right before it.  An object that was written both before and
+     * after encryption was turned on ends up with the encrypted form first,
+     * which is the one a read answers.
+     *
+     * <p>Where the backend has more to list, an object to come may belong
+     * before entries of this page.  It is stored after the page's last name
+     * and its key is a prefix of that name, so there are only so many, and
+     * each is looked up: listing on until its place is reached could take
+     * the rest of the bucket.
+     */
+    private List<Listed> inKeyOrder(String container, List<Listed> stored,
+            String prefix, @Nullable String delimiter, boolean more,
+            @Nullable String last) {
+        var ordered = new ArrayList<Listed>();
+        for (Listed entry : stored) {
+            // A prefix can match in the suffix: "a.s3" is one of "a.s3enc"
+            // but not of "a".
+            if (entry.key().startsWith(prefix)) {
+                addInKeyOrder(ordered, entry);
+            }
+        }
+        if (!more || stored.isEmpty()) {
+            return ordered;
+        }
+        Listed end = stored.get(stored.size() - 1);
+        // the longest first, as the backend would list them
+        for (int length = end.key().length();
+                length >= Math.max(prefix.length(), 1); --length) {
+            if (end.stored().substring(length).compareTo(
+                    Constants.S3_ENC_SUFFIX) >= 0) {
+                continue;
+            }
+            String key = end.key().substring(0, length);
+            if ((last != null && last.startsWith(key)) ||
+                    (delimiter != null && commonPrefixOf(key, prefix,
+                            delimiter) != null)) {
+                continue;
+            }
+            S3Object object = lookUp(container, blobNameWithSuffix(key));
+            if (object != null) {
+                addInKeyOrder(ordered, new Listed(object.key(), key, object,
+                        stored.size()));
+            }
+        }
+        return ordered;
+    }
+
+    private void addInKeyOrder(List<Listed> ordered, Listed entry) {
+        int place = ordered.size();
+        if (isEncrypted(entry.stored()) && entry.object() != null) {
+            while (place > 0 && ordered.get(place - 1).key().startsWith(
+                    entry.key())) {
+                --place;
+            }
+        }
+        ordered.add(place, entry);
+    }
+
+    /** One object as a listing shows it, or null when there is none. */
+    private @Nullable S3Object lookUp(String container, String storedName) {
+        try {
+            // Mostly there is none, and on some stores a listing costs far
+            // more than this.
+            if (!delegate().blobExists(container, storedName)) {
+                return null;
+            }
+        } catch (S3Exception se) {
+            // An object the store will not describe is listed all the same.
+            if (se.statusCode() / 100 != 4) {
+                throw se;
+            }
+        }
+        var found = delegate().list(ListObjectsV2Request.builder()
+                .bucket(container)
+                .prefix(storedName)
+                .maxKeys(1)
+                .build()).contents();
+        return !found.isEmpty() && found.get(0).key().equals(storedName) ?
+                found.get(0) : null;
     }
 
     /**
@@ -1190,27 +1376,6 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
         ObjectCannedACL access) {
         name = blobNameWithSuffix(container, name);
         delegate().setBlobAccess(container, name, access);
-    }
-
-    @Override
-    public ListObjectsV2Response list(ListObjectsV2Request request) {
-        String delimiter = request.delimiter();
-        if (delimiter != null && delimiterMeetsSuffix(delimiter)) {
-            return listGroupingHere(request);
-        }
-        // start-after names a key, so it wants the suffix the stored object
-        // carries.  A continuation token names nothing: it is the backend's
-        // own bookmark, opaque to everything above it, and travels back down
-        // exactly as it came.  Treating it as a key instead broke every
-        // backend that does not spell its token as one -- S3 answers base64,
-        // which a suffix leaves undecodable.
-        String startAfter = request.startAfter();
-        if (startAfter != null) {
-            request = request.toBuilder()
-                    .startAfter(blobNameWithSuffix(startAfter))
-                    .build();
-        }
-        return filteredList(request.bucket(), delegate().list(request));
     }
 
     @Override
