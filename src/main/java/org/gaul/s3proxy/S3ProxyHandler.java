@@ -5590,7 +5590,9 @@ public class S3ProxyHandler {
 
         Instant lastModified = metadata.lastModified();
         if (lastModified != null) {
-            if (ifModifiedSince != -1 &&
+            // Only when If-None-Match is absent: an ETag that
+            // differs says the object has changed, whatever its date.
+            if (ifModifiedSince != -1 && ifNoneMatch == null &&
                     httpDateMillis(lastModified) <= ifModifiedSince) {
                 response.setStatus(HttpServletResponse.SC_NOT_MODIFIED);
                 return true;
@@ -5852,7 +5854,11 @@ public class S3ProxyHandler {
 
         long ifModifiedSince = dateHeaderIfValid(request,
                 HttpHeaders.IF_MODIFIED_SINCE);
-        if (ifModifiedSince != -1) {
+        // Not consulted beside an If-None-Match, as on S3.  An overwrite within
+        // the second the date can tell apart changes the ETag alone, and was
+        // answered 304.
+        if (ifModifiedSince != -1 &&
+                request.getHeader(HttpHeaders.IF_NONE_MATCH) == null) {
             getRequest.ifModifiedSince(Instant.ofEpochMilli(ifModifiedSince));
         }
 
@@ -6221,8 +6227,7 @@ public class S3ProxyHandler {
                 request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_MATCH));
         copyRequest.copySourceIfNoneMatch(
                 request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH));
-        long ifModifiedSince = copySourceDateHeader(request,
-                AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
+        long ifModifiedSince = copySourceIfModifiedSince(request);
         if (ifModifiedSince != -1) {
             copyRequest.copySourceIfModifiedSince(
                     Instant.ofEpochMilli(ifModifiedSince));
@@ -8595,8 +8600,7 @@ public class S3ProxyHandler {
                     throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
                 }
             }
-            long nativeIfModifiedSince = copySourceDateHeader(request,
-                    AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
+            long nativeIfModifiedSince = copySourceIfModifiedSince(request);
             long nativeIfUnmodifiedSince = copySourceDateHeader(request,
                     AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
             var partCopyRequest = UploadPartCopyRequest.builder()
@@ -8682,8 +8686,7 @@ public class S3ProxyHandler {
                     AwsHttpHeaders.COPY_SOURCE_IF_MATCH);
             String ifNoneMatch = request.getHeader(
                     AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH);
-            long ifModifiedSince = copySourceDateHeader(request,
-                    AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
+            long ifModifiedSince = copySourceIfModifiedSince(request);
             long ifUnmodifiedSince = copySourceDateHeader(request,
                     AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
             if (eTag != null) {
@@ -9713,6 +9716,17 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "The " + headerName + " header is not a valid date", iae);
         }
+    }
+
+    /**
+     * The x-amz-copy-source-if-modified-since date, or -1 where there is
+     * none to consult: S3 does not beside an if-none-match.
+     */
+    private static long copySourceIfModifiedSince(HttpServletRequest request) {
+        long date = copySourceDateHeader(request,
+                AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
+        return request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH) ==
+                null ? date : -1;
     }
 
     /** Whether one side of a byte range is empty or all digits. */

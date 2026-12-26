@@ -186,4 +186,48 @@ public final class ConditionalPrecedenceTest {
                 .satisfies(e -> assertThat(((S3Exception) e).statusCode())
                         .isEqualTo(304));
     }
+
+    /**
+     * An if-none-match that differs says the object has changed, and S3
+     * does not go on to ask the date.  A client that sent both was told its
+     * copy was current when the object had been overwritten within the
+     * second.
+     */
+    @Test
+    public void testDifferingIfNoneMatchWinsOverIfModifiedSince() {
+        String other = "\"0123456789abcdef0123456789abcdef\"";
+        Instant written = head().lastModified();
+        assertThat(client.headObject(b -> b.bucket(containerName).key(KEY)
+                .ifNoneMatch(other).ifModifiedSince(written))
+                .contentLength()).isEqualTo(CONTENT.length());
+        assertThat(client.getObjectAsBytes(b -> b
+                .bucket(containerName).key(KEY)
+                .ifNoneMatch(other).ifModifiedSince(written))
+                .asUtf8String()).isEqualTo(CONTENT);
+
+        client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(KEY)
+                .destinationBucket(containerName).destinationKey("copy")
+                .copySourceIfNoneMatch(other)
+                .copySourceIfModifiedSince(written));
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("parts")).uploadId();
+        assertThat(client.uploadPartCopy(b -> b
+                .sourceBucket(containerName).sourceKey(KEY)
+                .destinationBucket(containerName).destinationKey("parts")
+                .uploadId(uploadId).partNumber(1)
+                .copySourceIfNoneMatch(other)
+                .copySourceIfModifiedSince(written))
+                .copyPartResult().eTag()).isNotNull();
+    }
+
+    /** The date alone still answers that nothing changed. */
+    @Test
+    public void testIfModifiedSinceAloneStillAnswersNotModified() {
+        assertThatThrownBy(() -> client.getObjectAsBytes(b -> b
+                .bucket(containerName).key(KEY)
+                .ifModifiedSince(head().lastModified())))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(304));
+    }
 }
