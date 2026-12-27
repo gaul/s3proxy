@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -48,6 +49,7 @@ import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
@@ -435,6 +437,42 @@ public final class VersionedBlobStoreTest {
                 .isInstanceOf(S3Exception.class)
                 .satisfies(thrown -> assertThat(
                         ((S3Exception) thrown).statusCode()).isEqualTo(405));
+    }
+
+    /**
+     * A read of a deleted key is a 404 naming the marker, whatever range or
+     * conditions it carries.  A backend that keeps the marker as an empty
+     * object judges those against it, and answered 416, 412 or 304.
+     */
+    @Test
+    public void testReadingADeletedKeyIsNotFoundWhateverItAsksFor() {
+        enableVersioning();
+        String eTag = client.putObject(b -> b.bucket(containerName)
+                .key("blob"), RequestBody.fromBytes(FIRST)).eTag();
+        client.deleteObject(b -> b.bucket(containerName).key("blob"));
+
+        var get = GetObjectRequest.builder()
+                .bucket(containerName).key("blob");
+        for (var request : List.of(
+                get.copy().build(),
+                get.copy().range("bytes=0-1").build(),
+                get.copy().range("bytes=1-").build(),
+                get.copy().range("bytes=-1").build(),
+                get.copy().range("bytes=-0").build(),
+                get.copy().ifMatch(eTag).build(),
+                get.copy().ifNoneMatch("*").build(),
+                get.copy().ifModifiedSince(
+                        Instant.now().minusSeconds(1)).build(),
+                get.copy().ifUnmodifiedSince(
+                        Instant.parse("2020-01-01T00:00:00Z")).build())) {
+            assertThatThrownBy(() -> client.getObjectAsBytes(request))
+                    .as("%s", request)
+                    .isInstanceOfSatisfying(NoSuchKeyException.class, e ->
+                            assertThat(e.awsErrorDetails().sdkHttpResponse()
+                                    .firstMatchingHeader(
+                                            "x-amz-delete-marker"))
+                                    .contains("true"));
+        }
     }
 
     /**

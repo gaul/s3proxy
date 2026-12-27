@@ -1251,11 +1251,7 @@ public final class AzureBlobStore implements BlobStore {
             } catch (BlobStorageException bse) {
                 throw translate(bse, container, key, request.versionId());
             }
-            if (versioning && isDeleteMarker(current.getMetadata())) {
-                throw S3Exceptions.noSuchKeyDeleteMarker(container, key,
-                        current.getVersionId(),
-                        "current version is a delete marker");
-            }
+            checkNotDeleteMarker(current, container, key);
             throw S3Exceptions.fromStatusCode(412);
         }
         BlobRange azureRange = null;
@@ -1266,12 +1262,14 @@ public final class AzureBlobStore implements BlobStore {
                 // native suffix range, so resolve it against the blob size.
                 // N greater than the size returns the whole blob, matching S3.
                 long tail = requireNonNull(range.last());
-                long blobSize;
+                BlobProperties current;
                 try {
-                    blobSize = client.getProperties().getBlobSize();
+                    current = client.getProperties();
                 } catch (BlobStorageException bse) {
                     throw translate(bse, container, key, request.versionId());
                 }
+                checkNotDeleteMarker(current, container, key);
+                long blobSize = current.getBlobSize();
                 long count = Math.min(tail, blobSize);
                 // The whole of an empty blob is read with no range.
                 if (!range.wholeOfEmpty(blobSize)) {
@@ -1320,8 +1318,21 @@ public final class AzureBlobStore implements BlobStore {
                     azureRange, new DownloadRetryOptions(), conditions,
                     /*getRangeContentMd5=*/ false).block());
         } catch (BlobStorageException bse) {
-            if (bse.getStatusCode() ==
-                    416) {
+            int status = bse.getStatusCode();
+            if (versioning && request.versionId() == null &&
+                    (status == 304 || status == 412 || status == 416)) {
+                // A delete marker is an empty blob to Azure, which judged
+                // the range and the conditions against it.  S3 answers any
+                // read of one as a key that is not there.
+                BlobProperties current;
+                try {
+                    current = client.getProperties();
+                } catch (BlobStorageException bse2) {
+                    throw translate(bse2, container, key);
+                }
+                checkNotDeleteMarker(current, container, key);
+            }
+            if (status == 416) {
                 throw S3Exceptions.fromStatusCode(416);
             }
             throw translate(bse, container, key, request.versionId());
@@ -2528,6 +2539,19 @@ public final class AzureBlobStore implements BlobStore {
             throw translate(bse, container, base.getBlobName());
         }
         return newest;
+    }
+
+    /**
+     * Answers a read of a key's current version, where that is a delete
+     * marker, as S3 does: a key that is not there, naming the marker.
+     */
+    private void checkNotDeleteMarker(BlobProperties current,
+            String container, String key) {
+        if (versioning && isDeleteMarker(current.getMetadata())) {
+            throw S3Exceptions.noSuchKeyDeleteMarker(container, key,
+                    current.getVersionId(),
+                    "current version is a delete marker");
+        }
     }
 
     /**
