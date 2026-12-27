@@ -876,11 +876,20 @@ public final class EncryptedBlobStore extends ForwardingBlobStore {
                 // init decryption
                 PartPaddings paddings = partPaddingsOf(containerName,
                     blobName, meta);
+                var delegateRequest = request.toBuilder()
+                        .key(blobName);
+                if (range != null && paddings.isEncrypted() &&
+                        range.wholeOfEmpty(paddings.getUnencryptedSize())) {
+                    // the last bytes of an empty object are all of it, which
+                    // S3 answers as a read that names no range
+                    range = null;
+                    end = 0;
+                    length = -1;
+                    delegateRequest.range(null);
+                }
                 Decryption decryption = new Decryption(secretKey, paddings,
                     offset, length);
 
-                var delegateRequest = request.toBuilder()
-                        .key(blobName);
                 boolean unsatisfiable = false;
                 if (decryption.isEncrypted() && range != null) {
                     // A range that starts at or past the end of the plaintext

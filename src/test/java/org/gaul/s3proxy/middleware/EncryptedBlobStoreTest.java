@@ -2638,6 +2638,28 @@ public final class EncryptedBlobStoreTest {
     }
 
     /**
+     * The last bytes of an empty object are all of it, which S3 answers 200
+     * with no Content-Range, as it does a read that names no range.
+     */
+    @Test
+    public void testSuffixRangeOfAnEmptyObject() throws Exception {
+        String blobName = TestUtils.createRandomBlobName();
+        encryptedBlobStore.putBlob(makeRequest(containerName, blobName, 0),
+            new ByteArrayInputStream(new byte[0]));
+
+        for (String range : List.of("bytes=-1", "bytes=-5",
+                "bytes=-1000")) {
+            try (var blob = encryptedBlobStore.getBlob(rangeRequest(
+                    containerName, blobName, range))) {
+                assertThat(blob.response().contentRange()).as(range).isNull();
+                assertThat(blob.response().contentLength()).as(range)
+                    .isZero();
+                assertThat(blob.readAllBytes()).as(range).isEmpty();
+            }
+        }
+    }
+
+    /**
      * A range that starts at or past the end of the plaintext selects no
      * bytes and is answered 416.  The store below cannot refuse it, since
      * the padded ciphertext still holds bytes where the plaintext has

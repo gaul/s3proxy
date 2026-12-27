@@ -246,7 +246,7 @@ public final class EncryptedOverwriteRaceTest {
     private static List<Object> expected(byte[] content,
             @Nullable String range) {
         var parsed = SdkRequests.parseRange(range);
-        if (parsed == null) {
+        if (parsed == null || parsed.wholeOfEmpty(content.length)) {
             return answer(content, null);
         }
         Long first = parsed.first();
