@@ -32,6 +32,7 @@ import com.google.common.base.Suppliers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Credentials;
 import org.gaul.s3proxy.blobstore.UploadNames;
@@ -47,6 +48,7 @@ import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 
 /**
@@ -66,6 +68,9 @@ public final class GCloudObjectAclTest {
             Collections.synchronizedList(new ArrayList<String>());
     private boolean uniformAccess;
     private boolean aclRemovalFails;
+    /** Whether the upload in progress asked for a public object. */
+    private boolean publicUpload;
+    private boolean aclCreationFails;
 
     private HttpServer server;
 
@@ -174,6 +179,60 @@ public final class GCloudObjectAclTest {
         assertThat(sent("POST /storage/v1/b/bucket/o/key/compose"))
                 .hasSize(1);
         assertThat(requests).noneMatch(r -> r.contains("/acl"));
+    }
+
+    /**
+     * GCS refuses to make an object public under uniform access.  An upload
+     * that asks for one is refused as it begins, and one begun before the
+     * bucket had uniform access before its parts are composed, which would
+     * replace the object only for the ACL to be refused.
+     */
+    @Test
+    public void testPublicUploadIsRefusedUnderUniformAccess() {
+        uniformAccess = true;
+        publicUpload = true;
+        try (BlobStore blobStore = store()) {
+            assertInvalidRequest(() -> blobStore.initiateMultipartUpload(
+                    CreateMultipartUploadRequest.builder()
+                            .bucket("bucket").key("key")
+                            .acl(ObjectCannedACL.PUBLIC_READ).build()));
+            for (int partCount : new int[] {1, 2}) {
+                assertInvalidRequest(() -> complete(blobStore, partCount));
+            }
+        }
+
+        assertThat(requests).allMatch(r -> r.startsWith("GET "));
+    }
+
+    @Test
+    public void testCompletionOfSeveralPartsMakesAPublicObject() {
+        publicUpload = true;
+        try (BlobStore blobStore = store()) {
+            complete(blobStore, 2);
+        }
+
+        assertThat(sent("POST /storage/v1/b/bucket/o/key/compose"))
+                .hasSize(1);
+        assertThat(sent("POST /storage/v1/b/bucket/o/key/acl")).hasSize(1);
+    }
+
+    /** A refusal of the ACL itself is S3's error, not GCS's. */
+    @Test
+    public void testRefusedPublicAclIsTranslated() {
+        publicUpload = true;
+        aclCreationFails = true;
+        try (BlobStore blobStore = store()) {
+            assertInvalidRequest(() -> complete(blobStore, 2));
+        }
+    }
+
+    private static void assertInvalidRequest(ThrowingCallable call) {
+        assertThatThrownBy(call).isInstanceOfSatisfying(S3Exception.class,
+                e -> {
+                    assertThat(e.statusCode()).isEqualTo(400);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("InvalidRequest");
+                });
     }
 
     /**
@@ -308,6 +367,12 @@ public final class GCloudObjectAclTest {
                     "}";
         } else if (path.endsWith("/compose")) {
             response = object("key");
+        } else if (path.endsWith("/acl") && method.equals("POST")) {
+            status = aclCreationFails ? 400 : 200;
+            response = aclCreationFails ?
+                    "{\"error\":{\"code\":400,\"message\":\"refused\"}}" :
+                    "{\"kind\":\"storage#objectAccessControl\"," +
+                    "\"entity\":\"allUsers\",\"role\":\"READER\"}";
         } else if (path.endsWith("/acl/allUsers")) {
             status = aclRemovalFails ? 503 : 204;
             if (aclRemovalFails) {
@@ -315,6 +380,11 @@ public final class GCloudObjectAclTest {
             }
         } else if (path.endsWith("/o/" + STUB)) {
             response = object(STUB);
+            if (publicUpload) {
+                response = response.replace("\"metadata\":{",
+                        "\"metadata\":{\"s3proxy_blob_access\":" +
+                        "\"PUBLIC_READ\",");
+            }
         } else {
             response = object(path.substring(path.lastIndexOf('/') + 1));
         }

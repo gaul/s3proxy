@@ -909,6 +909,18 @@ public final class GCloudBlobStore implements BlobStore {
     }
 
     /**
+     * Refuses to make an object public in a container whose objects have no
+     * ACLs, as GCS refuses a put that asks for it.
+     */
+    private void checkAllowsPublicObjects(String container) {
+        if (hasUniformAccess(container)) {
+            throw S3Exceptions.invalidRequest("The bucket has uniform" +
+                    " bucket-level access enabled, so an object's ACL" +
+                    " cannot make it public.");
+        }
+    }
+
+    /**
      * The container's traits, read from GCS when none are cached.  A
      * missing container has neither; the operation that needs it reports
      * it missing.
@@ -2495,6 +2507,9 @@ public final class GCloudBlobStore implements BlobStore {
         // which is the same write putBlob refuses.
         checkNotReserved(request.key());
         String container = request.bucket();
+        if (request.acl() == ObjectCannedACL.PUBLIC_READ) {
+            checkAllowsPublicObjects(container);
+        }
         // A missing bucket is reported by the stub's write rather than
         // asked after first, which would cost a request of its own.
         String uploadId = UploadNames.newUploadId(request.key());
@@ -2748,6 +2763,12 @@ public final class GCloudBlobStore implements BlobStore {
         // where the caller asked for a public one.  Compose cannot; see below.
         boolean publicRead = ObjectCannedACL.PUBLIC_READ.name().equals(
                 stubMetadata.get(BLOB_ACCESS_KEY));
+        if (publicRead) {
+            // Asked here too, since the bucket may have changed since the
+            // upload began.  Found out only once the parts are composed, it
+            // is too late: the object has been replaced.
+            checkAllowsPublicObjects(mpu.containerName());
+        }
         var acl = predefinedAcl(mpu.containerName(), publicRead);
         var targetOptions = new java.util.ArrayList<BlobTargetOption>();
         if (acl != null) {
@@ -2803,8 +2824,12 @@ public final class GCloudBlobStore implements BlobStore {
         // hold the publish conditions too: a conditional completion of a
         // private upload would otherwise be made public here.
         if (publicRead) {
-            storage.createAcl(composed.getBlobId(),
-                    Acl.of(Acl.User.ofAllUsers(), Acl.Role.READER));
+            try {
+                storage.createAcl(composed.getBlobId(),
+                        Acl.of(Acl.User.ofAllUsers(), Acl.Role.READER));
+            } catch (StorageException se) {
+                throw translate(se, mpu.containerName(), targetBlobName);
+            }
         } else if (acl != null) {
             // Composed without an ACL, the object has its bucket's default
             // one, which may grant allUsers where the upload is private.
