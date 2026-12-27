@@ -55,6 +55,8 @@ import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsReq
 import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
@@ -79,6 +81,8 @@ import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
@@ -242,9 +246,9 @@ public final class PrefixBlobStore extends ForwardingBlobStore {
                 .build();
     }
 
-    // A prefixed bucket is one part of a backend bucket, and the ACL and
-    // the default encryption are the backend bucket's: they cover every
-    // other prefix in it as well.  Passing a change through let the client
+    // A prefixed bucket is one part of a backend bucket, and the ACL, the
+    // default encryption and the tags are the backend bucket's: they cover
+    // every other prefix in it as well.  Passing a change through let the client
     // of one prefix open all of them to anonymous callers, so a prefixed
     // bucket keeps what the backend bucket has.
 
@@ -277,6 +281,20 @@ public final class PrefixBlobStore extends ForwardingBlobStore {
             PutBucketEncryptionRequest request) {
         refusePrefixed(request.bucket());
         return super.putBucketEncryption(request);
+    }
+
+    @Override
+    public PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        refusePrefixed(request.bucket());
+        return super.putBucketTagging(request);
+    }
+
+    @Override
+    public DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        refusePrefixed(request.bucket());
+        return super.deleteBucketTagging(request);
     }
 
     @Override

@@ -246,21 +246,38 @@ public abstract class ForwardingBlobStore extends ForwardingObject
         return delegate().supportsServerSideEncryption();
     }
 
+    /**
+     * Refuse a call that only a store with versioning can answer where this
+     * one reports none.  The frontend asks {@link #supportsVersioning} first
+     * and never makes one, but a wrapper that renames buckets or keys turns
+     * versioning off rather than translate these, so one an embedder made
+     * anyway would read or change another bucket or another key.
+     */
+    private void requireVersioning() {
+        if (!supportsVersioning()) {
+            throw new UnsupportedOperationException(
+                    "versioning not supported");
+        }
+    }
+
     @Override
     public GetBucketVersioningResponse getBucketVersioning(
             GetBucketVersioningRequest request) {
+        requireVersioning();
         return delegate().getBucketVersioning(request);
     }
 
     @Override
     public PutBucketVersioningResponse putBucketVersioning(
             PutBucketVersioningRequest request) {
+        requireVersioning();
         return delegate().putBucketVersioning(request);
     }
 
     @Override
     public ListObjectVersionsResponse listVersions(
             ListObjectVersionsRequest request) {
+        requireVersioning();
         return delegate().listVersions(request);
     }
 
@@ -427,9 +444,17 @@ public abstract class ForwardingBlobStore extends ForwardingObject
         return delegate().getBlobAccess(container, name);
     }
 
+    /**
+     * Naming no version asks after the current one, which goes through this
+     * wrapper's own getBlobAccess and so whatever it does to the names.
+     */
     @Override
     public ObjectCannedACL getBlobAccess(String container, String name,
             @Nullable String versionId) {
+        if (versionId == null) {
+            return getBlobAccess(container, name);
+        }
+        requireVersioning();
         return delegate().getBlobAccess(container, name, versionId);
     }
 
@@ -462,9 +487,15 @@ public abstract class ForwardingBlobStore extends ForwardingObject
         delegate().setBlobAccess(container, name, access);
     }
 
+    /** As the getBlobAccess that takes a version. */
     @Override
     public void setBlobAccess(String container, String name,
             ObjectCannedACL access, @Nullable String versionId) {
+        if (versionId == null) {
+            setBlobAccess(container, name, access);
+            return;
+        }
+        requireVersioning();
         delegate().setBlobAccess(container, name, access, versionId);
     }
 

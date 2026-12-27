@@ -19,6 +19,7 @@ package org.gaul.s3proxy.middleware;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -27,6 +28,7 @@ import java.util.Properties;
 
 import com.google.common.io.ByteSource;
 
+import org.gaul.s3proxy.S3Proxy;
 import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.TestUtils;
 import org.gaul.s3proxy.blobstore.BlobStore;
@@ -34,6 +36,12 @@ import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.awscore.retry.AwsRetryStrategy;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
@@ -122,6 +130,10 @@ public final class TaggingMiddlewareTest {
         if (!bucketTags) {
             assertThatThrownBy(() -> blobStore.putBucketTagging(putBucket))
                     .isInstanceOf(UnsupportedOperationException.class);
+            assertThatThrownBy(() -> blobStore.deleteBucketTagging(
+                    DeleteBucketTaggingRequest.builder()
+                            .bucket(BUCKET).build()))
+                    .isInstanceOf(UnsupportedOperationException.class);
             return;
         }
         var unused3 = blobStore.putBucketTagging(putBucket);
@@ -148,7 +160,64 @@ public final class TaggingMiddlewareTest {
         var properties = new Properties();
         properties.setProperty(S3ProxyConstants.PROPERTY_PREFIX_BLOBSTORE +
                 "." + BUCKET, "team/");
-        assertTagging(properties);
+        // The tags are the backend bucket's, which other prefixes share.
+        assertTagging(properties, /*bucketTags=*/ false);
+    }
+
+    /**
+     * Over HTTP, the client of one prefix leaves the tags of the backend
+     * bucket alone, and those of a bucket without a prefix are its own.
+     */
+    @Test
+    public void testPrefixKeepsTheBackendBucketTags() throws Exception {
+        String other = "other";
+        var backend = new TagKeepingBlobStore(
+                TestUtils.createTransientBlobStore());
+        backend.createContainer(BUCKET);
+        backend.createContainer(other);
+        var unused = backend.putBucketTagging(PutBucketTaggingRequest
+                .builder().bucket(BUCKET).tagging(TAGGING).build());
+        var s3Proxy = S3Proxy.builder()
+                .stopTimeout(0)
+                .endpoint(URI.create("http://127.0.0.1:0"))
+                .blobStore(PrefixBlobStore.newPrefixBlobStore(backend,
+                        Map.of(BUCKET, "team/")))
+                .build();
+        s3Proxy.start();
+        try (S3Client client = S3Client.builder()
+                .credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create("identity", "credential")))
+                .region(Region.US_EAST_1)
+                .endpointOverride(URI.create(
+                        "http://127.0.0.1:" + s3Proxy.getPort()))
+                .serviceConfiguration(S3Configuration.builder()
+                        .pathStyleAccessEnabled(true)
+                        .build())
+                .overrideConfiguration(c -> c.retryStrategy(
+                        AwsRetryStrategy.doNotRetry()))
+                .build()) {
+            var tagging = Tagging.builder()
+                    .tagSet(Tag.builder().key("mine").value("now").build())
+                    .build();
+            assertThatThrownBy(() -> client.putBucketTagging(b -> b
+                    .bucket(BUCKET).tagging(tagging)))
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+            assertThatThrownBy(() -> client.deleteBucketTagging(b -> b
+                    .bucket(BUCKET)))
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+            assertThat(backend.getBucketTagging(GetBucketTaggingRequest
+                    .builder().bucket(BUCKET).build()).tagSet())
+                    .isEqualTo(TAGGING.tagSet());
+
+            client.putBucketTagging(b -> b.bucket(other).tagging(tagging));
+            assertThat(backend.getBucketTagging(GetBucketTaggingRequest
+                    .builder().bucket(other).build()).tagSet())
+                    .isEqualTo(tagging.tagSet());
+        } finally {
+            s3Proxy.stop();
+        }
     }
 
     @Test
