@@ -2475,6 +2475,49 @@ public final class AwsSdkTest {
         }
     }
 
+    /**
+     * A copy of an object assembled from parts has the ETag the copy
+     * answered, whichever way it is asked for, and answers to it.
+     */
+    @Test
+    public void testCopyOfAMultipartObjectKeepsItsETag() throws Exception {
+        int partSize = (int) Math.max(5 * 1024 * 1024,
+                blobStore.getMinimumMultipartPartSize());
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("from")).uploadId();
+        var parts = new ArrayList<CompletedPart>();
+        for (int size : new int[] {partSize, 10}) {
+            int partNumber = parts.size() + 1;
+            parts.add(CompletedPart.builder().partNumber(partNumber)
+                    .eTag(client.uploadPart(b -> b.bucket(containerName)
+                            .key("from").uploadId(uploadId)
+                            .partNumber(partNumber),
+                            RequestBody.fromBytes(new byte[size])).eTag())
+                    .build());
+        }
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key("from").uploadId(uploadId)
+                .multipartUpload(m -> m.parts(parts)));
+
+        String eTag = client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("from").destinationBucket(containerName)
+                .destinationKey("to")).copyObjectResult().eTag();
+
+        assertThat(client.headObject(b -> b.bucket(containerName).key("to"))
+                .eTag()).isEqualTo(eTag);
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName)
+                .prefix("to")).contents()).extracting(S3Object::eTag)
+                .containsExactly(eTag);
+        var get = client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("to").ifMatch(eTag));
+        assertThat(get.response().eTag()).isEqualTo(eTag);
+        assertThat(get.asByteArray()).hasSize(partSize + 10);
+        assertThatThrownBy(() -> client.getObjectAsBytes(b -> b
+                .bucket(containerName).key("to").ifNoneMatch(eTag)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(304));
+    }
+
     @Test
     public void testMultipartCopyPreconditionFailed() throws Exception {
         assumeTrue(!blobStoreType.equals("openstack-swift"));

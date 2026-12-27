@@ -1077,7 +1077,9 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         // not the composite one this store reports for it.  A client
         // sending back the ETag it was given would be refused by If-Match
         // and served anew by If-None-Match, so for such an object the
-        // conditions are judged here, against the ETag it knows.
+        // conditions are judged here, against the ETag it knows.  Swift
+        // judges a copy of such an object by the ETag of its source, so
+        // the same goes for one.
         boolean eTagConditions = options.ifMatch() != null ||
                 options.ifNoneMatch() != null;
         String multipartETag = eTagConditions ?
@@ -1182,14 +1184,23 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     }
 
     /**
-     * The composite ETag recorded for an object assembled from parts, or
-     * null for any other object and for one that is not there.
+     * The ETag this store reports for an object assembled from parts, or
+     * for a copy of one, or null for any other object and for one that is
+     * not there.
      */
     private @Nullable String reportedMultipartETag(String container,
             String key) {
         var headers = headObject(container, key);
-        return headers == null ? null :
-                ObjectMetadata.from(headers).mpuETag();
+        if (headers == null) {
+            return null;
+        }
+        var metadata = ObjectMetadata.from(headers);
+        if (metadata.recordedETag() == null || metadata.assembled()) {
+            return metadata.recordedETag();
+        }
+        // a HEAD leaves out the ETag Swift gave the copy
+        Blob copy = headBlob(container, key);
+        return copy == null ? null : copy.getMetadata().eTag();
     }
 
     /**
@@ -1487,10 +1498,15 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             return false;
         }
         var headers = headObject(container, key);
-        String value = headers == null ? null :
-                headers.get("X-Static-Large-Object");
-        return value != null &&
-                (value.equalsIgnoreCase("true") || value.equals("1"));
+        return headers != null && isStaticLargeObject(headers);
+    }
+
+    /** Whether an object with these headers is a static large object. */
+    private static boolean isStaticLargeObject(Map<String, String> headers) {
+        return headers.entrySet().stream().anyMatch(entry ->
+                entry.getKey().equalsIgnoreCase("X-Static-Large-Object") &&
+                (entry.getValue().equalsIgnoreCase("true") ||
+                        entry.getValue().equals("1")));
     }
 
     /**
@@ -1604,12 +1620,17 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      * and the composite ETag s3proxy hides among them for multipart objects.
      * Swift returns raw response headers, so anything else -- X-Timestamp and
      * friends -- must not leak out as x-amz-meta-.
+     *
+     * <p>Swift copies an assembled object as one ordinary object, and its
+     * metadata with it, so a copy carries its source's composite ETag.  Its
+     * own is the MD5 of its content, as on S3 and as the copy answered, so
+     * the recorded one counts only while the object is {@code assembled}.
      */
     private record ObjectMetadata(Map<String, String> userMetadata,
-            @Nullable String mpuETag) {
+            @Nullable String recordedETag, boolean assembled) {
         static ObjectMetadata from(Map<String, String> headers) {
             var userMetadata = ImmutableMap.<String, String>builder();
-            String mpuETag = null;
+            String recordedETag = null;
             for (var entry : headers.entrySet()) {
                 String name = entry.getKey();
                 if (!name.regionMatches(true, 0,
@@ -1624,17 +1645,19 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                         SwiftHeaders.OBJECT_METADATA_PREFIX.length())
                         .toLowerCase(Locale.ROOT));
                 if (key.equals(MPU_ETAG_METADATA)) {
-                    mpuETag = entry.getValue();
+                    recordedETag = entry.getValue();
                 } else {
                     userMetadata.put(key, entry.getValue());
                 }
             }
-            return new ObjectMetadata(userMetadata.build(), mpuETag);
+            return new ObjectMetadata(userMetadata.build(), recordedETag,
+                    isStaticLargeObject(headers));
         }
 
         /** The recorded composite ETag, or Swift's own when there is none. */
         @Nullable String eTagOr(@Nullable String swiftETag) {
-            return mpuETag != null ? mpuETag : swiftETag;
+            return assembled && recordedETag != null ? recordedETag :
+                    swiftETag;
         }
     }
 
