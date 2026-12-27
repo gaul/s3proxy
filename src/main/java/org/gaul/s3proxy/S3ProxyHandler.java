@@ -2092,6 +2092,7 @@ public class S3ProxyHandler {
         return blobStore.judgesPublicRead() &&
                 request.getParameter("acl") == null &&
                 request.getParameter("attributes") == null &&
+                request.getParameter("tagging") == null &&
                 request.getParameter("uploadId") == null;
     }
 
