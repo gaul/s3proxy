@@ -463,12 +463,13 @@ public final class AzureBlobStore implements BlobStore {
         this.auth = auth == null ? Auth.infer(cred) : Auth.parse(auth, cred);
         AzureSasCredential sasCredential = null;
         SharedKeyRefreshPolicy sharedKeyRefresh = null;
-        if (this.auth == Auth.BEARER) {
+        switch (this.auth) {
+        case BEARER ->
             // The client sends the token as a bearer token, over TLS only,
             // and reads it from the supplier through SuppliedTokenCredential.
             blobServiceClientBuilder.credential(
                     new SuppliedTokenCredential(creds));
-        } else if (this.auth == Auth.SAS) {
+        case SAS -> {
             // A shared access signature is the one Azure credential that
             // carries an expiry, so the client holds a mutable one that
             // SasRefreshPolicy re-reads from the supplier per request.
@@ -477,7 +478,8 @@ public final class AzureBlobStore implements BlobStore {
             blobServiceClientBuilder
                     .credential(sasCredential)
                     .addPolicy(new SasRefreshPolicy(creds, sasCredential));
-        } else if (this.auth == Auth.KEY) {
+        }
+        case KEY -> {
             // The client signs with the key the credential holds at the
             // moment it signs, so SharedKeyRefreshPolicy keeps that key the
             // one the supplier names: a rotated key takes effect without the
@@ -489,9 +491,11 @@ public final class AzureBlobStore implements BlobStore {
             blobServiceClientBuilder
                     .credential(keyCredential)
                     .addPolicy(sharedKeyRefresh);
-        } else {
-            // DefaultAzureCredential checks the environment, the workload
-            // identity token file, managed identity and the developer tools.
+        }
+        default ->
+            // Auth.DEFAULT: DefaultAzureCredential checks the environment,
+            // the workload identity token file, managed identity and the
+            // developer tools.
             blobServiceClientBuilder.credential(
                 new DefaultAzureCredentialBuilder().build());
         }

@@ -489,7 +489,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <java.version>17</java.version>
+    <java.version>21</java.version>
     <!-- Seconds before a test JVM is killed.  A fuzzing run outlasts it,
          so pass -Dsurefire.timeout=0 with JAZZER_FUZZ. -->
     <surefire.timeout>300</surefire.timeout>

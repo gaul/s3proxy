@@ -2583,26 +2583,32 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
 
     private RuntimeException translateStatus(int status, String container,
             @Nullable String key, Throwable cause) {
-        if (status == STATUS_NOT_FOUND) {
+        switch (status) {
+        case STATUS_NOT_FOUND -> {
             if (key != null) {
                 return S3Exceptions.noSuchKey(container, key, "", cause);
             }
             return S3Exceptions.noSuchBucket(container, "", cause);
-        } else if (status == STATUS_UNAUTHORIZED || status == STATUS_FORBIDDEN) {
+        }
+        case STATUS_UNAUTHORIZED, STATUS_FORBIDDEN -> {
             // The fork has no AuthorizationException; a code-less 403 is
             // mapped to AccessDenied by the frontend.
             return S3Exceptions.fromStatusCode(STATUS_FORBIDDEN, cause);
-        } else if (status == STATUS_PRECONDITION_FAILED ||
-                status == STATUS_RANGE_NOT_SATISFIABLE) {
+        }
+        case STATUS_PRECONDITION_FAILED, STATUS_RANGE_NOT_SATISFIABLE -> {
             return S3Exceptions.fromStatusCode(status, cause);
-        } else if (status == 498) {
+        }
+        case 498 -> {
             // Swift's ratelimit middleware answers 498 unless configured
             // otherwise.  Passed on, it was a 500 InternalError; S3's
             // SlowDown tells the client to back off.
             return S3Exceptions.slowDown(cause);
-        } else if (status == 422) {
+        }
+        case 422 -> {
             // Swift's answer to a body that does not hash to its ETag
             return S3Exceptions.badDigest(cause);
+        }
+        default -> { }
         }
         // The rest by status: a 400, say, for user metadata past Swift's
         // limits, which are narrower than S3's, was a 500 InternalError.
