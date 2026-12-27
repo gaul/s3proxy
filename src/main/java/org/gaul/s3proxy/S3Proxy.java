@@ -177,7 +177,8 @@ public final class S3Proxy {
         httpConnectionFactory = new HttpConnectionFactory(httpConfiguration);
         ServerConnector connector;
         if (builder.endpoint != null) {
-            connector = new ServerConnector(server, httpConnectionFactory);
+            connector = new StoppableServerConnector(server,
+                    httpConnectionFactory);
             connector.setHost(builder.endpoint.getHost());
             connector.setPort(builder.endpoint.getPort());
             connector.setIdleTimeout(builder.jettyIdleTimeout);
@@ -196,7 +197,7 @@ public final class S3Proxy {
                 sslContextFactory.setKeyStorePath(builder.keyStorePath);
                 sslContextFactory.setKeyStorePassword(builder.keyStorePassword);
             }
-            connector = new ServerConnector(server, sslContextFactory,
+            connector = new StoppableServerConnector(server, sslContextFactory,
                     httpConnectionFactory);
             connector.setHost(builder.secureEndpoint.getHost());
             connector.setPort(builder.secureEndpoint.getPort());
@@ -238,8 +239,8 @@ public final class S3Proxy {
             var metricsPool = new QueuedThreadPool();
             metricsPool.setName("S3Proxy-Metrics");
             metricsServer = new Server(metricsPool);
-            var metricsConnector = new ServerConnector(metricsServer,
-                    /*acceptors=*/ 1, /*selectors=*/ 1,
+            var metricsConnector = new StoppableServerConnector(
+                    metricsServer, /*acceptors=*/ 1, /*selectors=*/ 1,
                     new HttpConnectionFactory());
             String metricsHost = builder.metricsHost;
             if (metricsHost == null) {
