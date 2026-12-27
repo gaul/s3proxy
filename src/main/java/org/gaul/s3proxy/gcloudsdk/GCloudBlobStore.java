@@ -2180,6 +2180,7 @@ public final class GCloudBlobStore implements BlobStore {
         }
         var deleted = new ImmutableList.Builder<DeletedObject>();
         var errors = new ImmutableList.Builder<S3Error>();
+        boolean anyAbsent = false;
 
         for (List<ObjectIdentifier> chunk :
                 Lists.partition(objects, MAX_BATCH_DELETES)) {
@@ -2196,14 +2197,15 @@ public final class GCloudBlobStore implements BlobStore {
             for (StorageBatchResult<Boolean> result : results) {
                 try {
                     // The Boolean reports whether the object was there, which
-                    // an idempotent delete does not care about; only a
-                    // failure to carry it out matters.
-                    result.get();
+                    // an idempotent delete does not care about as long as the
+                    // bucket was.
+                    anyAbsent |= !Boolean.TRUE.equals(result.get());
                 } catch (StorageException se) {
                     if (se.getCode() != 404) {
                         refused = true;
                         break;
                     }
+                    anyAbsent = true;
                 }
             }
 
@@ -2220,6 +2222,12 @@ public final class GCloudBlobStore implements BlobStore {
                         .key(object.key())
                         .build());
             }
+        }
+
+        // The batch answers an object 404 whether it or its bucket is
+        // missing, so a delete that found one absent asks which it was.
+        if (anyAbsent && !containerExists(container)) {
+            throw S3Exceptions.noSuchBucket(container, "");
         }
 
         return DeleteObjectsResponse.builder()

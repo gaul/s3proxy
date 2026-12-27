@@ -100,6 +100,7 @@ import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
+import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAttributesResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -6412,6 +6413,27 @@ public final class AwsSdkTest {
             assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
                     "NoSuchBucket");
         }
+    }
+
+    /**
+     * The same of a batch, whose objects a backend may report missing alike
+     * whether or not their bucket is there.
+     */
+    @Test
+    public void testDeleteObjectsInMissingBucket() throws Exception {
+        var delete = Delete.builder().objects(
+                ObjectIdentifier.builder().key("first").build(),
+                ObjectIdentifier.builder().key("second").build()).build();
+
+        assertThat(client.deleteObjects(b -> b.bucket(containerName)
+                .delete(delete)).deleted()).hasSize(2);
+        assertThatThrownBy(() -> client.deleteObjects(b -> b
+                .bucket(containerName + "-missing").delete(delete)))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(404);
+                    assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                            "NoSuchBucket");
+                });
     }
 
     /** HEAD reports the content headers an object was stored with. */

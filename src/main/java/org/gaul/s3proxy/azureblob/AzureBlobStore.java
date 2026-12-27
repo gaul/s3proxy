@@ -250,6 +250,9 @@ public final class AzureBlobStore implements BlobStore {
      */
     private static final String OPAQUE_ETAG_SUFFIX = "-1";
     private static final int STATUS_NOT_FOUND = 404;
+    /** The header an error's code is named in. */
+    private static final HttpHeaderName ERROR_CODE_HEADER =
+            HttpHeaderName.fromString("x-ms-error-code");
     /** S3's name for the version of an object written while unversioned. */
     private static final String NULL_VERSION_ID = "null";
     /**
@@ -2876,6 +2879,14 @@ public final class AzureBlobStore implements BlobStore {
                         Context.NONE);
                 for (Response<?> response : responses) {
                     int status = response.getStatusCode();
+                    // The container's absence is a 404 as well, and is no
+                    // success.
+                    if (status == STATUS_NOT_FOUND &&
+                            BlobErrorCode.CONTAINER_NOT_FOUND.toString()
+                                    .equals(response.getHeaders().getValue(
+                                            ERROR_CODE_HEADER))) {
+                        throw S3Exceptions.noSuchBucket(request.bucket(), "");
+                    }
                     // An object already gone satisfies an idempotent delete.
                     if (status / 100 != 2 && status != STATUS_NOT_FOUND) {
                         refused = true;

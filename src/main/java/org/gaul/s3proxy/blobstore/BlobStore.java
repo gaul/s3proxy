@@ -1012,8 +1012,11 @@ public interface BlobStore extends AutoCloseable {
                 if (cause instanceof Error error) {
                     throw error;
                 }
+                // A missing bucket is the request's failure too, which S3
+                // answers 404 rather than once for each object.
                 if ((cause instanceof AwsServiceException ase &&
                         "NotImplemented".equals(S3Exceptions.errorCode(ase))) ||
+                        cause instanceof NoSuchBucketException ||
                         cause instanceof UnsupportedOperationException) {
                     if (requestFailure == null) {
                         requestFailure = (RuntimeException) cause;
