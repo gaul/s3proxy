@@ -71,6 +71,7 @@ import com.azure.storage.blob.batch.BlobBatchClient;
 import com.azure.storage.blob.batch.BlobBatchClientBuilder;
 import com.azure.storage.blob.models.AccessTier;
 import com.azure.storage.blob.models.BlobBeginCopySourceRequestConditions;
+import com.azure.storage.blob.models.BlobContainerItem;
 import com.azure.storage.blob.models.BlobDownloadAsyncResponse;
 import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobHttpHeaders;
@@ -86,6 +87,7 @@ import com.azure.storage.blob.models.DownloadRetryOptions;
 import com.azure.storage.blob.models.ListBlobContainersOptions;
 import com.azure.storage.blob.models.ListBlobsOptions;
 import com.azure.storage.blob.models.PublicAccessType;
+import com.azure.storage.blob.models.UserDelegationKey;
 import com.azure.storage.blob.options.BlobBeginCopyOptions;
 import com.azure.storage.blob.options.BlobContainerCreateOptions;
 import com.azure.storage.blob.options.BlobUploadFromUrlOptions;
@@ -564,8 +566,14 @@ public final class AzureBlobStore implements BlobStore {
             yield fromClient.generateSas(values);
         }
         case BEARER, DEFAULT -> {
-            var userDelegationKey = blobServiceClient.getUserDelegationKey(
-                    OffsetDateTime.now().minusMinutes(5), expiryTime);
+            UserDelegationKey userDelegationKey;
+            try {
+                userDelegationKey = blobServiceClient.getUserDelegationKey(
+                        OffsetDateTime.now().minusMinutes(5), expiryTime);
+            } catch (BlobStorageException bse) {
+                throw translate(bse, fromClient.getContainerName(),
+                        fromClient.getBlobName());
+            }
             yield fromClient.generateUserDelegationSas(values,
                     userDelegationKey);
         }
@@ -622,10 +630,14 @@ public final class AzureBlobStore implements BlobStore {
     @Override
     public ListBucketsResponse list() {
         var buckets = ImmutableList.<Bucket>builder();
-        for (var container : blobServiceClient.listBlobContainers()) {
-            // Azure containers have no creation time.
-            buckets.add(SdkResponses.bucket(container.getName(),
-                    /*creationDate=*/ null));
+        try {
+            for (var container : blobServiceClient.listBlobContainers()) {
+                // Azure containers have no creation time.
+                buckets.add(SdkResponses.bucket(container.getName(),
+                        /*creationDate=*/ null));
+            }
+        } catch (BlobStorageException bse) {
+            throw translate(bse, /*container=*/ "", /*key=*/ null);
         }
         return ListBucketsResponse.builder()
                 .buckets(buckets.build())
@@ -645,9 +657,14 @@ public final class AzureBlobStore implements BlobStore {
         // which firstPageWithEntries follows.
         var pages = blobServiceClient.listBlobContainers(azureOptions,
                 /*timeout=*/ null);
-        var page = firstPageWithEntries(
-                m -> pages.iterableByPage(m).iterator().next(),
-                request.continuationToken());
+        Page<BlobContainerItem> page;
+        try {
+            page = firstPageWithEntries(
+                    m -> pages.iterableByPage(m).iterator().next(),
+                    request.continuationToken());
+        } catch (BlobStorageException bse) {
+            throw translate(bse, /*container=*/ "", /*key=*/ null);
+        }
         var buckets = ImmutableList.<Bucket>builder();
         for (var container : page.values()) {
             // Azure containers have no creation time.
@@ -1147,7 +1164,11 @@ public final class AzureBlobStore implements BlobStore {
         }
         var client = blobClient(container, key);
         if (!versioning) {
-            return client.exists();
+            try {
+                return client.exists();
+            } catch (BlobStorageException bse) {
+                throw translate(bse, container, key);
+            }
         }
         // As a read answers: a key whose current version is a delete marker
         // holds no object, and one whose current version was deleted by id
@@ -1431,8 +1452,13 @@ public final class AzureBlobStore implements BlobStore {
      * trusted by the frontend to answer NoSuchBucket itself.
      */
     private void requireContainer(String container) {
-        if (!blobServiceClient.getBlobContainerClient(container).exists()) {
-            throw S3Exceptions.noSuchBucket(container, "");
+        try {
+            if (!blobServiceClient.getBlobContainerClient(container)
+                    .exists()) {
+                throw S3Exceptions.noSuchBucket(container, "");
+            }
+        } catch (BlobStorageException bse) {
+            throw translate(bse, container, /*key=*/ null);
         }
     }
 
@@ -2356,7 +2382,13 @@ public final class AzureBlobStore implements BlobStore {
                 return DeleteObjectResponse.builder().build();
             }
             if (BlobErrorCode.CONDITION_NOT_MET.equals(bse.getErrorCode())) {
-                if (!Boolean.TRUE.equals(client.exists())) {
+                boolean exists;
+                try {
+                    exists = Boolean.TRUE.equals(client.exists());
+                } catch (BlobStorageException bse2) {
+                    throw translate(bse2, request.bucket(), request.key());
+                }
+                if (!exists) {
                     // A key whose current version was deleted by id has no
                     // blob for Azure to judge, but still holds an object.
                     BlobItem newest = versioning ? newestVersion(client) :
@@ -3009,7 +3041,11 @@ public final class AzureBlobStore implements BlobStore {
         var client = blobServiceClient.getBlobContainerClient(container);
         var publicAccess = access == BucketCannedACL.PUBLIC_READ ?
                 PublicAccessType.CONTAINER : null;
-        client.setAccessPolicy(publicAccess, List.of());
+        try {
+            client.setAccessPolicy(publicAccess, List.of());
+        } catch (BlobStorageException bse) {
+            throw translate(bse, container, /*key=*/ null);
+        }
     }
 
     /** Azure grants read to a container, not to a blob. */
@@ -3528,7 +3564,7 @@ public final class AzureBlobStore implements BlobStore {
                 throw S3Exceptions.noSuchKey(mpu.containerName(), uploadId,
                         "Multipart upload not found: " + uploadId);
             }
-            throw bse;
+            throw translate(bse, mpu.containerName(), mpu.blobName());
         }
         return SdkResponses.aborted();
     }
@@ -3733,7 +3769,7 @@ public final class AzureBlobStore implements BlobStore {
                 throw translateWrite(bse, mpu.containerName(), targetBlobName,
                         request.ifMatch());
             }
-            throw bse;
+            throw translate(bse, mpu.containerName(), targetBlobName);
         }
     }
 
@@ -4299,14 +4335,19 @@ public final class AzureBlobStore implements BlobStore {
         var uploads = new ArrayList<
                 software.amazon.awssdk.services.s3.model.MultipartUpload>();
         var options = new ListBlobsOptions().setPrefix(UPLOADS_PREFIX);
-        for (var blobItem : blobServiceClient.getBlobContainerClient(container)
-                .listBlobs(options, null, null)) {
-            var upload = keyedUpload(blobItem);
-            if (upload != null) {
-                uploads.add(upload);
+        try {
+            for (var blobItem : blobServiceClient
+                    .getBlobContainerClient(container)
+                    .listBlobs(options, null, null)) {
+                var upload = keyedUpload(blobItem);
+                if (upload != null) {
+                    uploads.add(upload);
+                }
             }
+            uploads.addAll(longUploads(container));
+        } catch (BlobStorageException bse) {
+            throw translate(bse, container, /*key=*/ null);
         }
-        uploads.addAll(longUploads(container));
         return uploads;
     }
 

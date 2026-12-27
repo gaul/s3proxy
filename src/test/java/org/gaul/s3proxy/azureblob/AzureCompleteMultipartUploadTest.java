@@ -161,6 +161,20 @@ public final class AzureCompleteMultipartUploadTest {
                 });
     }
 
+    /** Throttled, S3 says to slow down. */
+    @Test
+    public void testThrottledCommitIsSlowDown() {
+        commitRefusal = new Refusal(503, "ServerBusy");
+
+        assertThatThrownBy(() -> blobStore.completeMultipartUpload(
+                uploadOnePart(), complete(1)))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(503);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("SlowDown");
+                });
+    }
+
     /** The container gone between finding the upload and committing it. */
     @Test
     public void testContainerGoneAtCommitIsNoSuchUpload() {
