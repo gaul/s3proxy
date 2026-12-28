@@ -7522,4 +7522,27 @@ public final class AwsSdkTest {
                     .key("range-target").uploadId(uploadId));
         }
     }
+
+    /**
+     * A metadata directive is COPY or REPLACE, spelt so.  Anything else
+     * was taken for COPY, and the copy answered 200 without the metadata
+     * it was sent to set.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testCopyObjectUnknownMetadataDirective() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("directive"),
+                RequestBody.fromString("content"));
+
+        for (String directive : List.of("REPLACEE", "replace")) {
+            assertThatThrownBy(() -> client.copyObject(b -> b
+                    .sourceBucket(containerName).sourceKey("directive")
+                    .destinationBucket(containerName)
+                    .destinationKey("directive-copy")
+                    .metadataDirective(directive)
+                    .metadata(Map.of("shape", "round"))))
+                    .as(directive)
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Unknown metadata directive."));
+        }
+    }
 }

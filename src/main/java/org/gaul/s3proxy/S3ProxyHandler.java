@@ -481,6 +481,8 @@ public class S3ProxyHandler {
     /** The values S3 takes for x-amz-tagging-directive on a copy. */
     private static final Pattern COPY_SOURCE_RANGE = Pattern.compile(
             "bytes=[0-9]+-[0-9]+");
+    private static final Set<String> METADATA_DIRECTIVES = Set.of(
+            "COPY", "REPLACE");
     private static final Set<String> TAGGING_DIRECTIVES = Set.of(
             "COPY", "REPLACE");
     /** The values S3 takes for x-amz-object-annotation-directive. */
@@ -6242,8 +6244,12 @@ public class S3ProxyHandler {
         checkReservedBlobName(sourceBlobName);
         authorizeCopySource(request, requestIdentity, blobStore,
                 sourceContainerName, sourceBlobName, sourceVersionId);
-        boolean replaceMetadata = "REPLACE".equalsIgnoreCase(request.getHeader(
-                AwsHttpHeaders.METADATA_DIRECTIVE));
+        // Held to the two values S3 knows, in the case it knows them.  A
+        // misspelt REPLACE was taken for COPY: the copy answered 200 and
+        // dropped the metadata it was made to set.
+        boolean replaceMetadata = "REPLACE".equals(copyDirective(request,
+                AwsHttpHeaders.METADATA_DIRECTIVE, METADATA_DIRECTIVES,
+                "Unknown metadata directive."));
 
         // Copying a named version of an object onto the object itself is a
         // legitimate way to restore that version, so the self-copy check
