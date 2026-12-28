@@ -19,6 +19,7 @@ package org.gaul.s3proxy.gcloudsdk;
 import static java.util.Objects.requireNonNull;
 
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
@@ -41,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 import com.google.api.gax.paging.Page;
 import com.google.auth.oauth2.AccessToken;
@@ -1607,6 +1609,9 @@ public final class GCloudBlobStore implements BlobStore {
             @Nullable Long contentLength, UploadOptions options)
             throws IOException {
         int chunkSize = uploadChunkSize(contentLength);
+        if (options.checkMd5) {
+            payload = options.judgingMd5(payload, blobInfo.getMd5());
+        }
         if (contentLength != null && contentLength < MAX_UPLOAD_CHUNK_SIZE) {
             // The chunk exceeds the length declared, so only a payload that
             // goes on past that length fills it.
@@ -1615,8 +1620,7 @@ public final class GCloudBlobStore implements BlobStore {
                 // A single-request create sends a CRC32C of the bytes it
                 // computes itself and takes no md5Match, so the client's
                 // Content-MD5 is judged here, before anything is written.
-                if (options.checkMd5 && !Base64.getEncoder().encodeToString(
-                        MD5.hash(head)).equals(blobInfo.getMd5())) {
+                if (options.md5Mismatch()) {
                     throw S3Exceptions.badDigest(/*cause=*/ null);
                 }
                 return storage.create(blobInfo, head, options.forCreate());
@@ -1646,6 +1650,61 @@ public final class GCloudBlobStore implements BlobStore {
         private final List<BlobWriteOption> write = new ArrayList<>();
         private final List<BlobTargetOption> target = new ArrayList<>();
         private boolean checkMd5;
+        /**
+         * Whether the payload hashed to its Content-MD5, once it has been
+         * read to its end; null until then.
+         */
+        @Nullable private Boolean md5Matched;
+
+        /**
+         * The payload, hashed as it is read.  GCS says only "invalid" of
+         * a body that does not hash to the md5 it was sent with, as it
+         * does of whatever else it refuses with 400, so the store finds
+         * out for itself which of the two a refusal was.
+         */
+        InputStream judgingMd5(InputStream payload, @Nullable String md5) {
+            var digest = MD5.newDigest();
+            return new FilterInputStream(payload) {
+                @Override
+                public int read() throws IOException {
+                    int b = super.read();
+                    if (b == -1) {
+                        ended();
+                    } else {
+                        digest.update((byte) b);
+                    }
+                    return b;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len)
+                        throws IOException {
+                    int n = super.read(b, off, len);
+                    if (n == -1) {
+                        ended();
+                    } else {
+                        digest.update(b, off, n);
+                    }
+                    return n;
+                }
+
+                private void ended() {
+                    if (md5Matched == null) {
+                        md5Matched = Base64.getEncoder().encodeToString(
+                                digest.digest()).equals(md5);
+                    }
+                }
+            };
+        }
+
+        /**
+         * Whether the payload was read to its end and did not hash to the
+         * Content-MD5 it came with.  A refusal before the end is not of
+         * the digest, which GCS judges as the upload is finalized.
+         */
+        boolean md5Mismatch() {
+            return checkMd5 && Boolean.FALSE.equals(md5Matched);
+        }
 
         /** Have the Content-MD5 the blob info carries judged. */
         void md5Match() {
@@ -1839,13 +1898,19 @@ public final class GCloudBlobStore implements BlobStore {
         } catch (StorageException se) {
             // GCS has no dedicated error code for a checksum mismatch: it
             // reports the md5Match validation we requested as a generic 400
-            // "invalid".  Only surface BadDigest when we actually asked GCS to
-            // validate the checksum; other 400s are unrelated client errors.
-            if (se.getCode() == 400 && hash != null) {
+            // "invalid".  Only surface BadDigest when the payload did not
+            // hash to its Content-MD5; any other 400 is another fault of
+            // the request, e.g. a public ACL the bucket does not allow, and
+            // BadDigest would have its sender try again.
+            if (se.getCode() == 400 && writeOptions.md5Mismatch()) {
                 throw S3Exceptions.badDigest(se);
             }
             throw translate(se, container, null);
         } catch (IOException ioe) {
+            // a chunk before the last, refused: see upload
+            if (ioe.getCause() instanceof StorageException se) {
+                throw translate(se, container, null);
+            }
             throw new RuntimeException(ioe);
         }
     }
@@ -2946,6 +3011,7 @@ public final class GCloudBlobStore implements BlobStore {
 
         byte[] md5Hash;
         var digest = MD5.newDigest();
+        BooleanSupplier md5Mismatch = () -> false;
         try (var dis = new DigestInputStream(is, digest)) {
             var partInfo = BlobInfo.newBuilder(
                     BlobId.of(mpu.containerName(), partBlobName));
@@ -2955,6 +3021,7 @@ public final class GCloudBlobStore implements BlobStore {
             // number, so the bad bytes had already replaced the part they
             // were a retry of, and deleting them took that part too.
             var partOptions = new UploadOptions();
+            md5Mismatch = partOptions::md5Mismatch;
             var acl = predefinedAcl(mpu.containerName(),
                     /*publicRead=*/ false);
             if (acl != null) {
@@ -2972,11 +3039,14 @@ public final class GCloudBlobStore implements BlobStore {
         } catch (StorageException se) {
             // As in putBlob: GCS reports the validation md5Match asked for
             // as a generic 400.
-            if (se.getCode() == 400 && contentMD5 != null) {
+            if (se.getCode() == 400 && md5Mismatch.getAsBoolean()) {
                 throw S3Exceptions.badDigest(se);
             }
             throw translate(se, mpu.containerName(), mpu.blobName());
         } catch (IOException ioe) {
+            if (ioe.getCause() instanceof StorageException se) {
+                throw translate(se, mpu.containerName(), mpu.blobName());
+            }
             throw new RuntimeException((
                     "Failed to upload part %d for blob '%s' in " +
                     "container '%s': %s").formatted(

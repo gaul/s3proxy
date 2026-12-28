@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 import com.google.common.base.Suppliers;
 import com.sun.net.httpserver.HttpExchange;
@@ -32,6 +33,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.MD5;
 import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.junit.jupiter.api.AfterEach;
@@ -96,6 +98,39 @@ public final class GCloudRefusalTranslationTest {
         }
     }
 
+    /**
+     * GCS says "invalid" of a body that does not hash to its md5 and of
+     * whatever else it refuses with 400.  Any 400 of a write that carried
+     * a Content-MD5 was answered BadDigest, which its sender may retry,
+     * though the body had hashed to it.
+     */
+    @Test
+    public void testBadRequestIsNotBadDigest() {
+        status = 400;
+        String md5 = Base64.getEncoder().encodeToString(MD5.hash(CONTENT));
+        try (BlobStore blobStore = store()) {
+            // sent whole, and through a session
+            for (Long length : new Long[] {(long) CONTENT.length, null}) {
+                assertThatThrownBy(() -> blobStore.putBlob(put()
+                        .contentMD5(md5).contentLength(length).build(),
+                        new ByteArrayInputStream(CONTENT)))
+                        .as("length %s", length)
+                        .isInstanceOfSatisfying(S3Exception.class, e -> {
+                            assertThat(e.statusCode()).isEqualTo(400);
+                            assertThat(e.awsErrorDetails().errorCode())
+                                    .isEqualTo("InvalidRequest");
+                        });
+            }
+            // a body that does not hash to it still is
+            assertThatThrownBy(() -> blobStore.putBlob(put()
+                    .contentMD5(md5).contentLength(3L).build(),
+                    new ByteArrayInputStream(new byte[3])))
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.awsErrorDetails().errorCode())
+                                    .isEqualTo("BadDigest"));
+        }
+    }
+
     private static PutObjectRequest.Builder put() {
         return PutObjectRequest.builder().bucket("bucket").key("key")
                 .contentLength((long) CONTENT.length);
@@ -117,6 +152,18 @@ public final class GCloudRefusalTranslationTest {
     private void handle(HttpExchange exchange) throws IOException {
         try (var in = exchange.getRequestBody()) {
             in.readAllBytes();
+        }
+        // only a write is refused as invalid; the bucket is there to read
+        if (status == 400 && exchange.getRequestMethod().equals("GET")) {
+            byte[] bucket = "{\"kind\":\"storage#bucket\",\"name\":\"bucket\"}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type",
+                    "application/json");
+            exchange.sendResponseHeaders(200, bucket.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(bucket);
+            }
+            return;
         }
         byte[] body = ("{\"error\":{\"code\":" + status +
                 ",\"message\":\"refused\",\"errors\":[{\"reason\":" +
