@@ -97,6 +97,27 @@ public final class Nio2UserAttributesTest {
     }
 
     /**
+     * A directory is a marker by an attribute.  Without one to give it, the
+     * marker was answered 200 and its directory made, which nothing then
+     * reported as an object: it did not exist, and kept the key without
+     * the slash from being written and the bucket from being deleted.
+     */
+    @Test
+    public void testWithoutAttributesAMarkerIsRefused() throws IOException {
+        var empty = ByteSource.empty();
+        assertThatThrownBy(() -> store.putBlob(TestUtils.putRequest(
+                CONTAINER, "dir/", empty), empty.openStream()))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(400));
+        assertThat(Files.exists(without.getPath("/", CONTAINER, "dir")))
+                .isFalse();
+        store.putBlob(TestUtils.putRequest(CONTAINER, "dir", CONTENT),
+                CONTENT.openStream());
+        store.removeBlob(CONTAINER, "dir");
+        store.deleteContainer(CONTAINER);
+    }
+
+    /**
      * Without attributes to keep it in, an object is stored without its
      * metadata, as it always has been: refusing it would break every
      * deployment already running on such a filesystem.

@@ -1554,6 +1554,18 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             } catch (IOException ioe) {
                 throw new RuntimeException(ioe);
             }
+            // A directory is a marker by an attribute it carries, so where
+            // the store keeps none -- SFTP, or a filesystem without user
+            // attributes -- there is no telling one from a directory that
+            // only holds keys.  The marker was answered 200 and the
+            // directory made, which no read then reported: the object did
+            // not exist, and yet kept "key" from being written and the
+            // bucket, listing empty, from being deleted.
+            if (!supportsUserAttributes(containerPath)) {
+                throw S3Exceptions.invalidArgument("The key names a" +
+                        " directory, which this store cannot record as an" +
+                        " object.");
+            }
             // Looked at, made and written under the lock that publishing
             // holds, because all of it goes through the path: the object
             // "key" published once the directory was made or found would
