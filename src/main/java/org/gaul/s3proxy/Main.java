@@ -141,7 +141,9 @@ public final class Main {
                         S3ProxyConstants.PROPERTY_IDENTITY);
                 String localCredential = properties.getProperty(
                         S3ProxyConstants.PROPERTY_CREDENTIAL);
-                if (localIdentity == null || localCredential == null) {
+                // an empty value is a missing one, see S3Proxy.Builder
+                if (Strings.isNullOrEmpty(localIdentity) ||
+                        Strings.isNullOrEmpty(localCredential)) {
                     System.err.println("Must specify both " +
                             S3ProxyConstants.PROPERTY_IDENTITY + " and " +
                             S3ProxyConstants.PROPERTY_CREDENTIAL +

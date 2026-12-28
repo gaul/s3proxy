@@ -22,6 +22,7 @@ import java.net.URI;
 import java.util.HashMap;
 import java.util.Properties;
 
+import org.gaul.s3proxy.auth.AuthenticationType;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.middleware.Middlewares;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,40 @@ public final class StartupConfigurationTest {
                 .build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("keyStorePath");
+    }
+
+    /**
+     * An empty identity and credential started a proxy that authenticated
+     * any request signed with the empty key, which is no authentication:
+     * a Docker secret file or environment variable that resolves to nothing
+     * yields exactly this.
+     */
+    @Test
+    public void testEmptyCredentialsWithAuthorization() throws Exception {
+        BlobStore blobStore = TestUtils.createTransientBlobStore();
+        for (String[] pair : new String[][] {
+                {"", ""}, {"identity", ""}, {"", "credential"}}) {
+            var properties = new Properties();
+            properties.setProperty(S3ProxyConstants.PROPERTY_ENDPOINT,
+                    "http://127.0.0.1:0");
+            properties.setProperty(S3ProxyConstants.PROPERTY_AUTHORIZATION,
+                    "aws-v4");
+            properties.setProperty(S3ProxyConstants.PROPERTY_IDENTITY,
+                    pair[0]);
+            properties.setProperty(S3ProxyConstants.PROPERTY_CREDENTIAL,
+                    pair[1]);
+            assertThatThrownBy(() -> S3Proxy.Builder.fromProperties(
+                    properties))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            S3ProxyConstants.PROPERTY_CREDENTIAL);
+            assertThatThrownBy(() -> S3Proxy.builder()
+                    .blobStore(blobStore)
+                    .awsAuthentication(AuthenticationType.AWS_V4, pair[0],
+                            pair[1]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("non-empty");
+        }
     }
 
     @Test

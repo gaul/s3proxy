@@ -435,7 +435,12 @@ public final class S3Proxy {
                         S3ProxyConstants.PROPERTY_IDENTITY);
                 localCredential = properties.getProperty(
                         S3ProxyConstants.PROPERTY_CREDENTIAL);
-                if (localIdentity == null || localCredential == null) {
+                // An empty value is a missing one: a secret file or an
+                // environment variable that resolved to nothing would
+                // otherwise leave a proxy that accepts requests signed with
+                // the empty key.
+                if (Strings.isNullOrEmpty(localIdentity) ||
+                        Strings.isNullOrEmpty(localCredential)) {
                     throw new IllegalArgumentException("Must specify both " +
                             S3ProxyConstants.PROPERTY_IDENTITY + " and " +
                             S3ProxyConstants.PROPERTY_CREDENTIAL +
@@ -647,8 +652,13 @@ public final class S3Proxy {
                 @Nullable String identity, @Nullable String credential) {
             this.authenticationType = authenticationType;
             if (!AuthenticationType.NONE.equals(authenticationType)) {
-                this.identity = requireNonNull(identity);
-                this.credential = requireNonNull(credential);
+                // an empty secret is one that anybody can sign with
+                checkArgument(!Strings.isNullOrEmpty(identity),
+                        "Must provide a non-empty identity");
+                checkArgument(!Strings.isNullOrEmpty(credential),
+                        "Must provide a non-empty credential");
+                this.identity = identity;
+                this.credential = credential;
             }
             return this;
         }
