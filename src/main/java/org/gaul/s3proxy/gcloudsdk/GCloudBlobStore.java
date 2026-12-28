@@ -3084,7 +3084,15 @@ public final class GCloudBlobStore implements BlobStore {
 
     @Override
     public List<Part> listMultipartUpload(MultipartUpload mpu) {
-        return readUpload(mpu).parts();
+        var upload = readUpload(mpu);
+        // Only a completion reads on past a stub that is gone, to look for
+        // the object it may have become.  To a caller listing parts the
+        // upload was aborted, completed or never begun, which S3 answers
+        // NoSuchUpload and this answered as an upload with no parts yet.
+        if (upload.stub() == null) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
+        return upload.parts();
     }
 
     @Override
