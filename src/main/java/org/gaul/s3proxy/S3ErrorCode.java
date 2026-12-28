@@ -76,6 +76,9 @@ public enum S3ErrorCode {
             " a Region for Your Buckets."),
     INVALID_RANGE(HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE,
             "The requested range is not satisfiable"),
+    INVALID_PART_NUMBER(
+            HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE,
+            "The requested partnumber is not satisfiable"),
     INVALID_PART(HttpServletResponse.SC_BAD_REQUEST,
             "One or more of the specified parts could not be found." +
             "  The part may not have been uploaded, or the specified entity" +

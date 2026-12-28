@@ -7058,9 +7058,9 @@ public final class AwsSdkTest {
                     .partNumber(2));
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
         } catch (S3Exception e) {
-            assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.statusCode()).isEqualTo(416);
             assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
-                    "InvalidPart");
+                    "InvalidPartNumber");
         }
     }
 
@@ -7566,5 +7566,24 @@ public final class AwsSdkTest {
         assertThat(client.headObject(b -> b.bucket(containerName)
                 .key("unversioned").versionId("null")).contentLength())
                 .isEqualTo(7);
+    }
+
+    /**
+     * A part past an object's last is not there to read, which is not the
+     * InvalidPart a completion answers.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testGetPartPastTheLast() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("one-part"),
+                RequestBody.fromString("content"));
+
+        assertThatThrownBy(() -> client.getObjectAsBytes(b -> b
+                .bucket(containerName).key("one-part").partNumber(2)))
+                .satisfies(e -> assertRefused(e, 416, "InvalidPartNumber",
+                        "The requested partnumber is not satisfiable"));
+        assertThatThrownBy(() -> client.headObject(b -> b
+                .bucket(containerName).key("one-part").partNumber(2)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(416));
     }
 }

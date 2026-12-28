@@ -5631,8 +5631,10 @@ public class S3ProxyHandler {
                     " supported.");
         }
         if (partNumber > 1) {
-            // one part, so anything past it does not exist
-            throw new S3ProxyException(S3ErrorCode.INVALID_PART);
+            // One part, so anything past it does not exist.  InvalidPart
+            // is what completing an upload answers for a part it lacks;
+            // a read past the last part is this, as on S3.
+            throw new S3ProxyException(S3ErrorCode.INVALID_PART_NUMBER);
         }
     }
 
