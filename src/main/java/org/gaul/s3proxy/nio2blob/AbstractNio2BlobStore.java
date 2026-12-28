@@ -230,6 +230,8 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
     // hold it in.  Uploads begun before it lay under MULTIPART_PREFIX at
     // the top of the container, which is still hidden and reserved.
     private static final String MULTIPART_DIR = ".s3proxy-mpus";
+    /** Between an upload ID and the digest of a key; see multipartPrefix. */
+    private static final char MULTIPART_DIGEST_SEPARATOR = '+';
     // Reserved in-container name that backs the object whose S3 key is exactly
     // "/". Path.resolve("/") yields the filesystem root, so this key cannot be
     // stored at its literal path; it previously had to be munged onto the
@@ -3517,20 +3519,44 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * the way here, so only the upload this store is handed says where the
      * part is.  {@link #getMultipartPart} reads one back.
      */
-    private static String multipartPartName(String uploadId, String blobName,
+    private String multipartPartName(String uploadId, String blobName,
             int partNumber) {
         return multipartPrefix(uploadId, blobName) + partNumber;
     }
 
     /** Name of the hidden blob recording that an upload is open. */
-    private static String multipartStubName(String uploadId,
+    private String multipartStubName(String uploadId,
             String blobName) {
         return multipartPrefix(uploadId, blobName) + "stub";
     }
 
-    /** What the names of an upload's stub and parts begin with. */
-    private static String multipartPrefix(String uploadId, String blobName) {
-        return MULTIPART_DIR + "/" + uploadId + "-" + blobName + "-";
+    /**
+     * What the names of an upload's stub and parts begin with: the upload
+     * ID and the key.  That lengthens the key's first segment by the ID
+     * and its last by the suffix, so a key that PutObject stored could be
+     * refused an upload for a segment too long that it does not have.
+     * Where the names would not fit, a digest of the key stands for it
+     * instead, behind a "+" where the key follows a "-": the ID's fixed
+     * length says which it is.  The stub of such an upload records the key.
+     */
+    private String multipartPrefix(String uploadId, String blobName) {
+        String prefix = MULTIPART_DIR + "/" + uploadId + "-" + blobName + "-";
+        // the longest suffix is that of the highest part number
+        for (String segment : (prefix + "10000").split("/", -1)) {
+            if (nameLength(segment) > maxNameLength()) {
+                return MULTIPART_DIR + "/" + uploadId +
+                        MULTIPART_DIGEST_SEPARATOR + Hashing.sha256()
+                                .hashString(blobName, StandardCharsets.UTF_8) +
+                        "-";
+            }
+        }
+        return prefix;
+    }
+
+    /** The length of a name as the filesystem under this store counts it. */
+    private int nameLength(String name) {
+        return "/".equals(nativeSeparator()) ?
+                name.getBytes(StandardCharsets.UTF_8).length : name.length();
     }
 
     /** Whether a blob's name is one of this store's multipart records. */
@@ -3556,6 +3582,11 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // Completing this upload writes an object under the requested key,
         // which is the same write putBlob refuses above.
         checkNotReserved(request.key());
+        // Resolved for its checks, which the name of the stub passes on to
+        // the key only when it holds the key itself: an upload of a key
+        // that cannot be stored is refused here, not once it is complete.
+        resolveBlobPath(requireContainerPath(request.bucket()),
+                request.key());
         var uploadId = UUID.randomUUID().toString();
         // The carriers built for this upload's later requests name only the
         // bucket and key, so the encryption it was created under has to
@@ -3570,6 +3601,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // the stub's own, as an object's are; see UploadRecord for the rest.
         var stub = Blob.builder(multipartStubName(uploadId, request.key()))
                 .payload(ByteSource.wrap(UploadRecord.encode(
+                        request.key(),
                         SdkRequests.aclOrPrivate(request.acl()),
                         request.checksumAlgorithm() == null ? null :
                                 FlexChecksum.fromAlgorithmName(
@@ -3615,17 +3647,22 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
      * name can be read like any other key, and its user metadata is the
      * client's to choose; SFTP, which keeps no attributes, keeps the payload.
      */
-    private record UploadRecord(BlobMetadata stub, ObjectCannedACL acl,
+    private record UploadRecord(BlobMetadata stub, @Nullable String key,
+            ObjectCannedACL acl,
             @Nullable FlexChecksum checksumAlgorithm,
             @Nullable ChecksumType checksumType) {
+        /** In base64, since a key may hold a newline. */
+        private static final String KEY = "key=";
         private static final String ACL = "acl=";
         private static final String CHECKSUM_ALGORITHM = "checksum-algorithm=";
         private static final String CHECKSUM_TYPE = "checksum-type=";
 
-        static byte[] encode(ObjectCannedACL acl,
+        static byte[] encode(String key, ObjectCannedACL acl,
                 @Nullable FlexChecksum checksumAlgorithm,
                 @Nullable ChecksumType checksumType) {
             var record = new StringBuilder(ACL).append(acl).append('\n');
+            record.append(KEY).append(Base64.getEncoder().encodeToString(
+                    key.getBytes(StandardCharsets.UTF_8))).append('\n');
             if (checksumAlgorithm != null) {
                 record.append(CHECKSUM_ALGORITHM)
                         .append(checksumAlgorithm.name()).append('\n');
@@ -3643,11 +3680,21 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
          */
         static UploadRecord decode(BlobMetadata stub, byte[] payload) {
             var acl = ObjectCannedACL.PRIVATE;
+            String key = null;
             FlexChecksum checksumAlgorithm = null;
             ChecksumType checksumType = null;
             for (String line : Splitter.on('\n').split(
                     new String(payload, StandardCharsets.UTF_8))) {
-                if (line.startsWith(ACL)) {
+                if (line.startsWith(KEY)) {
+                    try {
+                        key = new String(Base64.getDecoder().decode(
+                                line.substring(KEY.length())),
+                                StandardCharsets.UTF_8);
+                    } catch (IllegalArgumentException iae) {
+                        // not a record this store wrote; no key, then
+                        key = null;
+                    }
+                } else if (line.startsWith(ACL)) {
                     acl = ObjectCannedACL.fromValue(
                             line.substring(ACL.length()));
                 } else if (line.startsWith(CHECKSUM_ALGORITHM)) {
@@ -3658,7 +3705,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                             line.substring(CHECKSUM_TYPE.length()));
                 }
             }
-            return new UploadRecord(stub, acl, checksumAlgorithm,
+            return new UploadRecord(stub, key, acl, checksumAlgorithm,
                     checksumType);
         }
     }
@@ -4139,15 +4186,27 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             }
             var uploadId = sm.key().substring(start,
                     start + UUID_STRING_LENGTH);
-            var blobName = sm.key().substring(
-                    start + UUID_STRING_LENGTH + 1);
-            int index = blobName.lastIndexOf('-');
-            if (index < 0) {
-                logger.warn("ignoring multipart stub without a blob name:" +
-                        " {}", sm.key());
-                continue;
+            String blobName;
+            if (sm.key().charAt(start + UUID_STRING_LENGTH) ==
+                    MULTIPART_DIGEST_SEPARATOR) {
+                // named by a digest of its key, which the stub records
+                blobName = recordedUploadKey(container, sm.key());
+                if (blobName == null) {
+                    logger.warn("ignoring multipart stub that records no" +
+                            " key: {}", sm.key());
+                    continue;
+                }
+            } else {
+                blobName = sm.key().substring(
+                        start + UUID_STRING_LENGTH + 1);
+                int index = blobName.lastIndexOf('-');
+                if (index < 0) {
+                    logger.warn("ignoring multipart stub without a blob" +
+                            " name: {}", sm.key());
+                    continue;
+                }
+                blobName = blobName.substring(0, index);
             }
-            blobName = blobName.substring(0, index);
 
             // The stub is written when the upload is created and never
             // again, so its time is the upload's.
@@ -4156,6 +4215,24 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         }
 
         return mpus.build();
+    }
+
+    /** The key a stub records, null if it has gone or records none. */
+    @Nullable
+    private String recordedUploadKey(String container, String stubName) {
+        var stub = getBlobInternal(container, stubName,
+                GetObjectRequest.builder().bucket(container).key(stubName)
+                        .build(),
+                /*openStream=*/ true);
+        if (stub == null) {
+            return null;
+        }
+        try (InputStream is = stub.getPayload()) {
+            return UploadRecord.decode(stub.getMetadata(),
+                    is == null ? new byte[0] : is.readAllBytes()).key();
+        } catch (IOException ioe) {
+            throw new RuntimeException(ioe);
+        }
     }
 
     @Override

@@ -35,16 +35,22 @@ import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.S3Proxy;
 import org.gaul.s3proxy.auth.AuthenticationType;
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 
 /**
  * A filesystem reports a name that is too long only once it has found the
@@ -182,6 +188,62 @@ public final class Nio2KeySegmentLengthTest {
 
     private static void assertRefused(String key, ThrowingCallable call) {
         assertThatThrownBy(call).as(key)
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(400));
+    }
+
+    /**
+     * The names of an upload's records held the upload ID before the key's
+     * first segment and a suffix after its last, so a key within the limit
+     * was refused an upload for a segment too long, which it does not have.
+     */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    public void testUploadOfAKeyThatPutStores() throws Exception {
+        for (String key : List.of("k".repeat(255), "k".repeat(214),
+                "dir/" + "k".repeat(252), "k".repeat(230) + "/blob",
+                "short")) {
+            put(blobStore, key);
+            var mpu = blobStore.initiateMultipartUpload(
+                    CreateMultipartUploadRequest.builder()
+                            .bucket(CONTAINER).key(key).build());
+            var etag = blobStore.uploadMultipartPart(mpu,
+                    UploadPartRequest.builder().bucket(CONTAINER).key(key)
+                            .uploadId(mpu.id()).partNumber(10000)
+                            .contentLength((long) CONTENT.length).build(),
+                    new ByteArrayInputStream(CONTENT)).eTag();
+            assertThat(blobStore.listMultipartUploads(CONTAINER))
+                    .as(key).extracting(u -> u.key()).containsExactly(key);
+            assertThat(blobStore.listMultipartUpload(mpu)).hasSize(1);
+            // an upload answers to the key it was created for alone
+            var other = new MultipartUpload(mpu.id(),
+                    CreateMultipartUploadRequest.builder().bucket(CONTAINER)
+                            .key(key.substring(1)).build());
+            assertThatThrownBy(() -> blobStore.listParts(other,
+                    ListPartsRequest.builder().bucket(CONTAINER)
+                            .key(other.blobName()).uploadId(mpu.id())
+                            .build()))
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(404));
+            blobStore.completeMultipartUpload(mpu,
+                    CompleteMultipartUploadRequest.builder()
+                            .bucket(CONTAINER).key(key).uploadId(mpu.id())
+                            .multipartUpload(m -> m.parts(CompletedPart
+                                    .builder().partNumber(10000).eTag(etag)
+                                    .build()))
+                            .build());
+            assertThat(blobStore.listMultipartUploads(CONTAINER)).isEmpty();
+            assertThat(root.resolve(CONTAINER).resolve(".s3proxy-mpus"))
+                    .doesNotExist();
+            try (var is = blobStore.getBlob(CONTAINER, key)) {
+                assertThat(is.readAllBytes()).isEqualTo(CONTENT);
+            }
+            blobStore.removeBlob(CONTAINER, key);
+        }
+        // and one that could not be stored is refused when it is created
+        assertThatThrownBy(() -> blobStore.initiateMultipartUpload(
+                CreateMultipartUploadRequest.builder()
+                        .bucket(CONTAINER).key(TOO_LONG).build()))
                 .isInstanceOfSatisfying(S3Exception.class, e ->
                         assertThat(e.statusCode()).isEqualTo(400));
     }
