@@ -35,7 +35,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.services.s3.model.BucketAlreadyOwnedByYouException;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 
 /**
@@ -43,7 +45,7 @@ import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
  * anonymous client with its own token.  Swift's X-Container-Read grants
  * reading objects and listing them apart, so only an ACL holding both may be
  * reported as public-read.  The Swift here is a stand-in that answers the
- * login and a container's HEAD, which is all getContainerAccess asks.
+ * login and a container's HEAD, PUT and POST.
  */
 public final class ContainerReadAclTest {
     private static final String ACCOUNT_PATH = "/v1/AUTH_test/";
@@ -119,6 +121,34 @@ public final class ContainerReadAclTest {
                 .isInstanceOf(NoSuchBucketException.class);
     }
 
+    /**
+     * A PUT to a container that exists updates it.  CreateBucket sent its
+     * ACL on that PUT, so creating a bucket that was there already, which
+     * is refused, made it public-read all the same.
+     */
+    @Test
+    public void testRefusedCreateLeavesTheAclAlone() {
+        readAcls.put("container", "");
+        assertThatThrownBy(() -> blobStore.createContainer(
+                CreateBucketRequest.builder().bucket("container")
+                        .acl(BucketCannedACL.PUBLIC_READ).build()))
+                .isInstanceOf(BucketAlreadyOwnedByYouException.class);
+        assertThat(blobStore.getContainerAccess("container"))
+                .isEqualTo(BucketCannedACL.PRIVATE);
+    }
+
+    @Test
+    public void testCreatePublicRead() {
+        blobStore.createContainer(CreateBucketRequest.builder()
+                .bucket("public").acl(BucketCannedACL.PUBLIC_READ).build());
+        assertThat(blobStore.getContainerAccess("public"))
+                .isEqualTo(BucketCannedACL.PUBLIC_READ);
+        blobStore.createContainer(CreateBucketRequest.builder()
+                .bucket("private").build());
+        assertThat(blobStore.getContainerAccess("private"))
+                .isEqualTo(BucketCannedACL.PRIVATE);
+    }
+
     /** The access reported for a container whose read ACL is the one given. */
     private BucketCannedACL access(String readAcl) {
         readAcls.put("container", readAcl);
@@ -139,8 +169,30 @@ public final class ContainerReadAclTest {
                 exchange.sendResponseHeaders(200, -1);
                 return;
             }
-            String readAcl = path.startsWith(ACCOUNT_PATH) ? readAcls.get(
-                    path.substring(ACCOUNT_PATH.length())) : null;
+            String name = path.startsWith(ACCOUNT_PATH) ?
+                    path.substring(ACCOUNT_PATH.length()) : null;
+            String method = exchange.getRequestMethod();
+            if (name != null && (method.equals("PUT") ||
+                    method.equals("POST"))) {
+                // as Swift does: either one writes the metadata it carries,
+                // and a PUT says whether the container was there before
+                boolean existed = readAcls.containsKey(name);
+                if (method.equals("POST") && !existed) {
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                String granted = exchange.getRequestHeaders().getFirst(
+                        "X-Container-Read");
+                if (granted != null) {
+                    readAcls.put(name, granted);
+                } else {
+                    readAcls.putIfAbsent(name, "");
+                }
+                exchange.sendResponseHeaders(method.equals("POST") ? 204 :
+                        existed ? 202 : 201, -1);
+                return;
+            }
+            String readAcl = name != null ? readAcls.get(name) : null;
             if (readAcl == null) {
                 exchange.sendResponseHeaders(404, -1);
                 return;

@@ -840,12 +840,12 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     "anonymous write access unsupported in Swift");
         }
         String container = request.bucket();
-        var swiftOptions = CreateUpdateContainerOptions.create();
-        if (request.acl() == BucketCannedACL.PUBLIC_READ) {
-            swiftOptions.accessAnybodyRead();
-        }
+        // Created without its ACL, which is granted only once Swift has
+        // said the container is new.  A PUT to a container that exists
+        // updates it, so one carrying the grant made a private bucket
+        // public-read on the way to answering that the bucket was taken.
         try (var response = send(HttpMethod.PUT, "/" + container,
-                swiftOptions.getOptions())) {
+                CreateUpdateContainerOptions.create().getOptions())) {
             if (!response.isSuccess()) {
                 throw translate(response, container, /*key=*/ null);
             }
@@ -854,6 +854,9 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             if (response.status() != STATUS_CREATED) {
                 throw S3Exceptions.bucketAlreadyOwnedByYou(container);
             }
+        }
+        if (request.acl() == BucketCannedACL.PUBLIC_READ) {
+            setContainerAccess(container, BucketCannedACL.PUBLIC_READ);
         }
         return CreateBucketResponse.builder().build();
     }
