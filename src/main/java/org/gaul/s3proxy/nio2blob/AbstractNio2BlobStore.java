@@ -387,7 +387,10 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             new MapMaker().weakValues().makeMap();
 
     protected AbstractNio2BlobStore(Path root) {
-        this.root = root;
+        // Every path below is normalized before it is checked to lie
+        // under this one, which a root spelled ./data or /srv/data/. then
+        // never did: the store started, and refused every bucket.
+        this.root = root.toAbsolutePath().normalize();
         // Everything about an object but its bytes lives in user extended
         // attributes, and a filesystem without them -- NFSv3, vfat, some
         // container bind mounts -- accepts the object and drops the rest.
