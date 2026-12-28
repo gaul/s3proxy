@@ -97,6 +97,7 @@ import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1880,7 +1881,8 @@ public final class GCloudBlobStore implements BlobStore {
             if (request.contentType() != null) {
                 targetBuilder.setContentType(request.contentType());
             }
-            targetBuilder.setMetadata(request.metadata());
+            targetBuilder.setMetadata(FlexChecksum.withChecksumsOf(
+                    sourceBlob.getMetadata(), request.metadata()));
         }
         // The copy's own and not the source's, as on S3: GCS too gives a
         // copy that names no class the default one.

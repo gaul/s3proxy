@@ -2095,6 +2095,7 @@ public final class AzureBlobStore implements BlobStore {
         // it, and a reader in between saw the copy under the source's
         // metadata.
         var context = Context.NONE;
+        Map<String, String> sourceMetadata = null;
         if (versioning || replace) {
             var sourceProperties = source.properties();
             if (sourceProperties == null) {
@@ -2106,6 +2107,7 @@ public final class AzureBlobStore implements BlobStore {
                 }
             }
             headers = copiedHeaders(sourceProperties, headers, replace);
+            sourceMetadata = sourceProperties.getMetadata();
             azureOptions.setCopySourceBlobProperties(false);
             context = new Context(
                     AddHeadersFromContextPolicy.AZURE_REQUEST_HTTP_HEADERS_KEY,
@@ -2226,8 +2228,8 @@ public final class AzureBlobStore implements BlobStore {
                     copyOptions.setTier(tier);
                 }
                 if (replace) {
-                    copyOptions.setMetadata(
-                            withoutReservedMetadata(request.metadata()));
+                    copyOptions.setMetadata(copiedMetadata(sourceMetadata,
+                            request.metadata(), /*replace=*/ true));
                 }
                 if (haveSourceConditions) {
                     var copySourceConditions =
@@ -2696,7 +2698,8 @@ public final class AzureBlobStore implements BlobStore {
     static Map<String, String> copiedMetadata(
             @Nullable Map<String, String> source,
             Map<String, String> requested, boolean replace) {
-        Map<String, String> metadata = replace ? requested :
+        Map<String, String> metadata = replace ?
+                FlexChecksum.withChecksumsOf(source, requested) :
                 source == null ? Map.of() : source;
         return withoutReservedMetadata(metadata);
     }

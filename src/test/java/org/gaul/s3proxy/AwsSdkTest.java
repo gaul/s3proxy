@@ -7451,4 +7451,34 @@ public final class AwsSdkTest {
                         "MissingSecurityHeader",
                         "Your request was missing a required header"));
     }
+
+    /**
+     * Replacing an object's metadata does not change its bytes, so the
+     * checksum it was stored with is still its checksum.  The copy dropped
+     * it with the rest of the source's metadata.  Measured on S3,
+     * 2026-12-28.
+     */
+    @Test
+    public void testCopyObjectReplaceKeepsTheChecksum() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("sum")
+                .checksumAlgorithm(ChecksumAlgorithm.CRC32)
+                .metadata(Map.of("color", "blue")),
+                RequestBody.fromString("content"));
+        String checksum = client.headObject(b -> b.bucket(containerName)
+                .key("sum").checksumMode(ChecksumMode.ENABLED))
+                .checksumCRC32();
+        // a store that keeps no checksum has none to lose
+        assumeTrue(checksum != null);
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("sum").destinationBucket(containerName)
+                .destinationKey("sum").metadataDirective("REPLACE")
+                .metadata(Map.of("shape", "round")));
+
+        var head = client.headObject(b -> b.bucket(containerName)
+                .key("sum").checksumMode(ChecksumMode.ENABLED));
+        assertThat(head.checksumCRC32()).isEqualTo(checksum);
+        assertThat(head.metadata()).containsExactlyEntriesOf(
+                Map.of("shape", "round"));
+    }
 }

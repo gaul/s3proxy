@@ -74,6 +74,7 @@ import org.gaul.s3proxy.blobstore.UploadListings;
 import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.Blob;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 import org.openstack4j.api.OSClient.OSClientV3;
 import org.openstack4j.api.exceptions.AuthenticationException;
@@ -1417,7 +1418,8 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     .contentDisposition(request.contentDisposition())
                     .contentEncoding(request.contentEncoding())
                     .expires(request.expires());
-            builder.userMetadata(request.metadata());
+            builder.userMetadata(FlexChecksum.withChecksumsOf(
+                    blob.getMetadata().userMetadata(), request.metadata()));
             return SdkResponses.copyResponse(putBlobInternal(toContainer,
                     builder.build(), /*ifNoneMatch=*/ null).eTag());
         }

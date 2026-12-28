@@ -453,6 +453,34 @@ public enum FlexChecksum {
         return clearOn(response.toBuilder()).metadata(kept);
     }
 
+    /**
+     * The user metadata a copy that replaces its source's lands with: what
+     * the request gave, and the checksum persisted with the source.  The
+     * bytes are the source's whatever the directive, so their checksum is
+     * the copy's too, as it is on S3; dropped with the rest of the source's
+     * metadata, an object lost its checksum when its metadata was edited in
+     * place.  The request's own entries under the reserved prefix never get
+     * this far.
+     */
+    public static Map<String, String> withChecksumsOf(
+            @Nullable Map<String, ? extends @Nullable String> source,
+            @Nullable Map<String, String> replacement) {
+        var metadata = new LinkedHashMap<String, String>();
+        if (replacement != null) {
+            metadata.putAll(replacement);
+        }
+        if (source != null) {
+            for (var entry : source.entrySet()) {
+                String value = entry.getValue();
+                if (value != null &&
+                        fromMetadataKey(entry.getKey()) != null) {
+                    metadata.put(entry.getKey(), value);
+                }
+            }
+        }
+        return metadata;
+    }
+
     /** User-metadata key persisting this checksum with the object. */
     public String metadataKey() {
         return METADATA_PREFIX + lower;

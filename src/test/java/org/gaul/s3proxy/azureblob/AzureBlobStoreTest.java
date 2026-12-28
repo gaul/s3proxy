@@ -641,6 +641,23 @@ public final class AzureBlobStoreTest {
                 Map.of(), /*replace=*/ false)).isEmpty();
     }
 
+    /**
+     * The bytes of a copy are its source's under either directive, so the
+     * checksum kept with the source stays with a copy that replaces the
+     * rest of its metadata.
+     */
+    @Test
+    public void testCopiedMetadataKeepsTheChecksum() {
+        var source = Map.of("color", "blue",
+                "s3proxy_checksum_crc32", "poTHxg==");
+        var requested = Map.of("shape", "round");
+
+        assertThat(AzureBlobStore.copiedMetadata(source, requested,
+                /*replace=*/ true)).containsExactlyInAnyOrderEntriesOf(
+                Map.of("shape", "round",
+                        "s3proxy_checksum_crc32", "poTHxg=="));
+    }
+
     /** Metadata rides on Put Blob From URL as x-ms-meta-* headers. */
     @Test
     public void testMetadataHeaders() {

@@ -2326,7 +2326,9 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             }
 
             if (replace) {
-                builder.userMetadata(request.metadata());
+                builder.userMetadata(FlexChecksum.withChecksumsOf(
+                        blob.getMetadata().userMetadata(),
+                        request.metadata()));
             } else {
                 builder.userMetadata(blob.getMetadata().userMetadata());
             }
