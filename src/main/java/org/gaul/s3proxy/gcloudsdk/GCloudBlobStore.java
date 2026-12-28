@@ -1382,10 +1382,7 @@ public final class GCloudBlobStore implements BlobStore {
             throw S3Exceptions.fromStatusCode(403);
         }
 
-        // Enforce conditional-GET preconditions before streaming.  The
-        // backends report every conditional-header failure as 412; the
-        // frontend (S3ProxyHandlerJetty) remaps GET/HEAD If-None-Match and
-        // If-Modified-Since misses to 304 Not Modified.
+        // Enforce conditional-GET preconditions before streaming.
         String eTag = reportETag(gcsBlob);
         Instant lastModified = toInstant(gcsBlob.getUpdateTimeOffsetDateTime());
         enforceConditionalGet(request, eTag, lastModified);
@@ -1471,40 +1468,30 @@ public final class GCloudBlobStore implements BlobStore {
     // Enforce S3 conditional-GET headers (If-Match / If-None-Match /
     // If-Modified-Since / If-Unmodified-Since).  GCS uses generation
     // preconditions rather than ETag/time matching, so evaluate them here
-    // against the object's metadata.  Every failure is reported as 412;
-    // S3ProxyHandlerJetty maps GET/HEAD If-None-Match and If-Modified-Since
-    // misses to 304 Not Modified.
-    private static void enforceConditionalGet(GetObjectRequest request,
+    // against the object's metadata.  If-Match and If-Unmodified-Since are
+    // settled first and fail as 412; If-None-Match and If-Modified-Since
+    // then fail as 304 Not Modified, said here rather than left to the
+    // frontend to tell from the request's headers: it takes a 412 beside an
+    // If-Match for the If-Match's, where S3 answers a request whose
+    // If-Match holds and whose If-None-Match matches 304.
+    static void enforceConditionalGet(GetObjectRequest request,
             @Nullable String eTag, @Nullable Instant lastModified) {
         String ifMatch = request.ifMatch();
         String ifNoneMatch = request.ifNoneMatch();
         // The wildcard "*" matches any existing object rather than a literal
         // ETag.  The object exists here (getBlob already fetched it), so
-        // If-Match: * always passes and If-None-Match: * always fails the
-        // precondition (which the frontend remaps to 304 for GET/HEAD).
+        // If-Match: * always passes and If-None-Match: * never does.
         if ("*".equals(ifMatch)) {
             ifMatch = null;
         }
-        if ("*".equals(ifNoneMatch)) {
+        String quoted = eTag == null ? null : maybeQuoteETag(eTag);
+        if (quoted != null && ifMatch != null &&
+                !maybeQuoteETag(ifMatch).equals(quoted)) {
             throw preconditionFailed(eTag);
         }
-        if (eTag != null) {
-            String quoted = maybeQuoteETag(eTag);
-            if (ifMatch != null && !maybeQuoteETag(ifMatch).equals(quoted)) {
-                throw preconditionFailed(eTag);
-            }
-            if (ifNoneMatch != null &&
-                    maybeQuoteETag(ifNoneMatch).equals(quoted)) {
-                throw preconditionFailed(eTag);
-            }
-        }
-        if (lastModified != null) {
-            Instant modified = truncateToSecond(lastModified);
-            Instant ifModifiedSince = request.ifModifiedSince();
-            if (ifModifiedSince != null &&
-                    modified.compareTo(ifModifiedSince) <= 0) {
-                throw preconditionFailed(eTag);
-            }
+        Instant modified = lastModified == null ? null :
+                truncateToSecond(lastModified);
+        if (modified != null) {
             // Only when If-Match is absent.  S3 answers a request carrying
             // both with 200 when the If-Match holds and the
             // If-Unmodified-Since does not, the stronger condition settling
@@ -1516,6 +1503,22 @@ public final class GCloudBlobStore implements BlobStore {
                 throw preconditionFailed(eTag);
             }
         }
+        if ("*".equals(ifNoneMatch) || (quoted != null &&
+                ifNoneMatch != null &&
+                maybeQuoteETag(ifNoneMatch).equals(quoted))) {
+            throw notModified(eTag);
+        }
+        Instant ifModifiedSince = request.ifModifiedSince();
+        if (modified != null && ifModifiedSince != null &&
+                modified.compareTo(ifModifiedSince) <= 0) {
+            throw notModified(eTag);
+        }
+    }
+
+    private static S3Exception notModified(@Nullable String eTag) {
+        return S3Exceptions.fromStatusCode(304,
+                eTag == null ? null : maybeQuoteETag(eTag), Map.of(),
+                /*cause=*/ null);
     }
 
     // HTTP dates (Last-Modified, If-Modified-Since, If-Unmodified-Since) have
