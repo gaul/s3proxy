@@ -1119,7 +1119,11 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             }
             path = resolved.path();
             versionId = resolved.versionId();
-        } else if (options.versionId() != null) {
+        } else if (options.versionId() != null &&
+                !NULL_VERSION_ID.equals(options.versionId())) {
+            // The literal "null" names the null version, which where
+            // versioning was never enabled is the object itself: S3 reads
+            // it, as removeBlob here removes it.
             throw new UnsupportedOperationException(
                     "versioning not supported");
         }
@@ -2210,7 +2214,9 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
 
     @Override
     public final CopyObjectResponse copyBlob(CopyObjectRequest request) {
-        if (request.sourceVersionId() != null && !supportsVersioning()) {
+        if (request.sourceVersionId() != null &&
+                !NULL_VERSION_ID.equals(request.sourceVersionId()) &&
+                !supportsVersioning()) {
             throw new UnsupportedOperationException(
                     "versioning not supported");
         }
@@ -3446,7 +3452,7 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         var path = resolveBlobPath(containerPath, key);
         if (!supportsVersioning() ||
                 readContainerStatus(containerPath) == null) {
-            if (versionId != null) {
+            if (versionId != null && !NULL_VERSION_ID.equals(versionId)) {
                 throw new UnsupportedOperationException(
                         "versioning not supported");
             }

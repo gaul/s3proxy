@@ -7545,4 +7545,26 @@ public final class AwsSdkTest {
                             "Unknown metadata directive."));
         }
     }
+
+    /**
+     * "null" names the null version, which in a bucket that was never
+     * versioned is the object.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testGetNullVersionOfUnversionedBucket() throws Exception {
+        assumeTrue(blobStoreType.equals("transient") ||
+                blobStoreType.equals("transient-nio2") ||
+                blobStoreType.equals("filesystem") ||
+                blobStoreType.equals("filesystem-nio2"));
+
+        client.putObject(b -> b.bucket(containerName).key("unversioned"),
+                RequestBody.fromString("content"));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("unversioned").versionId("null")).asUtf8String())
+                .isEqualTo("content");
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key("unversioned").versionId("null")).contentLength())
+                .isEqualTo(7);
+    }
 }
