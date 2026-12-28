@@ -545,15 +545,20 @@ public final class AwsSignature {
 
     private static String buildCanonicalQueryString(
             HttpServletRequest request) {
-        // The parameters are required to be sorted
-        List<String> parameters = Collections.list(request.getParameterNames());
-        parameters.sort(Comparator.naturalOrder());
+        // The parameters are required to be sorted, and by their encoded
+        // names, as S3 sorts them: sorted as sent, "a.b" came before "a:b"
+        // where "a%3Ab" comes before "a.b", and a request S3 verifies was
+        // refused.
+        var parameters = new TreeMap<String, String>();
+        for (String key : Collections.list(request.getParameterNames())) {
+            if (!key.equals("X-Amz-Signature")) {
+                parameters.put(AWS_URL_PARAMETER_ESCAPER.escape(key), key);
+            }
+        }
         List<String> queryParameters = new ArrayList<>();
 
-        for (String key : parameters) {
-            if (key.equals("X-Amz-Signature")) {
-                continue;
-            }
+        for (var parameter : parameters.entrySet()) {
+            String key = parameter.getValue();
             // Every value of a parameter sent more than once, sorted, as
             // the client signs them.  Only the first was taken, so such a
             // request never verified -- and its later values went unsigned.
@@ -566,8 +571,7 @@ public final class AwsSignature {
             }
             escaped.sort(Comparator.naturalOrder());
             for (String value : escaped) {
-                queryParameters.add(AWS_URL_PARAMETER_ESCAPER.escape(key) +
-                        "=" + value);
+                queryParameters.add(parameter.getKey() + "=" + value);
             }
         }
         return String.join("&", queryParameters);

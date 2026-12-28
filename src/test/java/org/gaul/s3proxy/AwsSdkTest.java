@@ -7604,4 +7604,17 @@ public final class AwsSdkTest {
                             "Value should be either 'true' or 'false'"));
         }
     }
+
+    /**
+     * The canonical query string is sorted by the names as they are
+     * encoded, which puts "a%3Ab" ahead of "a.b".  Sorted as sent, a
+     * request S3 verifies was refused.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testSignatureSortsEncodedParameterNames() throws Exception {
+        client.listObjectsV2(b -> b.bucket(containerName)
+                .overrideConfiguration(o -> o
+                        .putRawQueryParameter("a.b", "1")
+                        .putRawQueryParameter("a:b", "2")));
+    }
 }
