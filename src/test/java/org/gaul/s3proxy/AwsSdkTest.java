@@ -4302,6 +4302,9 @@ public final class AwsSdkTest {
         // must succeed and remove only the marker, not fail with 500 because
         // the underlying directory is non-empty.
         assumeTrue(Quirks.NIO2_BACKENDS.contains(blobStoreType));
+        // a directory marker is a directory plus an xattr, which sftp
+        // cannot keep, so it refuses the marker
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
 
         String marker = "testdir-9142/";
         client.putObject(b -> b.bucket(containerName).key(marker),
@@ -7593,6 +7596,9 @@ public final class AwsSdkTest {
      */
     @Test
     public void testBucketKeyEnabledIsABoolean() throws Exception {
+        // a store that cannot encrypt refuses the header family whole
+        assumeTrue(blobStore.supportsServerSideEncryption());
+
         for (String value : List.of("yes", "1")) {
             assertThatThrownBy(() -> client.putObject(b -> b
                     .bucket(containerName).key("bucket-key")
