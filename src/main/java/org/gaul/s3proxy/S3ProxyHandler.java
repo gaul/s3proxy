@@ -1402,9 +1402,13 @@ public class S3ProxyHandler {
                                 authHeader.getService() + "/aws4_request";
                         String timestamp = requireNonNull(
                                 AwsSignature.requestTimestampV4(request));
+                        // empty rather than null without the header: the
+                        // payload type says trailing headers follow, and
+                        // their signature is checked whatever they are
                         String trailer = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
                                 .equals(contentSha256) ?
-                                request.getHeader(AwsHttpHeaders.TRAILER) :
+                                Strings.nullToEmpty(request.getHeader(
+                                        AwsHttpHeaders.TRAILER)) :
                                 null;
                         is = new ChunkedInputStream(is, v4MaxChunkSize,
                                 expectedSignature, signingKey,

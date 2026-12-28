@@ -74,6 +74,11 @@ public final class ChunkedInputStream extends FilterInputStream {
     @Nullable private final SdkChecksum checksum;
     /** The algorithm x-amz-trailer promised, null when none was. */
     @Nullable private final FlexChecksum trailerAlgorithm;
+    /** Whether trailing headers follow the zero-length chunk, which is the
+     * payload type's to say and not the x-amz-trailer header's: read only
+     * when that header named a checksum, they went unread -- and in a
+     * signed body unverified -- whenever it held anything else. */
+    private final boolean trailers;
     /** The trailer's value, known only once the body it describes has gone
      * by, which is why the caller reads it back from here rather than from
      * the request. */
@@ -92,21 +97,28 @@ public final class ChunkedInputStream extends FilterInputStream {
         this.maxChunkSize = maxChunkSize;
         checksum = null;
         trailerAlgorithm = null;
+        trailers = false;
         signingKey = null;
         hmacAlgorithm = null;
         timestamp = null;
         scope = null;
     }
 
+    /**
+     * Construct a chunked stream whose body ends in trailing headers, as
+     * one of the -TRAILER payload types does.
+     *
+     * @param trailer the x-amz-trailer header, null when there was none
+     */
     public ChunkedInputStream(InputStream is, int maxChunkSize,
             @Nullable String trailer) {
         super(is);
         this.delegate = is;
         this.maxChunkSize = maxChunkSize;
-        var algorithm = trailer == null ? null :
-                FlexChecksum.fromHeaderName(trailer);
+        var algorithm = declaredChecksum(trailer);
         trailerAlgorithm = algorithm;
         checksum = algorithm == null ? null : algorithm.newChecksum();
+        trailers = true;
         signingKey = null;
         hmacAlgorithm = null;
         timestamp = null;
@@ -134,6 +146,10 @@ public final class ChunkedInputStream extends FilterInputStream {
      * Construct a chunked stream that verifies the per-chunk signature chain
      * AND validates the flexible-checksum trailer used by
      * STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER.
+     *
+     * @param trailer the x-amz-trailer header of a body that ends in
+     *     trailing headers, empty when it sent none; null for a body
+     *     without trailing headers
      */
     public ChunkedInputStream(InputStream is, int maxChunkSize,
             String seedSignature, byte[] signingKey, String hmacAlgorithm,
@@ -141,15 +157,46 @@ public final class ChunkedInputStream extends FilterInputStream {
         super(is);
         this.delegate = is;
         this.maxChunkSize = maxChunkSize;
-        var algorithm = trailer == null ? null :
-                FlexChecksum.fromHeaderName(trailer);
+        var algorithm = declaredChecksum(trailer);
         trailerAlgorithm = algorithm;
         checksum = algorithm == null ? null : algorithm.newChecksum();
+        trailers = trailer != null;
         this.signingKey = signingKey.clone();
         this.hmacAlgorithm = hmacAlgorithm;
         this.timestamp = timestamp;
         this.scope = scope;
         this.previousSignature = seedSignature;
+    }
+
+    /**
+     * The checksum that x-amz-trailer names.  The header is a list, and a
+     * value that was not one checksum's name and nothing else -- padded, or
+     * with another name beside it -- used to declare no checksum at all,
+     * so that the one the body carried was never compared.
+     */
+    @Nullable
+    private static FlexChecksum declaredChecksum(@Nullable String trailer) {
+        if (trailer == null) {
+            return null;
+        }
+        for (String name : trailer.split(",", -1)) {
+            var algorithm = FlexChecksum.fromHeaderName(name.trim());
+            if (algorithm != null) {
+                return algorithm;
+            }
+        }
+        return null;
+    }
+
+    /** The algorithm of a checksum trailer, which is the declared one. */
+    private void checkDeclared(String name) throws IOException {
+        var algorithm = FlexChecksum.fromHeaderName(name.trim());
+        if (algorithm == null) {
+            throw malformed("unknown trailer: " + name);
+        }
+        if (checksum == null || algorithm != trailerAlgorithm) {
+            throw malformed("unexpected trailer: " + name);
+        }
     }
 
     @Override
@@ -185,10 +232,7 @@ public final class ChunkedInputStream extends FilterInputStream {
                 // Trimmed because a client may pad the value -- minio-go
                 // ends the line with a newline of its own, which S3 accepts.
                 var expectedHash = checksumParts[1].trim();
-                if (FlexChecksum.fromHeaderName(
-                        checksumParts[0]) == null) {
-                    throw malformed("unknown trailer: " + checksumParts[0]);
-                }
+                checkDeclared(checksumParts[0]);
                 // getChecksumBytes answers in AWS wire order for every
                 // algorithm, so the digest needs no reordering here.
                 var actualHash = checksum.getChecksumBytes();
@@ -239,7 +283,7 @@ public final class ChunkedInputStream extends FilterInputStream {
                 // validate them before signaling EOF.  The body is complete
                 // either way by now, so a stream that stops among them is
                 // one missing its terminator rather than one cut short.
-                if (checksum != null) {
+                if (trailers) {
                     var signedTrailers = new StringBuilder();
                     String trailerSignature = null;
                     int trailerLength = 0;
@@ -268,7 +312,7 @@ public final class ChunkedInputStream extends FilterInputStream {
                     // The request promised a checksum and the body ended
                     // without one.  Accepting that stores the object as
                     // though it had been verified.
-                    if (trailerValue == null) {
+                    if (checksum != null && trailerValue == null) {
                         throw malformed("the trailer the request declared" +
                                 " was not sent");
                     }
@@ -456,9 +500,7 @@ public final class ChunkedInputStream extends FilterInputStream {
             return;
         }
         String expectedHash = parts[1].trim();
-        if (FlexChecksum.fromHeaderName(parts[0].trim()) == null) {
-            throw malformed("unknown trailer: " + parts[0]);
-        }
+        checkDeclared(parts[0]);
         var actualHash = requireNonNull(checksum).getChecksumBytes();
         if (!expectedHash.equals(
                 Base64.getEncoder().encodeToString(actualHash))) {

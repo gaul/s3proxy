@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
@@ -405,6 +406,109 @@ public final class ChunkedInputStreamTest {
         try (var in = new ChunkedInputStream(new ByteArrayInputStream(
                 out.toByteArray()), MAX_CHUNK_SIZE, "x-amz-checksum-crc32")) {
             assertThat(in.readAllBytes()).isEqualTo(payload);
+        }
+    }
+
+    /**
+     * x-amz-trailer is a list.  A value that was more than one checksum's
+     * name declared no checksum, and the trailing headers went unread: the
+     * checksum the body carried was never compared with its bytes.
+     */
+    @Test
+    public void trailerHeaderWithMoreThanAChecksumName() throws Exception {
+        byte[] payload = "content".getBytes(StandardCharsets.UTF_8);
+        for (String header : List.of("x-amz-checksum-crc32,x-other",
+                "x-other, x-amz-checksum-crc32", " x-amz-checksum-crc32 ")) {
+            try (var in = new ChunkedInputStream(new ByteArrayInputStream(
+                    unsignedChunkedWithTrailer(payload,
+                            "x-amz-checksum-crc32", crc32Base64(payload))),
+                    MAX_CHUNK_SIZE, header)) {
+                assertThat(in.readAllBytes()).as(header).isEqualTo(payload);
+                assertThat(in.trailerValue()).as(header)
+                        .isEqualTo(crc32Base64(payload));
+            }
+            try (var in = new ChunkedInputStream(new ByteArrayInputStream(
+                    unsignedChunkedWithTrailer(payload,
+                            "x-amz-checksum-crc32", "AAAAAA==")),
+                    MAX_CHUNK_SIZE, header)) {
+                assertThatThrownBy(in::readAllBytes).as(header)
+                        .isInstanceOf(IOException.class)
+                        .hasCauseInstanceOf(S3ProxyException.class)
+                        .cause()
+                        .extracting(c -> ((S3ProxyException) c).getError())
+                        .isEqualTo(S3ErrorCode.BAD_DIGEST);
+            }
+        }
+    }
+
+    /** A checksum trailer is of the algorithm that was declared, or none. */
+    @Test
+    public void checksumTrailerThatWasNotDeclared() throws Exception {
+        byte[] payload = "content".getBytes(StandardCharsets.UTF_8);
+        for (String header : Arrays.asList("x-amz-checksum-sha256",
+                "x-other", null)) {
+            try (var in = new ChunkedInputStream(new ByteArrayInputStream(
+                    unsignedChunkedWithTrailer(payload,
+                            "x-amz-checksum-crc32", crc32Base64(payload))),
+                    MAX_CHUNK_SIZE, header)) {
+                assertThatThrownBy(in::readAllBytes).as(header)
+                        .isInstanceOf(IOException.class)
+                        .hasCauseInstanceOf(S3ProxyException.class)
+                        .cause()
+                        .extracting(c -> ((S3ProxyException) c).getError())
+                        .isEqualTo(S3ErrorCode.INVALID_REQUEST);
+            }
+        }
+    }
+
+    /**
+     * The trailing headers of a signed body are signed whether or not
+     * x-amz-trailer named a checksum this knows.
+     */
+    @Test
+    public void signedTrailerIsVerifiedWithoutADeclaredChecksum()
+            throws Exception {
+        byte[] signingKey = deriveSigningKey("test-secret");
+        byte[] payload = "content".getBytes(StandardCharsets.UTF_8);
+        String trailer = "x-other:value";
+        String sig = chunkSignature(SEED_SIGNATURE, signingKey, payload);
+        String zeroSig = chunkSignature(sig, signingKey, new byte[0]);
+        String trailerSignature = HexFormat.of().formatHex(hmac(signingKey,
+                "AWS4-HMAC-SHA256-TRAILER\n" + TIMESTAMP + "\n" + SCOPE +
+                "\n" + zeroSig + "\n" + sha256Hex((trailer + "\n").getBytes(
+                        StandardCharsets.UTF_8))));
+
+        for (String header : List.of("x-other", "")) {
+            for (String signatureLine : List.of(
+                    "x-amz-trailer-signature:" + trailerSignature + "\r\n",
+                    "",
+                    "x-amz-trailer-signature:" + zeroSig + "\r\n")) {
+                var out = new ByteArrayOutputStream();
+                out.write((Integer.toHexString(payload.length) +
+                        ";chunk-signature=" + sig + "\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                out.write(payload);
+                out.write(("\r\n0;chunk-signature=" + zeroSig + "\r\n" +
+                        trailer + "\r\n" + signatureLine + "\r\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                try (var in = new ChunkedInputStream(
+                        new ByteArrayInputStream(out.toByteArray()),
+                        MAX_CHUNK_SIZE, SEED_SIGNATURE, signingKey, HMAC,
+                        TIMESTAMP, SCOPE, header)) {
+                    if (signatureLine.contains(trailerSignature)) {
+                        assertThat(in.readAllBytes()).isEqualTo(payload);
+                    } else {
+                        assertThatThrownBy(in::readAllBytes)
+                                .isInstanceOf(IOException.class)
+                                .hasCauseInstanceOf(S3ProxyException.class)
+                                .cause()
+                                .extracting(c ->
+                                        ((S3ProxyException) c).getError())
+                                .isEqualTo(
+                                        S3ErrorCode.SIGNATURE_DOES_NOT_MATCH);
+                    }
+                }
+            }
         }
     }
 
