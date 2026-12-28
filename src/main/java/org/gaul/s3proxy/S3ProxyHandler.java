@@ -990,6 +990,20 @@ public class S3ProxyHandler {
                 } catch (IllegalArgumentException iae) {
                     throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, iae);
                 }
+                // A request signed in its header that also says its query
+                // string is signed was taken for both: authenticated by the
+                // header, then read as a presigned URL, whose body goes
+                // unhashed -- which left an STS request without the form it
+                // had posted, and a NullPointerException for an answer.  S3
+                // refuses the request.
+                if (request.getParameter("X-Amz-Algorithm") != null ||
+                        request.getParameter("Signature") != null) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                            "Only one auth mechanism allowed; only the" +
+                            " X-Amz-Algorithm query parameter, Signature" +
+                            " query string parameter or the Authorization" +
+                            " header should be specified");
+                }
             }
             if (authHeader == null) {
                 String algorithm = request.getParameter("X-Amz-Algorithm");

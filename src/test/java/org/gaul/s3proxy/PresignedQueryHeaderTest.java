@@ -312,10 +312,12 @@ public final class PresignedQueryHeaderTest {
 
     /**
      * A V2 signature covers none of these parameters, so one added to a
-     * request it authenticates is not a header anybody signed.
+     * request it authenticates is not a header anybody signed.  The request
+     * says it is signed twice over, in its header and in its query string,
+     * and is refused as S3 refuses it (measured on S3, 2026-12-28).
      */
     @Test
-    public void testV2QueryCopySourceIgnored() throws Exception {
+    public void testV2QueryCopySourceRefused() throws Exception {
         String date = DateTimeFormatter.RFC_1123_DATE_TIME.format(
                 Instant.now().atZone(ZoneOffset.UTC));
         String path = "/" + containerName + "/" + DST_KEY;
@@ -330,8 +332,9 @@ public final class PresignedQueryHeaderTest {
                 "&" + HEADER + "=" + urlEncode("/no-such-bucket/" + SRC_KEY)),
                 UPLOAD, "Authorization", "AWS " + identity + ":" + signature,
                 "x-amz-date", date);
-        assertThat(response.statusCode()).isEqualTo(200);
-        assertThat(read(DST_KEY)).isEqualTo(UPLOAD);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("Only one auth mechanism");
+        assertThat(read(DST_KEY)).isEqualTo(PLACEHOLDER);
     }
 
     private static String crc32(String content) {

@@ -621,6 +621,39 @@ public final class StsFederationTokenTest {
         assertThat(tampered.body()).contains("SignatureDoesNotMatch");
     }
 
+    /**
+     * A request signed in its header may not also say its query string is
+     * signed.  Taken for both, its signature was checked as a presigned
+     * URL's is, over no body, and its form then went unread: the answer
+     * was a NullPointerException's 500.
+     */
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testHeaderAndQuerySignature() throws Exception {
+        String body = "Action=GetFederationToken&Version=2011-06-15" +
+                "&Name=alice-job&DurationSeconds=900";
+        SdkHttpFullRequest unsigned = SdkHttpFullRequest.builder()
+                .method(SdkHttpMethod.POST)
+                .uri(plainEndpoint.resolve("/"))
+                .putRawQueryParameter("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+                .putHeader("Content-Type",
+                        "application/x-www-form-urlencoded; charset=utf-8")
+                // signed as a presigned URL's body is, as though empty
+                .contentStreamProvider(
+                        ContentStreamProvider.fromUtf8String(""))
+                .build();
+        SdkHttpFullRequest signed = Aws4Signer.create().sign(unsigned,
+                Aws4SignerParams.builder()
+                        .awsCredentials(parentCredentials)
+                        .signingName("sts")
+                        .signingRegion(Region.US_EAST_1)
+                        .build());
+
+        HttpResponse<String> response = postSigned(signed, body);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("Only one auth mechanism");
+    }
+
     @Test
     public void testUploadIdBoundToItsKey() {
         // An upload the parent began elsewhere, made public: the session

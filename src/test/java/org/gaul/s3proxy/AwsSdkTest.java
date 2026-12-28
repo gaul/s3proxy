@@ -7617,4 +7617,27 @@ public final class AwsSdkTest {
                         .putRawQueryParameter("a.b", "1")
                         .putRawQueryParameter("a:b", "2")));
     }
+
+    /**
+     * A request is signed in its Authorization header or in its query
+     * string, not both.  Signed in the header and carrying the query
+     * parameters too, it was authenticated by the one and then read as the
+     * other, a presigned URL, whose body is not hashed.  Measured on S3,
+     * 2026-12-28.
+     */
+    @Test
+    public void testHeaderAndQuerySignature() throws Exception {
+        for (String parameter : List.of("X-Amz-Algorithm", "Signature")) {
+            assertThatThrownBy(() -> client.listObjectsV2(b -> b
+                    .bucket(containerName)
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            parameter, "AWS4-HMAC-SHA256"))))
+                    .as(parameter)
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Only one auth mechanism allowed; only the" +
+                            " X-Amz-Algorithm query parameter, Signature" +
+                            " query string parameter or the Authorization" +
+                            " header should be specified"));
+        }
+    }
 }
