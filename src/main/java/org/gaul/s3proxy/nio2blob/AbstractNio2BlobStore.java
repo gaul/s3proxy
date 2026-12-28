@@ -1851,17 +1851,28 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
                 published = true;
                 return new PutResult(storedETag, versionId);
             }
-            if (ifNoneMatch != null) {
-                // A named ETag cannot be resolved by the move, and the
-                // filesystem offers no compare-and-swap, so this remains a
-                // read followed by a write.
-                var current = blobMetadataIfPresent(container,
-                        blob.getMetadata().name());
-                if (current != null && current.eTag() != null &&
-                        maybeQuoteETag(ifNoneMatch).equals(
-                                maybeQuoteETag(current.eTag()))) {
-                    throw returnResponseException(412);
+            if (ifMatch != null || ifNoneMatch != null) {
+                // The filesystem offers no compare-and-swap, so a condition
+                // on an ETag is a read followed by the write -- but one
+                // made under the lock that every publish and conditional
+                // delete of this store takes, and after the body has
+                // arrived.  Judged only before the body, as If-Match was,
+                // the condition was held to what the key had been then:
+                // of two writers that both named the ETag they read, the
+                // second to finish replaced what the first had written.
+                // Another process writing the same directory is still
+                // not held off.
+                versionLock.lock();
+                try {
+                    checkWriteConditions(container,
+                            blob.getMetadata().name(), ifMatch, ifNoneMatch);
+                    publishUnderConditions(containerPath, tmpPath, path,
+                            blob.getMetadata().name(), versionId);
+                } finally {
+                    versionLock.unlock();
                 }
+                published = true;
+                return new PutResult(storedETag, versionId);
             }
 
             if (versionId != null) {
@@ -2068,6 +2079,31 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
             }
         } finally {
             versionLock.unlock();
+        }
+    }
+
+    /**
+     * Publishes a write whose conditions the caller has just judged, under
+     * versionLock, which it still holds.
+     */
+    private void publishUnderConditions(Path containerPath, Path tmpPath,
+            Path path, String key, @Nullable String versionId)
+            throws IOException {
+        Path linked = versionId == null ? null : archiveCurrentVersion(
+                containerPath, path, key, versionId, /*replacing=*/ true);
+        try {
+            intoParent(tmpPath, path, () -> publish(tmpPath, path,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING));
+        } catch (IOException | RuntimeException e) {
+            // The version is still current, so its second name would list
+            // it twice.
+            if (linked != null) {
+                Files.deleteIfExists(linked);
+                removeEmptyParentDirectories(containerPath,
+                        linked.getParent());
+            }
+            throw e;
         }
     }
 
