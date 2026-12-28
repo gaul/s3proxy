@@ -17,11 +17,17 @@
 package org.gaul.s3proxy;
 
 import java.io.IOException;
+import java.util.Locale;
 import java.util.concurrent.Semaphore;
 
+import com.google.common.net.HostAndPort;
+
+import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+
+import org.jspecify.annotations.Nullable;
 
 /** Servlet that serves Prometheus metrics at /metrics endpoint. */
 public final class MetricsHandler extends HttpServlet {
@@ -36,14 +42,63 @@ public final class MetricsHandler extends HttpServlet {
 
     private final S3ProxyMetrics metrics;
     private final Semaphore scrapes = new Semaphore(MAX_CONCURRENT_SCRAPES);
+    @Nullable private final HttpServlet s3;
+    @Nullable private final String virtualHostSuffix;
 
+    /** Serve metrics on a port of their own. */
     public MetricsHandler(S3ProxyMetrics metrics) {
         this.metrics = metrics;
+        this.s3 = null;
+        this.virtualHostSuffix = null;
+    }
+
+    /**
+     * Serve metrics on the port that serves S3, where /metrics is also the
+     * bucket of that name and, with a virtual host, the key of that name in
+     * any bucket.  Every request for the path was answered with the metrics
+     * and 200, whatever it asked: a PUT of that key stored nothing and
+     * reported success.  Only a GET of the bare path is a scrape; the rest
+     * goes to {@code s3}.
+     */
+    MetricsHandler(S3ProxyMetrics metrics, HttpServlet s3,
+            @Nullable String virtualHost) {
+        this.metrics = metrics;
+        this.s3 = s3;
+        this.virtualHostSuffix = virtualHost == null ? null :
+                "." + virtualHost;
+    }
+
+    /** Whether a request for a path the proxy answers itself is one. */
+    static boolean isOwnRequest(HttpServletRequest request,
+            @Nullable String virtualHostSuffix) {
+        if (!"GET".equals(request.getMethod()) ||
+                request.getQueryString() != null) {
+            return false;
+        }
+        String host = request.getHeader("Host");
+        if (virtualHostSuffix == null || host == null) {
+            return true;
+        }
+        try {
+            // a bucket's subdomain, where the path is a key
+            return !HostAndPort.fromString(host).getHost()
+                    .toLowerCase(Locale.ROOT).endsWith(virtualHostSuffix);
+        } catch (IllegalArgumentException iae) {
+            return true;
+        }
     }
 
     @Override
     protected void service(HttpServletRequest request,
             HttpServletResponse response) throws IOException {
+        if (s3 != null && !isOwnRequest(request, virtualHostSuffix)) {
+            try {
+                s3.service(request, response);
+            } catch (ServletException se) {
+                throw new IOException(se);
+            }
+            return;
+        }
         if (!scrapes.tryAcquire()) {
             response.sendError(HttpServletResponse.SC_SERVICE_UNAVAILABLE,
                     "Too many concurrent scrapes");

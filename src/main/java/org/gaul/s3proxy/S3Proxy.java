@@ -261,8 +261,8 @@ public final class S3Proxy {
         } else {
             metricsServer = null;
             if (metrics != null) {
-                context.addServlet(new ServletHolder(
-                        new MetricsHandler(metrics)), "/metrics");
+                context.addServlet(new ServletHolder(new MetricsHandler(
+                        metrics, handler, builder.virtualHost)), "/metrics");
             }
         }
         context.addServlet(new ServletHolder(handler), "/*");

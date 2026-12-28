@@ -839,7 +839,12 @@ public class S3ProxyHandler {
 
         String healthzUri = servicePath.isEmpty() ? "/healthz" :
                 servicePath + "/healthz";
-        if (healthzUri.equals(uri) && "GET".equalsIgnoreCase(method)) {
+        // Only a GET of the bare path asks after the proxy's health.  With
+        // a query it is a request of the bucket by that name, and under a
+        // bucket's subdomain one for the key: both were answered with the
+        // status instead.
+        if (healthzUri.equals(uri) && MetricsHandler.isOwnRequest(request,
+                virtualHost.map(host -> "." + host).orElse(null))) {
             handleStatuszRequest(response);
             return;
         }

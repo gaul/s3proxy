@@ -142,6 +142,40 @@ public final class S3ProxyMetricsEndpointTest {
     }
 
     /**
+     * On the S3 endpoint /metrics is also a bucket's name.  Every request
+     * for the path was answered with the metrics and 200: creating that
+     * bucket created nothing and said that it had.  Only a GET of the bare
+     * path is a scrape, as only one of /healthz asks after the proxy.
+     */
+    @Test
+    public void testOnlyBareGetIsAScrape() throws Exception {
+        s3Proxy = baseBuilder()
+                .metricsEnabled(true)
+                .build();
+        s3Proxy.start();
+        String base = "http://127.0.0.1:" + s3Proxy.getPort();
+        var client = HttpClient.newHttpClient();
+
+        assertThat(get(base + "/metrics?list-type=2").statusCode())
+                .isEqualTo(404);
+        assertThat(client.send(HttpRequest.newBuilder(
+                URI.create(base + "/metrics"))
+                .PUT(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode())
+                .isEqualTo(200);
+        HttpResponse<String> listing = get(base + "/metrics?list-type=2");
+        assertThat(listing.statusCode()).isEqualTo(200);
+        assertThat(listing.body()).contains("<ListBucketResult");
+        assertThat(get(base + "/metrics").headers().firstValue(
+                "Content-Type").orElse("")).contains(PROMETHEUS_CONTENT_TYPE);
+
+        assertThat(get(base + "/healthz").body()).contains("\"status\"");
+        HttpResponse<String> healthz = get(base + "/healthz?list-type=2");
+        assertThat(healthz.statusCode()).isEqualTo(404);
+        assertThat(healthz.body()).contains("NoSuchBucket");
+    }
+
+    /**
      * The body size histograms sum to the bytes each operation received and
      * sent: an upload counts toward the request sizes and a download toward
      * the response sizes.
