@@ -36,6 +36,7 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -56,7 +57,6 @@ import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.BlobWriteSessionConfigs;
 import com.google.cloud.storage.Bucket;
 import com.google.cloud.storage.BucketInfo;
-import com.google.cloud.storage.CopyWriter;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.Storage.BlobField;
 import com.google.cloud.storage.Storage.BlobGetOption;
@@ -453,10 +453,14 @@ public final class GCloudBlobStore implements BlobStore {
 
     @Override
     public ListBucketsResponse list() {
-        return ListBucketsResponse.builder()
-                .buckets(listBuckets(
-                        () -> toBuckets(storage.list().iterateAll())))
-                .build();
+        try {
+            return ListBucketsResponse.builder()
+                    .buckets(listBuckets(
+                            () -> toBuckets(storage.list().iterateAll())))
+                    .build();
+        } catch (StorageException se) {
+            throw translate(se, /*container=*/ "", /*key=*/ null);
+        }
     }
 
     @Override
@@ -477,8 +481,13 @@ public final class GCloudBlobStore implements BlobStore {
                     request.continuationToken()));
         }
 
-        Page<Bucket> page = listBuckets(() -> storage.list(
-                gcsOptions.toArray(new BucketListOption[0])));
+        Page<Bucket> page;
+        try {
+            page = listBuckets(() -> storage.list(
+                    gcsOptions.toArray(new BucketListOption[0])));
+        } catch (StorageException se) {
+            throw translate(se, /*container=*/ "", /*key=*/ null);
+        }
         return ListBucketsResponse.builder()
                 .buckets(toBuckets(page.getValues()))
                 // An exhausted listing can end on an empty cursor rather
@@ -783,7 +792,8 @@ public final class GCloudBlobStore implements BlobStore {
                     result.get();
                 } catch (StorageException se) {
                     if (se.getCode() != 404) {
-                        throw se;
+                        throw translate(se, chunk.get(0).getBucket(),
+                                /*key=*/ null);
                     }
                 }
             }
@@ -831,7 +841,7 @@ public final class GCloudBlobStore implements BlobStore {
 
     @Override
     public boolean blobExists(String container, String key) {
-        Blob blob = storage.get(BlobId.of(container, key),
+        Blob blob = liveBlob(container, key,
                 BlobGetOption.fields(BlobField.NAME, BlobField.METADATA));
         return blob == null ? promotedGeneration(container, key) != null :
                 !isDeleteMarker(blob);
@@ -1038,7 +1048,7 @@ public final class GCloudBlobStore implements BlobStore {
             // The SDK collapses a missing bucket and a missing object both
             // to null; distinguish them so the frontend emits NoSuchBucket
             // vs NoSuchKey.
-            if (storage.get(container) == null) {
+            if (getBucket(container) == null) {
                 throw S3Exceptions.noSuchBucket(container, "");
             }
             if (versionId == null && isVersioned(container)) {
@@ -1091,18 +1101,12 @@ public final class GCloudBlobStore implements BlobStore {
      */
     @Nullable
     private Blob newestGeneration(String container, String key) {
-        com.google.api.gax.paging.Page<Blob> page;
-        try {
-            page = storage.list(container,
-                    BlobListOption.prefix(key),
-                    BlobListOption.versions(true),
-                    BlobListOption.startOffset(key),
-                    BlobListOption.endOffset(key + '\0'));
-        } catch (StorageException se) {
-            throw translate(se, container, key);
-        }
         Blob newest = null;
-        for (Blob blob : page.iterateAll()) {
+        for (Blob blob : listBlobs(container,
+                BlobListOption.prefix(key),
+                BlobListOption.versions(true),
+                BlobListOption.startOffset(key),
+                BlobListOption.endOffset(key + '\0'))) {
             if (!blob.getName().equals(key)) {
                 continue;
             }
@@ -1763,7 +1767,7 @@ public final class GCloudBlobStore implements BlobStore {
                 // If-Match: * — overwrite only an existing object.  Pin
                 // the write to its current generation so a concurrent
                 // delete fails the precondition instead of recreating it.
-                Blob existing = storage.get(BlobId.of(container, name));
+                Blob existing = liveBlob(container, name);
                 if (existing == null ?
                         promotedGeneration(container, name) == null :
                         isDeleteMarker(existing)) {
@@ -1783,7 +1787,7 @@ public final class GCloudBlobStore implements BlobStore {
         }
         if (ifNoneMatch != null) {
             if (ifNoneMatch.equals("*")) {
-                Blob existing = storage.get(BlobId.of(container, name));
+                Blob existing = liveBlob(container, name);
                 if (existing != null && isDeleteMarker(existing)) {
                     // A delete marker counts as no current object, so the
                     // write proceeds -- atomically, by requiring the marker
@@ -1805,7 +1809,7 @@ public final class GCloudBlobStore implements BlobStore {
                 // generation makes the rejection atomic: if it is still
                 // that version the write fails, and if it has since changed
                 // or been deleted the write proceeds.
-                Blob existing = storage.get(BlobId.of(container, name));
+                Blob existing = liveBlob(container, name);
                 if (existing != null && !isDeleteMarker(existing) &&
                         maybeQuoteETag(ifNoneMatch).equals(
                                 maybeQuoteETag(reportETag(existing)))) {
@@ -1954,7 +1958,7 @@ public final class GCloudBlobStore implements BlobStore {
             // GCS says only that something is missing.  The source was there
             // a moment ago, so the destination's bucket is the likelier.
             if (se.getCode() == 404 &&
-                    storage.get(request.destinationBucket()) == null) {
+                    getBucket(request.destinationBucket()) == null) {
                 throw S3Exceptions.noSuchBucket(request.destinationBucket(),
                         "while copying", se);
             }
@@ -1977,7 +1981,7 @@ public final class GCloudBlobStore implements BlobStore {
         if (ifMatch == null && ifNoneMatch == null) {
             return conditionOptions;
         }
-        Blob live = storage.get(BlobId.of(container, key));
+        Blob live = liveBlob(container, key);
         Blob current = live != null ? live :
                 promotedGeneration(container, key);
         if (ifMatch != null) {
@@ -2289,7 +2293,7 @@ public final class GCloudBlobStore implements BlobStore {
 
     @Override
     public BucketCannedACL getContainerAccess(String container) {
-        var bucket = storage.get(container);
+        var bucket = getBucket(container);
         if (bucket == null) {
             throw S3Exceptions.noSuchBucket(container, "");
         }
@@ -2338,7 +2342,7 @@ public final class GCloudBlobStore implements BlobStore {
      * A missing bucket prevents nothing: the ACL read reports it.
      */
     private boolean preventsPublicAccess(String container) {
-        var bucket = storage.get(container,
+        var bucket = getBucket(container,
                 BucketGetOption.fields(BucketField.IAMCONFIGURATION));
         return bucket != null && preventsPublicAccess(bucket);
     }
@@ -2603,7 +2607,7 @@ public final class GCloudBlobStore implements BlobStore {
             return null;
         }
         String name = stubName(mpu.blobName(), mpu.id());
-        Blob stub = storage.get(BlobId.of(mpu.containerName(), name),
+        Blob stub = liveBlob(mpu.containerName(), name,
                 BlobGetOption.fields(BlobField.NAME, BlobField.GENERATION,
                         BlobField.METADATA));
         if (stub == null || stub.getMetadata() == null ||
@@ -2637,9 +2641,9 @@ public final class GCloudBlobStore implements BlobStore {
      * hold the bucket undeletable on the real service.
      */
     private void removeUpload(MultipartUpload mpu, Iterable<Blob> stub) {
-        var parts = storage.list(mpu.containerName(),
+        var parts = listBlobs(mpu.containerName(),
                 BlobListOption.prefix(PARTS_PREFIX + mpu.id() + "/"),
-                BlobListOption.versions(true)).iterateAll();
+                BlobListOption.versions(true));
         deleteGenerations(() -> java.util.stream.Stream.concat(
                 Streams.stream(parts), Streams.stream(stub)).iterator());
     }
@@ -2790,13 +2794,14 @@ public final class GCloudBlobStore implements BlobStore {
                     .setSource(source)
                     .setTarget(targetBuilder.build(), targetOptions)
                     .build();
-            CopyWriter copyWriter;
+            Blob result;
             try {
-                copyWriter = storage.copy(copyRequest);
+                // the result too: a copy too large for one request is
+                // finished by the requests that reading it sends
+                result = storage.copy(copyRequest).getResult();
             } catch (StorageException se) {
                 throw translate(se, mpu.containerName(), targetBlobName);
             }
-            var result = copyWriter.getResult();
             removeCompletedUpload(mpu, stub);
             return SdkResponses.completeResponse(reportETag(result),
                     isVersioned(mpu.containerName()) ?
@@ -2904,12 +2909,16 @@ public final class GCloudBlobStore implements BlobStore {
             for (var source : group) {
                 composeBuilder.addSource(source.getName());
             }
-            Blob intermediate = storage.compose(composeBuilder.build());
-            // Like the final compose, this one cannot name the ACL, and
-            // the intermediate holds the upload's content.
-            if (predefinedAcl(container, /*publicRead=*/ false) != null) {
-                storage.deleteAcl(intermediate.getBlobId(),
-                        Acl.User.ofAllUsers());
+            try {
+                Blob intermediate = storage.compose(composeBuilder.build());
+                // Like the final compose, this one cannot name the ACL, and
+                // the intermediate holds the upload's content.
+                if (predefinedAcl(container, /*publicRead=*/ false) != null) {
+                    storage.deleteAcl(intermediate.getBlobId(),
+                            Acl.User.ofAllUsers());
+                }
+            } catch (StorageException se) {
+                throw translate(se, container, target.getName());
             }
 
             intermediateIds.add(BlobId.of(container, intermediateName));
@@ -3137,9 +3146,8 @@ public final class GCloudBlobStore implements BlobStore {
         boolean open = stub != null;
 
         var parts = ImmutableList.<Part>builder();
-        var page = storage.list(mpu.containerName(),
-                BlobListOption.prefix(prefix));
-        for (Blob blob : page.iterateAll()) {
+        for (Blob blob : listBlobs(mpu.containerName(),
+                BlobListOption.prefix(prefix))) {
             String name = blob.getName();
             String partNumberStr = name.substring(
                     name.lastIndexOf('_') + 1);
@@ -3172,8 +3180,8 @@ public final class GCloudBlobStore implements BlobStore {
             listMultipartUploads(String container) {
         var uploads = new ArrayList<
                 software.amazon.awssdk.services.s3.model.MultipartUpload>();
-        for (Blob blob : storage.list(container,
-                BlobListOption.prefix(UPLOADS_PREFIX)).iterateAll()) {
+        for (Blob blob : listBlobs(container,
+                BlobListOption.prefix(UPLOADS_PREFIX))) {
             var upload = keyedUpload(blob);
             if (upload != null) {
                 uploads.add(upload);
@@ -3297,8 +3305,8 @@ public final class GCloudBlobStore implements BlobStore {
             longUploads(String container) {
         var uploads = new ArrayList<
                 software.amazon.awssdk.services.s3.model.MultipartUpload>();
-        for (Blob blob : storage.list(container,
-                BlobListOption.prefix(LONG_UPLOADS_PREFIX)).iterateAll()) {
+        for (Blob blob : listBlobs(container,
+                BlobListOption.prefix(LONG_UPLOADS_PREFIX))) {
             String uploadId = blob.getName().substring(
                     LONG_UPLOADS_PREFIX.length());
             String key = blob.getMetadata() == null ? null :
@@ -3346,7 +3354,7 @@ public final class GCloudBlobStore implements BlobStore {
      */
     private long getGeneration(String container, String name,
             String eTag) {
-        Blob live = storage.get(BlobId.of(container, name));
+        Blob live = liveBlob(container, name);
         Blob blob = live != null ? live :
                 promotedGeneration(container, name);
         // A delete marker is no object to have matched.  S3 refuses that
@@ -3412,6 +3420,55 @@ public final class GCloudBlobStore implements BlobStore {
         } else {
             return StorageClass.STANDARD;
         }
+    }
+
+    /**
+     * Reads an object's metadata, null where there is none.  A refusal is
+     * translated here, as it is for every request of GCS: one that left
+     * the store as GCS threw it was answered 500 InternalError, whether GCS
+     * had said the caller may not or should slow down.
+     */
+    private @Nullable Blob liveBlob(String container, String key,
+            BlobGetOption... options) {
+        try {
+            return storage.get(BlobId.of(container, key), options);
+        } catch (StorageException se) {
+            throw translate(se, container, /*key=*/ null);
+        }
+    }
+
+    /** Reads a bucket's metadata, null where there is none. */
+    private @Nullable Bucket getBucket(String container,
+            BucketGetOption... options) {
+        try {
+            return storage.get(container, options);
+        } catch (StorageException se) {
+            throw translate(se, container, /*key=*/ null);
+        }
+    }
+
+    /**
+     * Lists objects, each page asked for as the one before it runs out,
+     * and a refusal of any of them translated.
+     */
+    private Iterable<Blob> listBlobs(String container,
+            BlobListOption... options) {
+        return () -> new AbstractIterator<Blob>() {
+            @Nullable private Iterator<Blob> blobs;
+
+            @Override
+            protected @Nullable Blob computeNext() {
+                try {
+                    if (blobs == null) {
+                        blobs = storage.list(container, options)
+                                .iterateAll().iterator();
+                    }
+                    return blobs.hasNext() ? blobs.next() : endOfData();
+                } catch (StorageException se) {
+                    throw translate(se, container, /*key=*/ null);
+                }
+            }
+        };
     }
 
     /**

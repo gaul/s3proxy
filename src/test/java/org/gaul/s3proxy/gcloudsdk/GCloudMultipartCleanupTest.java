@@ -30,7 +30,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 
-import com.google.cloud.storage.StorageException;
 import com.google.common.base.Splitter;
 import com.google.common.base.Suppliers;
 import com.sun.net.httpserver.HttpExchange;
@@ -48,6 +47,7 @@ import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 /**
  * An upload's parts are objects of the bucket, and completing or aborting
@@ -126,8 +126,8 @@ public final class GCloudMultipartCleanupTest {
             assertThatThrownBy(() ->
                     blobStore.abortMultipartUpload(upload(),
                             SdkRequests.abortRequest(upload())))
-                    .isInstanceOfSatisfying(StorageException.class,
-                            e -> assertThat(e.getCode()).isEqualTo(403));
+                    .isInstanceOfSatisfying(S3Exception.class,
+                            e -> assertThat(e.statusCode()).isEqualTo(403));
         }
     }
 
