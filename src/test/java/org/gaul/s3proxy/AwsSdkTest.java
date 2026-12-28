@@ -7371,4 +7371,63 @@ public final class AwsSdkTest {
     static String createRandomContainerName() {
         return "s3proxy-" + new Random().nextInt(Integer.MAX_VALUE);
     }
+
+    private static void assertRefused(Throwable thrown, int status,
+            String code, String message) {
+        assertThat(thrown).isInstanceOf(S3Exception.class);
+        var e = (S3Exception) thrown;
+        assertThat(e.statusCode()).isEqualTo(status);
+        assertThat(e.awsErrorDetails().errorCode()).isEqualTo(code);
+        assertThat(e.awsErrorDetails().errorMessage()).isEqualTo(message);
+    }
+
+    /**
+     * A request for an object's ACL that names a copy source is neither.
+     * It ran as the copy, replacing the object with the source and never
+     * reading the ACL.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testPutObjectAclWithCopySource() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("acl-source"),
+                RequestBody.fromString("source"));
+        client.putObject(b -> b.bucket(containerName).key("acl-target"),
+                RequestBody.fromString("target"));
+
+        assertThatThrownBy(() -> client.putObjectAcl(b -> b
+                .bucket(containerName).key("acl-target")
+                .acl(ObjectCannedACL.PRIVATE)
+                .overrideConfiguration(o -> o.putHeader("x-amz-copy-source",
+                        containerName + "/acl-source"))))
+                .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                        "You can only specify a copy source header for" +
+                        " copy requests."));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("acl-target")).asUtf8String()).isEqualTo("target");
+    }
+
+    /**
+     * Nor is a part of an upload an ACL: the part was stored.  Measured on
+     * S3, 2026-12-28.
+     */
+    @Test
+    public void testUploadPartWithAcl() throws Exception {
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("acl-part")).uploadId();
+        try {
+            assertThatThrownBy(() -> client.uploadPart(b -> b
+                    .bucket(containerName).key("acl-part")
+                    .uploadId(uploadId).partNumber(1)
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            "acl", "")), RequestBody.fromString("part")))
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Conflicting query string parameters: acl," +
+                            " partNumber, uploadId"));
+            assertThat(client.listParts(b -> b.bucket(containerName)
+                    .key("acl-part").uploadId(uploadId)).parts()).isEmpty();
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key("acl-part").uploadId(uploadId));
+        }
+    }
 }

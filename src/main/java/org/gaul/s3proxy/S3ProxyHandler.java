@@ -1844,6 +1844,21 @@ public class S3ProxyHandler {
                 handlePutObjectRetention(request, response, is, blobStore,
                         path[1], path[2]);
                 return;
+            } else if (request.getParameter("acl") != null &&
+                    uploadId != null) {
+                // nor is a part of an upload an ACL: this stored the part
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "Conflicting query string parameters: acl, " +
+                        (request.getParameter("partNumber") != null ?
+                                "partNumber, " : "") + "uploadId");
+            } else if (request.getParameter("acl") != null &&
+                    request.getHeader(AwsHttpHeaders.COPY_SOURCE) != null) {
+                // A request for the ACL that also names a copy source was
+                // dispatched as the copy, which replaced the object and
+                // never looked at the ACL.  S3 refuses it.
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "You can only specify a copy source header for" +
+                        " copy requests.");
             } else if (uploadId != null) {
                 if (request.getHeader(AwsHttpHeaders.COPY_SOURCE) != null) {
                     authorize(ctx, session, request, path,
