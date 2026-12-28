@@ -2765,6 +2765,12 @@ public class S3ProxyHandler {
         }
 
         byte[] body = readXmlRequestBody(request, is);
+        if (body.length == 0 && cannedAcl == null) {
+            // Neither way of stating an ACL was used.  Taken for private,
+            // a request that had lost its header or its body made a public
+            // bucket private and answered 200; S3 answers this.
+            throw new S3ProxyException(S3ErrorCode.MISSING_SECURITY_HEADER);
+        }
         if (body.length != 0) {
             // A request states its ACL one way or the other, and S3
             // refuses both.  The signature covers x-amz-acl, but neither a
@@ -2920,6 +2926,12 @@ public class S3ProxyHandler {
         }
 
         byte[] body = readXmlRequestBody(request, is);
+        if (body.length == 0 && cannedAcl == null) {
+            // Neither way of stating an ACL was used.  Taken for private,
+            // a request that had lost its header or its body made a public
+            // object private and answered 200; S3 answers this.
+            throw new S3ProxyException(S3ErrorCode.MISSING_SECURITY_HEADER);
+        }
         if (body.length != 0) {
             // A request states its ACL one way or the other, and S3
             // refuses both.  The signature covers x-amz-acl, but neither a

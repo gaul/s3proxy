@@ -7430,4 +7430,25 @@ public final class AwsSdkTest {
                     .key("acl-part").uploadId(uploadId));
         }
     }
+
+    /**
+     * An ACL request that states no ACL, in a header or a body, is refused
+     * rather than taken for private.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testPutAclWithoutAnAcl() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("acl-none"),
+                RequestBody.fromString("content"));
+
+        assertThatThrownBy(() -> client.putObjectAcl(b -> b
+                .bucket(containerName).key("acl-none")))
+                .satisfies(e -> assertRefused(e, 400,
+                        "MissingSecurityHeader",
+                        "Your request was missing a required header"));
+        assertThatThrownBy(() -> client.putBucketAcl(b -> b
+                .bucket(containerName)))
+                .satisfies(e -> assertRefused(e, 400,
+                        "MissingSecurityHeader",
+                        "Your request was missing a required header"));
+    }
 }

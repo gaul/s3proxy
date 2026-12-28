@@ -194,7 +194,11 @@ public final class PresignedBodyChecksumTest {
         assertThat(blobStore.getBlobAccess(containerName, BLOB_NAME))
                 .isEqualTo(ObjectCannedACL.PRIVATE);
 
-        assertThat(send("PUT", uri, pin, "").statusCode()).isEqualTo(200);
+        // The body the pin names gets past it, and is then refused for
+        // what it is: a request that states no ACL.
+        var pinned = send("PUT", uri, pin, "");
+        assertThat(pinned.statusCode()).isEqualTo(400);
+        assertThat(pinned.body()).contains("MissingSecurityHeader");
     }
 
     @Test

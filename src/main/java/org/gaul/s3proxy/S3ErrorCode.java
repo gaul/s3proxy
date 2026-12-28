@@ -116,6 +116,8 @@ public enum S3ErrorCode {
             "Method Not Allowed"),
     MISSING_ACTION(HttpServletResponse.SC_BAD_REQUEST,
             "The request is missing an action."),
+    MISSING_SECURITY_HEADER(HttpServletResponse.SC_BAD_REQUEST,
+            "Your request was missing a required header"),
     MISSING_CONTENT_LENGTH(HttpServletResponse.SC_LENGTH_REQUIRED,
             "Length Required"),
     NO_SUCH_BUCKET(HttpServletResponse.SC_NOT_FOUND,
