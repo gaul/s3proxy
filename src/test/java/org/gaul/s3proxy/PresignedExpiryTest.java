@@ -24,10 +24,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 
 import javax.crypto.Mac;
@@ -110,6 +113,74 @@ public final class PresignedExpiryTest {
         assertThat(response.statusCode()).isEqualTo(403);
         assertThat(response.body()).contains("AccessDenied");
         assertThat(response.body()).contains("Expires");
+    }
+
+    /**
+     * A v4 signature in the Authorization header whose date arrives as a
+     * query parameter was compared against no clock: no header gave a time
+     * to check, and no X-Amz-Expires bounded it, so the request stayed good
+     * for as long as its credential did.
+     */
+    @Test
+    public void testV4HeaderSignatureWithDateInQuery() throws Exception {
+        String date = "20200101T000000Z";
+        String scope = "20200101/us-east-1/s3/aws4_request";
+        String host = "127.0.0.1:" + s3Proxy.getPort();
+        String canonicalRequest = "GET\n/container/blob\nX-Amz-Date=" + date +
+                "\nhost:" + host +
+                "\nx-amz-content-sha256:UNSIGNED-PAYLOAD\n\n" +
+                "host;x-amz-content-sha256\nUNSIGNED-PAYLOAD";
+        String stringToSign = "AWS4-HMAC-SHA256\n" + date + "\n" + scope +
+                "\n" + HexFormat.of().formatHex(MessageDigest.getInstance(
+                        "SHA-256").digest(canonicalRequest.getBytes(
+                                StandardCharsets.UTF_8)));
+        byte[] key = ("AWS4" + CREDENTIAL).getBytes(StandardCharsets.UTF_8);
+        for (String part : List.of("20200101", "us-east-1", "s3",
+                "aws4_request")) {
+            key = hmacSha256(key, part);
+        }
+        String signature = HexFormat.of().formatHex(
+                hmacSha256(key, stringToSign));
+
+        HttpResponse<String> response = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder(URI.create(baseUri +
+                        "/container/blob?X-Amz-Date=" + date))
+                        .header("Authorization", "AWS4-HMAC-SHA256" +
+                                " Credential=" + IDENTITY + "/" + scope +
+                                ", SignedHeaders=host;x-amz-content-sha256" +
+                                ", Signature=" + signature)
+                        .header("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).contains("AccessDenied");
+        assertThat(response.body()).contains("x-amz-date header");
+    }
+
+    /** Nor does an Expires parameter stand in for the date of one. */
+    @Test
+    public void testV4HeaderSignatureWithExpiresInQuery() throws Exception {
+        HttpResponse<String> response = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder(URI.create(baseUri +
+                        "/container/blob?Expires=" +
+                        (System.currentTimeMillis() / 1000 + 60)))
+                        .header("Authorization", "AWS4-HMAC-SHA256" +
+                                " Credential=" + IDENTITY +
+                                "/20200101/us-east-1/s3/aws4_request" +
+                                ", SignedHeaders=host, Signature=abc")
+                        .header("x-amz-content-sha256",
+                                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).contains("x-amz-date header");
+    }
+
+    private static byte[] hmacSha256(byte[] key, String data)
+            throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
     }
 
     @Test

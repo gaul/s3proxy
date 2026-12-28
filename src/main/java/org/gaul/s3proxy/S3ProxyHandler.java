@@ -1098,6 +1098,16 @@ public class S3ProxyHandler {
                         throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, iae);
                     }
                 }
+            } else if (!presignedUrl) {
+                // Only a query signature states its time in the query,
+                // where its expiry bounds it.  A header signature whose
+                // date came as a parameter passed the check above for
+                // want of a header and was then compared against no
+                // clock at all, so that it stayed good for as long as its
+                // credential did.
+                throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
+                        "AWS authentication requires a valid Date or" +
+                        " x-amz-date header");
             } else {
                 haveDate = false;
             }
