@@ -7481,4 +7481,45 @@ public final class AwsSdkTest {
         assertThat(head.metadata()).containsExactlyEntriesOf(
                 Map.of("shape", "round"));
     }
+
+    /**
+     * A part copy names both ends of its range.  An open end and a suffix
+     * were copied, past every check of the part's size.  Measured on S3,
+     * 2026-12-28.
+     */
+    @Test
+    public void testUploadPartCopyRangeForm() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("range-source"),
+                RequestBody.fromString("0123456789"));
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("range-target")).uploadId();
+        try {
+            for (String range : List.of("bytes=5-", "bytes=-5",
+                    "bytes=+0-4", "bytes=0-+4")) {
+                assertThatThrownBy(() -> client.uploadPartCopy(b -> b
+                        .sourceBucket(containerName)
+                        .sourceKey("range-source")
+                        .destinationBucket(containerName)
+                        .destinationKey("range-target")
+                        .uploadId(uploadId).partNumber(1)
+                        .copySourceRange(range)))
+                        .as(range)
+                        .satisfies(e -> assertRefused(e, 400,
+                                "InvalidArgument",
+                                "The x-amz-copy-source-range value must be" +
+                                " of the form bytes=first-last where first" +
+                                " and last are the zero-based offsets of" +
+                                " the first and last bytes to copy"));
+            }
+            client.uploadPartCopy(b -> b.sourceBucket(containerName)
+                    .sourceKey("range-source")
+                    .destinationBucket(containerName)
+                    .destinationKey("range-target")
+                    .uploadId(uploadId).partNumber(1)
+                    .copySourceRange("bytes=0-4"));
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key("range-target").uploadId(uploadId));
+        }
+    }
 }

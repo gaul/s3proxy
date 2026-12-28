@@ -479,6 +479,8 @@ public class S3ProxyHandler {
             AwsHttpHeaders.USER_AGENT
     );
     /** The values S3 takes for x-amz-tagging-directive on a copy. */
+    private static final Pattern COPY_SOURCE_RANGE = Pattern.compile(
+            "bytes=[0-9]+-[0-9]+");
     private static final Set<String> TAGGING_DIRECTIVES = Set.of(
             "COPY", "REPLACE");
     /** The values S3 takes for x-amz-object-annotation-directive. */
@@ -8635,8 +8637,10 @@ public class S3ProxyHandler {
         long expectedSize = -1;
         long rangeEnd = -1;
         if (range != null) {
-            if (!range.startsWith("bytes=") || range.indexOf(',') != -1 ||
-                range.indexOf('-') == -1) {
+            // Both offsets, in digits alone: bytes=5- and bytes=-5 copied
+            // an open-ended or a suffix range past every check of the
+            // part's size, where S3 refuses them, and a sign too.
+            if (!COPY_SOURCE_RANGE.matcher(range).matches()) {
                 throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "The x-amz-copy-source-range value must be of the form " +
                     "bytes=first-last where first and last are the " +
@@ -8645,28 +8649,22 @@ public class S3ProxyHandler {
             try {
                 String[] ranges = range.substring("bytes=".length())
                         .split("-", 2);
-                if (!ranges[0].isEmpty() && !ranges[1].isEmpty()) {
-                    long start = Long.parseLong(ranges[0]);
-                    long end = Long.parseLong(ranges[1]);
-                    if (end < start) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
-                    }
-                    // Compared before the one is added: the length of
-                    // bytes=0-9223372036854775807 does not fit a long, and
-                    // wrapped to a negative number that passed for small.
-                    if (end - start >= MAX_PART_SIZE) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
-                                "The specified copy source is larger than" +
-                                " the maximum allowable size for a copy" +
-                                " source: " + MAX_PART_SIZE);
-                    }
-                    expectedSize = end - start + 1;
-                    rangeEnd = end;
-                } else {
-                    // parse for validation only
-                    Long.parseLong(ranges[0].isEmpty() ?
-                            ranges[1] : ranges[0]);
+                long start = Long.parseLong(ranges[0]);
+                long end = Long.parseLong(ranges[1]);
+                if (end < start) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
                 }
+                // Compared before the one is added: the length of
+                // bytes=0-9223372036854775807 does not fit a long, and
+                // wrapped to a negative number that passed for small.
+                if (end - start >= MAX_PART_SIZE) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                            "The specified copy source is larger than" +
+                            " the maximum allowable size for a copy" +
+                            " source: " + MAX_PART_SIZE);
+                }
+                expectedSize = end - start + 1;
+                rangeEnd = end;
                 getRequest.range(range);
             } catch (NumberFormatException nfe) {
                 throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
