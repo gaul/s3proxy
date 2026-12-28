@@ -5545,9 +5545,26 @@ public class S3ProxyHandler {
      */
     @Nullable
     private static Boolean parseBucketKeyEnabled(HttpServletRequest request) {
-        String value = request.getHeader(
-                AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED);
-        return value == null ? null : Boolean.valueOf(value);
+        return parseBucketKeyEnabled(request.getHeader(
+                AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED));
+    }
+
+    /**
+     * True or false in any case, as S3 takes them.  Anything else was read
+     * as false, which is not what its sender meant and, unlike leaving the
+     * header out, overrides the bucket's own setting; S3 refuses it.
+     */
+    @Nullable
+    private static Boolean parseBucketKeyEnabled(@Nullable String value) {
+        if (value == null) {
+            return null;
+        } else if (value.equalsIgnoreCase("true")) {
+            return true;
+        } else if (value.equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                "Value should be either 'true' or 'false'");
     }
 
     /**
@@ -7368,8 +7385,8 @@ public class S3ProxyHandler {
             putRequest.serverSideEncryption(serverSideEncryption)
                     .ssekmsKeyId(ssekmsKeyId)
                     .ssekmsEncryptionContext(ssekmsContext)
-                    .bucketKeyEnabled(bucketKeyEnabled == null ? null :
-                            Boolean.valueOf(bucketKeyEnabled))
+                    .bucketKeyEnabled(
+                            parseBucketKeyEnabled(bucketKeyEnabled))
                     .sseCustomerAlgorithm(customerAlgorithm)
                     .sseCustomerKey(customerKey)
                     .sseCustomerKeyMD5(customerKeyMD5);

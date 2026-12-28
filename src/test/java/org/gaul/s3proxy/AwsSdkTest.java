@@ -7586,4 +7586,22 @@ public final class AwsSdkTest {
                 .isInstanceOfSatisfying(S3Exception.class, e ->
                         assertThat(e.statusCode()).isEqualTo(416));
     }
+
+    /**
+     * The bucket-key header is true or false, in any case.  Another value
+     * was read as false.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testBucketKeyEnabledIsABoolean() throws Exception {
+        for (String value : List.of("yes", "1")) {
+            assertThatThrownBy(() -> client.putObject(b -> b
+                    .bucket(containerName).key("bucket-key")
+                    .overrideConfiguration(o -> o.putHeader(
+                            "x-amz-server-side-encryption-bucket-key-enabled",
+                            value)), RequestBody.fromString("content")))
+                    .as(value)
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Value should be either 'true' or 'false'"));
+        }
+    }
 }
