@@ -304,9 +304,9 @@ public final class AwsS3SdkBlobStore implements BlobStore {
 
     @Override
     public ListObjectsV2Response list(ListObjectsV2Request request) {
-        if (request.maxKeys() != null && request.maxKeys() == 0) {
-            return SdkResponses.objectsPage(List.of(), List.of(), null);
-        }
+        // max-keys=0 included: answered here as an empty page, it said a
+        // bucket that does not exist, or that the caller may not list, was
+        // there and empty.
         try {
             return s3Client.listObjectsV2(request);
         } catch (S3Exception e) {
@@ -316,9 +316,6 @@ public final class AwsS3SdkBlobStore implements BlobStore {
 
     @Override
     public ListObjectsResponse listV1(ListObjectsRequest request) {
-        if (request.maxKeys() != null && request.maxKeys() == 0) {
-            return ListObjectsResponse.builder().isTruncated(false).build();
-        }
         try {
             return s3Client.listObjects(request);
         } catch (S3Exception e) {
