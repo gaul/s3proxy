@@ -89,6 +89,22 @@ public final class Nio2ReservedNameListingTest {
         assertThat(blobStore.listMultipartUpload(mpu)).hasSize(1);
     }
 
+    /**
+     * A filesystem that ignores case opens a reserved directory under any
+     * spelling of its name, so the prefix is recognized under any too.
+     * Where case matters these name nothing and the test passes regardless.
+     */
+    @Test
+    public void testPrefixInsideReservedDirectoryInAnotherCase() {
+        for (String prefix : List.of(".S3PROXY-MPUS/", ".S3proxy-mpus/",
+                ".S3PROXY-MPUS/" + mpu.id() + "-dir/",
+                ".MPUS-" + mpu.id() + "-dir/",
+                ".S3PROXY-TMP/", ".S3Proxy-Versions/", ".S3PROXY-SLASH/")) {
+            assertThat(keys(prefix, null)).as(prefix).isEmpty();
+            assertThat(keys(prefix, "/")).as(prefix).isEmpty();
+        }
+    }
+
     /** No key holds a dot segment, so no key begins with one. */
     @Test
     public void testPrefixWithDotSegmentListsNothing() {

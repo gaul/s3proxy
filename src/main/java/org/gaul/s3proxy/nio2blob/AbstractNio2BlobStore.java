@@ -572,8 +572,13 @@ public abstract class AbstractNio2BlobStore implements BlobStore {
         // already passed that name, so it is looked for here: a prefix of
         // ".mpus-<uploadId>-dir/" listed the parts of an upload to "dir/...".
         // The prefix "/" is the one way in, to the "/" key's backing store.
+        // The name is folded as a key's is before it is compared: where the
+        // filesystem ignores case, ".S3PROXY-MPUS/" opens the directory of
+        // the open uploads and listed their ids and keys.  No key lies
+        // under a name that folds to a reserved one, so nothing is lost.
         if (!slashPrefix && !dirPrefix.equals(containerPath) && isReservedName(
-                containerPath.relativize(dirPrefix).getName(0).toString(),
+                ReservedNames.fold(containerPath.relativize(dirPrefix)
+                        .getName(0).toString()),
                 filterMultipart)) {
             return;
         }
