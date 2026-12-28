@@ -28,6 +28,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.regex.Matcher;
@@ -37,6 +38,7 @@ import javax.net.ssl.SSLContext;
 
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
+import com.google.common.net.HostAndPort;
 
 import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
 import org.eclipse.jetty.ee10.servlet.ServletHolder;
@@ -677,8 +679,17 @@ public final class S3Proxy {
             return this;
         }
 
+        /**
+         * The host name under which buckets are subdomains.  It is kept
+         * without a port and in lower case, which is how the Host of a
+         * request is compared with it: given as localhost:8080, the form
+         * the property is documented with, it matched no request, since
+         * the port was taken from the request's side only.
+         */
         public Builder virtualHost(String virtualHost) {
-            this.virtualHost = requireNonNull(virtualHost);
+            this.virtualHost = HostAndPort.fromString(
+                    requireNonNull(virtualHost)).getHost()
+                    .toLowerCase(Locale.ROOT);
             return this;
         }
 

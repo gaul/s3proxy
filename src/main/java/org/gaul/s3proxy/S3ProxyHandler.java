@@ -855,7 +855,10 @@ public class S3ProxyHandler {
         logger.debug("request: {} {}", method, request.getRequestURI());
         String hostHeader = request.getHeader(HttpHeaders.HOST);
         if (hostHeader != null && virtualHost.isPresent()) {
-            hostHeader = HostAndPort.fromString(hostHeader).getHost();
+            // host names compare without regard to case, and the virtual
+            // host is kept in lower case
+            hostHeader = HostAndPort.fromString(hostHeader).getHost()
+                    .toLowerCase(Locale.ROOT);
             String virtualHostSuffix = "." + virtualHost.orElseThrow();
             if (!hostHeader.equals(virtualHost.orElseThrow())) {
                 if (hostHeader.endsWith(virtualHostSuffix)) {
@@ -863,8 +866,7 @@ public class S3ProxyHandler {
                             hostHeader.length() - virtualHostSuffix.length());
                     uri = "/" + bucket + uri;
                 } else {
-                    String bucket = hostHeader.toLowerCase();
-                    uri = "/" + bucket + uri;
+                    uri = "/" + hostHeader + uri;
                 }
             }
         }
