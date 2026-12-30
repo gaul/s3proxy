@@ -16,13 +16,16 @@
 
 package org.gaul.s3proxy.checksum;
 
+import static java.util.Objects.requireNonNull;
+
 import java.io.IOException;
 import java.io.InputStream;
+import java.security.MessageDigest;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
-import java.util.TreeSet;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -31,11 +34,12 @@ import org.gaul.s3proxy.CompleteMultipartUploadRequest;
 import org.gaul.s3proxy.S3ErrorCode;
 import org.gaul.s3proxy.S3ProxyException;
 import org.gaul.s3proxy.blobstore.BlobStore;
-import org.gaul.s3proxy.nio2blob.AbstractNio2BlobStore;
+import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.checksums.SdkChecksum;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 
@@ -46,16 +50,9 @@ import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
  * full-object checksum the finished object reports.
  */
 public final class MpuChecksums {
-    /** Values of x-amz-checksum-type and {@link #TYPE_METADATA_KEY}. */
+    /** Values of x-amz-checksum-type. */
     public static final String COMPOSITE = "COMPOSITE";
     public static final String FULL_OBJECT = "FULL_OBJECT";
-    /**
-     * User-metadata key remembering on the upload's stub whether a
-     * full-object checksum was asked for at initiation; never copied onto
-     * the completed object.
-     */
-    public static final String TYPE_METADATA_KEY =
-            FlexChecksum.METADATA_PREFIX + "type";
 
     private MpuChecksums() {
     }
@@ -108,6 +105,47 @@ public final class MpuChecksums {
     }
 
     /**
+     * The algorithm of the x-amz-checksum-* header a CompleteMultipartUpload
+     * carries, which states the finished object's checksum, or null when it
+     * carries none.  More than one is refused, as S3 does.
+     */
+    @Nullable
+    public static FlexChecksum headerAlgorithm(HttpServletRequest request) {
+        FlexChecksum found = null;
+        for (FlexChecksum checksum : FlexChecksum.values()) {
+            if (request.getHeader(checksum.header()) != null) {
+                if (found != null) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                            "Expecting a single x-amz-checksum- header." +
+                            " Multiple checksum Types are not allowed.");
+                }
+                found = checksum;
+            }
+        }
+        return found;
+    }
+
+    /**
+     * The algorithm a CompleteMultipartUpload is held to.  The header leads:
+     * it is the part of a presigned completion the signature covers, while
+     * the XML is whatever the holder of the URL sends, so the XML naming no
+     * checksum, or another algorithm's, must not let the header go unread.
+     * Parts that name another algorithm than the header are refused.
+     */
+    @Nullable
+    public static FlexChecksum algorithm(HttpServletRequest request,
+            CompleteMultipartUploadRequest cmu) {
+        FlexChecksum header = headerAlgorithm(request);
+        FlexChecksum parts = algorithm(cmu);
+        if (header != null && parts != null && header != parts) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                    "The " + header.header() + " header does not match" +
+                    " the " + parts.lower() + " checksums of the parts.");
+        }
+        return header != null ? header : parts;
+    }
+
+    /**
      * The single checksum algorithm the CompleteMultipartUpload request's
      * parts declare, null when no part carries a checksum, rejecting a mix
      * of algorithms.
@@ -135,31 +173,42 @@ public final class MpuChecksums {
 
     /**
      * Compute each referenced part's true checksum by re-reading the hidden
-     * part blobs that MULTIPART_REQUIRES_STUB backends store, so the result
-     * matches the uploaded content no matter what per-part values the
-     * completion request asserts (S3 ignores those beyond presence).  The
-     * length comes back too, since combining CRCs into a full-object
-     * checksum needs it.
+     * part blobs of a store that {@link BlobStore#readsMultipartParts}, so
+     * the result matches the uploaded content rather than the per-part
+     * values the completion request asserts.  S3 holds a part to the value
+     * asserted for it as it does to the ETag, so one that is not the part's
+     * own is 400 InvalidPart, unless the store keeps other bytes than the
+     * client sent.
+     * The length comes back too, since combining CRCs into a full-object
+     * checksum needs it.  The parts are read through the upload, as they
+     * were written, so that every middleware in between finds them where it
+     * put them; every referenced part has a digest in the result.
      */
     public static Map<Integer, PartChecksum> hashPartContents(
-            BlobStore blobStore, String containerName, String blobName,
-            String uploadId, FlexChecksum algorithm,
+            BlobStore blobStore, MultipartUpload mpu, FlexChecksum algorithm,
             CompleteMultipartUploadRequest cmu) throws IOException {
         var digests = new HashMap<Integer, PartChecksum>();
-        var partNumbers = new TreeSet<Integer>();
-        for (CompleteMultipartUploadRequest.Part part : cmu.parts()) {
-            partNumbers.add(part.partNumber());
+        // deduplicate by part number (last wins), as compute does
+        SortedMap<Integer, CompleteMultipartUploadRequest.Part> sorted =
+                new TreeMap<>();
+        for (CompleteMultipartUploadRequest.Part part :
+                requireNonNull(cmu.parts())) {
+            sorted.put(part.partNumber(), part);
         }
-        for (int partNumber : partNumbers) {
+        boolean asUploaded = blobStore.keepsMultipartPartContent();
+        for (var entry : sorted.entrySet()) {
+            int partNumber = entry.getKey();
+            String value = algorithm.value(entry.getValue());
+            byte[] asserted = value == null ? null :
+                    algorithm.decodeValue(value);
             ResponseInputStream<GetObjectResponse> blob;
             try {
-                blob = blobStore.getBlob(containerName,
-                        AbstractNio2BlobStore.multipartPartName(uploadId,
-                                blobName, partNumber));
+                blob = blobStore.getMultipartPart(mpu, partNumber);
             } catch (NoSuchKeyException nske) {
-                // a missing part is rejected elsewhere; fall back to the
-                // client-asserted value
-                continue;
+                // The part was listed a moment ago, so it has gone since.
+                // Its content is the only thing that vouches for the
+                // checksum; the value the request asserts is not.
+                throw new S3ProxyException(S3ErrorCode.INVALID_PART, nske);
             }
             SdkChecksum digest = algorithm.newChecksum();
             long length = 0;
@@ -174,30 +223,36 @@ public final class MpuChecksums {
                     length += count;
                 }
             }
-            digests.put(partNumber, new PartChecksum(
-                    digest.getChecksumBytes(), length));
+            byte[] actual = digest.getChecksumBytes();
+            if (asUploaded && asserted != null &&
+                    !MessageDigest.isEqual(asserted, actual)) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_PART);
+            }
+            digests.put(partNumber, new PartChecksum(actual, length));
         }
         return digests;
     }
 
     /**
      * Whether the upload asked for a checksum describing the whole object
-     * rather than the parts.  The stub records the choice made at initiation;
-     * backends without one have only the completion request to go on, where a
-     * value carrying no "-&lt;partCount&gt;" suffix is the weaker hint that a
-     * full object was meant -- weaker because a composite may be spelled
-     * without its suffix too, so a store that records the choice is believed
-     * ahead of it.
+     * rather than the parts.  A store that records the choice made at
+     * initiation answers {@code recorded}; backends without one have only the
+     * completion request to go on, where a value carrying no
+     * "-&lt;partCount&gt;" suffix is the weaker hint that a full object was
+     * meant -- weaker because a composite may be spelled without its suffix
+     * too, so a store that records the choice is believed ahead of it.
      */
-    public static boolean fullObjectUpload(
-            Map<String, String> recordedMetadata,
+    public static boolean fullObjectUpload(@Nullable ChecksumType recorded,
             HttpServletRequest request, FlexChecksum algorithm) {
         if (!algorithm.supportsFullObject()) {
             return false;
+        } else if (!algorithm.supportsComposite()) {
+            return true;
         }
-        String recorded = recordedMetadata.get(TYPE_METADATA_KEY);
-        if (recorded != null) {
-            return recorded.equals(FULL_OBJECT);
+        if (recorded == ChecksumType.FULL_OBJECT) {
+            return true;
+        } else if (recorded == ChecksumType.COMPOSITE) {
+            return false;
         }
         String type = request.getHeader(AwsHttpHeaders.CHECKSUM_TYPE);
         if (type != null) {
@@ -205,6 +260,34 @@ public final class MpuChecksums {
         }
         String provided = request.getHeader(algorithm.header());
         return provided != null && provided.indexOf('-') < 0;
+    }
+
+    /**
+     * Refuse a composite completion that leaves a part's checksum out, as
+     * {@link #compute} does, before anything reads the parts.
+     */
+    public static void requirePartChecksums(
+            CompleteMultipartUploadRequest cmu, FlexChecksum algorithm) {
+        SortedMap<Integer, CompleteMultipartUploadRequest.Part> sorted =
+                new TreeMap<>();
+        for (CompleteMultipartUploadRequest.Part part :
+                requireNonNull(cmu.parts())) {
+            sorted.put(part.partNumber(), part);
+        }
+        for (var entry : sorted.entrySet()) {
+            if (algorithm.value(entry.getValue()) == null) {
+                throw missingPartChecksum(algorithm, entry.getKey());
+            }
+        }
+    }
+
+    private static S3ProxyException missingPartChecksum(
+            FlexChecksum algorithm, int partNumber) {
+        return new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                "The upload was created using a " + algorithm.lower() +
+                " checksum. The complete request must include the" +
+                " checksum for each part. It was missing for part " +
+                partNumber + " in the request.");
     }
 
     /**
@@ -227,7 +310,8 @@ public final class MpuChecksums {
         // parts are folded together in canonical order.
         SortedMap<Integer, CompleteMultipartUploadRequest.Part> sorted =
                 new TreeMap<>();
-        for (CompleteMultipartUploadRequest.Part part : cmu.parts()) {
+        for (CompleteMultipartUploadRequest.Part part :
+                requireNonNull(cmu.parts())) {
             sorted.put(part.partNumber(), part);
         }
 
@@ -239,17 +323,21 @@ public final class MpuChecksums {
         byte[] combined = null;
         for (var entry : sorted.entrySet()) {
             String value = algorithm.value(entry.getValue());
-            if (value == null) {
-                throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
-                        "The upload was created using a " + algorithm.lower() +
-                        " checksum. The complete request must include the" +
-                        " checksum for each part. It was missing for part " +
-                        entry.getKey() + " in the request.");
-            }
             PartChecksum part = partChecksums != null ?
                     partChecksums.get(entry.getKey()) : null;
+            if (value == null && fullObject) {
+                // S3 asks no part checksums of a full-object upload.  The
+                // parts as stored still give the whole object's; a store
+                // that cannot show them gives none here, and is either
+                // judging the header itself or was refused it.
+                if (part == null) {
+                    return null;
+                }
+            } else if (value == null) {
+                throw missingPartChecksum(algorithm, entry.getKey());
+            }
             byte[] digest = part != null ? part.digest() :
-                    algorithm.decodeValue(value);
+                    algorithm.decodeValue(requireNonNull(value));
             if (!fullObject) {
                 composite.update(digest);
                 continue;
@@ -283,13 +371,49 @@ public final class MpuChecksums {
         // takes a composite with the "-<partCount>" suffix left off, which
         // is how minio-go spells it.
         String provided = request.getHeader(algorithm.header());
-        if (provided != null && !provided.equals(computed) &&
-                !(!fullObject && provided.equals(
-                        computed.substring(0, computed.lastIndexOf('-'))))) {
+        if (provided != null && !matches(provided, computed)) {
             throw new S3ProxyException(S3ErrorCode.BAD_DIGEST);
         }
 
         return new Result(algorithm, computed);
+    }
+
+    /**
+     * Whether the checksum a completion states for the object is the one
+     * computed for it.  S3 takes a composite with its "-&lt;partCount&gt;"
+     * suffix left off, which is how minio-go spells it.
+     */
+    public static boolean matches(String provided, String computed) {
+        int dash = computed.lastIndexOf('-');
+        return provided.equals(computed) ||
+                (dash >= 0 && provided.equals(computed.substring(0, dash)));
+    }
+
+    /**
+     * The checksum of an upload made from the CRCs its store recorded for
+     * the parts as they were uploaded, in part-number order: the CRC of the
+     * whole object folded from them, or the composite hashed from them with
+     * its "-&lt;partCount&gt;" suffix.  Only valid when the algorithm
+     * {@link FlexChecksum#supportsFullObject}.
+     */
+    public static String fromRecordedParts(FlexChecksum algorithm,
+            boolean fullObject, List<PartChecksum> parts) {
+        if (fullObject) {
+            byte[] combined = null;
+            for (PartChecksum part : parts) {
+                combined = combined == null ? part.digest() :
+                        algorithm.combine(combined, part.digest(),
+                                part.length());
+            }
+            return algorithm.encodeRaw(combined != null ? combined :
+                    algorithm.newChecksum().getChecksumBytes());
+        }
+        SdkChecksum composite = algorithm.newChecksum();
+        for (PartChecksum part : parts) {
+            composite.update(part.digest());
+        }
+        return algorithm.encodeRaw(composite.getChecksumBytes()) + "-" +
+                parts.size();
     }
 
     /** The computed checksum of a completed multipart object. */

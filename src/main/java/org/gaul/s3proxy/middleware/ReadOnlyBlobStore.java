@@ -23,6 +23,8 @@ import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -33,18 +35,44 @@ import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectLockConfigurationRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectLockConfigurationResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRetentionRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartResponse;
 
@@ -80,7 +108,8 @@ final class ReadOnlyBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
         throw new UnsupportedOperationException("read-only BlobStore");
     }
 
@@ -103,6 +132,72 @@ final class ReadOnlyBlobStore extends ForwardingBlobStore {
     @Override
     public PutBucketVersioningResponse putBucketVersioning(
             PutBucketVersioningRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutObjectLockConfigurationResponse putObjectLockConfiguration(
+            PutObjectLockConfigurationRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutObjectRetentionResponse putObjectRetention(
+            PutObjectRetentionRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutObjectLegalHoldResponse putObjectLegalHold(
+            PutObjectLegalHoldRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutBucketOwnershipControlsResponse putBucketOwnershipControls(
+            PutBucketOwnershipControlsRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public DeleteBucketOwnershipControlsResponse deleteBucketOwnershipControls(
+            DeleteBucketOwnershipControlsRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public PutPublicAccessBlockResponse putPublicAccessBlock(
+            PutPublicAccessBlockRequest request) {
+        throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    @Override
+    public DeletePublicAccessBlockResponse deletePublicAccessBlock(
+            DeletePublicAccessBlockRequest request) {
         throw new UnsupportedOperationException("read-only BlobStore");
     }
 
@@ -131,6 +226,12 @@ final class ReadOnlyBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public boolean recordChecksumMetadata(String container, String name,
+            String eTag, String metadataKey, String value) {
+        return false;
+    }
+
+    @Override
     public CopyObjectResponse copyBlob(CopyObjectRequest request) {
         throw new UnsupportedOperationException("read-only BlobStore");
     }
@@ -142,7 +243,8 @@ final class ReadOnlyBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         throw new UnsupportedOperationException("read-only BlobStore");
     }
 
@@ -156,5 +258,12 @@ final class ReadOnlyBlobStore extends ForwardingBlobStore {
     public UploadPartResponse uploadMultipartPart(MultipartUpload mpu,
             UploadPartRequest request, InputStream is) {
         throw new UnsupportedOperationException("read-only BlobStore");
+    }
+
+    /** Names are left alone here, so the page is the delegate's. */
+    @Override
+    public ListMultipartUploadsResponse listMultipartUploads(
+            ListMultipartUploadsRequest request) {
+        return delegate().listMultipartUploads(request);
     }
 }

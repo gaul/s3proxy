@@ -23,6 +23,8 @@ import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -31,6 +33,8 @@ import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -89,7 +93,8 @@ abstract class AbstractUnsupportedBlobStore implements BlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
         throw new UnsupportedOperationException();
     }
 
@@ -138,7 +143,8 @@ abstract class AbstractUnsupportedBlobStore implements BlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         throw new UnsupportedOperationException();
     }
 

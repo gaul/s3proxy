@@ -21,9 +21,8 @@ done
 # credentials do not appear in the java command line, which is readable via
 # ps or /proc by anything sharing the pid namespace.  System properties
 # override the file, so S3PROXY_JAVA_OPTS -D flags still win.
-umask 077
-PROPERTIES_FILE=/tmp/s3proxy.properties
-awk 'function esc(s) {
+properties_from_environment() {
+    awk 'function esc(s) {
     gsub(/\\/, "\\\\", s);
     gsub(/\n/, "\\n", s);
     return s
@@ -42,6 +41,7 @@ BEGIN {
     prop("s3proxy.endpoint", "S3PROXY_ENDPOINT")
     prop("s3proxy.secure-endpoint", "S3PROXY_SECURE_ENDPOINT")
     prop("s3proxy.virtual-host", "S3PROXY_VIRTUALHOST")
+    prop("s3proxy.allowed-hosts", "S3PROXY_ALLOWED_HOSTS")
     prop("s3proxy.keystore-path", "S3PROXY_KEYSTORE_PATH")
     prop("s3proxy.keystore-password", "S3PROXY_KEYSTORE_PASSWORD")
     prop("s3proxy.authorization", "S3PROXY_AUTHORIZATION")
@@ -67,7 +67,9 @@ BEGIN {
         "false")
     propdef("s3proxy.no-cache-blobstore", "S3PROXY_NO_CACHE_BLOBSTORE",
         "false")
+    prop("s3proxy.jetty.idle-timeout", "S3PROXY_JETTY_IDLE_TIMEOUT")
     prop("s3proxy.maximum-timeskew", "S3PROXY_MAXIMUM_TIMESKEW")
+    prop("s3proxy.access-log", "S3PROXY_ACCESS_LOG")
     prop("s3proxy.metrics.enabled", "S3PROXY_METRICS_ENABLED")
     prop("s3proxy.metrics.port", "S3PROXY_METRICS_PORT")
     prop("s3proxy.metrics.host", "S3PROXY_METRICS_HOST")
@@ -79,7 +81,20 @@ BEGIN {
     prop("jclouds.endpoint", "JCLOUDS_ENDPOINT")
     prop("jclouds.region", "JCLOUDS_REGION")
     prop("jclouds.filesystem.basedir", "JCLOUDS_FILESYSTEM_BASEDIR")
-}' > "$PROPERTIES_FILE"
+}'
+}
+
+# A properties file mounted at /etc/s3proxy/s3proxy.properties configures
+# the proxy by itself and the environment variables above are not read, so
+# every property is available and none has two sources.  Kubernetes can mount
+# a ConfigMap or Secret holding that key at /etc/s3proxy.
+if [ -f /etc/s3proxy/s3proxy.properties ]; then
+    PROPERTIES_FILE=/etc/s3proxy/s3proxy.properties
+else
+    umask 077
+    PROPERTIES_FILE=/tmp/s3proxy.properties
+    properties_from_environment > "$PROPERTIES_FILE"
+fi
 
 # Defaults precede S3PROXY_JAVA_OPTS so callers can override them: the last
 # occurrence of an -XX flag wins and an explicit -Xmx beats MaxRAMPercentage.

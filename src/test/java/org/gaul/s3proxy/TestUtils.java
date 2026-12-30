@@ -16,6 +16,7 @@
 
 package org.gaul.s3proxy;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -37,6 +38,11 @@ import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.ObjectOwnership;
+import software.amazon.awssdk.services.s3.model.OwnershipControls;
+import software.amazon.awssdk.services.s3.model.OwnershipControlsRule;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
 
 public final class TestUtils {
     private TestUtils() {
@@ -234,6 +240,19 @@ public final class TestUtils {
         }
     }
 
+    /**
+     * Whether the tests run against the filesystem store on Windows.  A
+     * file system there differs from the ones the other lanes use in what a
+     * test can ask of it: it has no POSIX permissions, which is where the
+     * store keeps an ACL, so every bucket and object reads back private;
+     * and it cannot spell a name holding any of \ : * ? " &lt; &gt; |, so
+     * the store refuses such a key.
+     */
+    public static boolean filesystemOnWindows() throws IOException {
+        return File.separatorChar == '\\' &&
+                testBlobStoreProvider().equals("filesystem");
+    }
+
     /** Returns the provider which the s3proxy.test.conf system property
      * configures, resolved to its current name. */
     public static String testBlobStoreProvider() throws IOException {
@@ -246,6 +265,34 @@ public final class TestUtils {
         }
         return BlobStores.resolveProviderAlias(
                 properties.getProperty(Constants.PROPERTY_PROVIDER, ""));
+    }
+
+    /**
+     * Lets a bucket take ACLs, public ones included, on a store that keeps
+     * the two settings S3 gates them behind.  S3 has created buckets with
+     * ACLs disabled and public access blocked since 2023, so a caller that
+     * sets an ACL first turns ACLs on and lifts the block, as this does.
+     * MiniStack follows S3 in the first; the stores S3Proxy implements
+     * itself take ACLs as they are and are left alone.
+     */
+    public static void allowAcls(BlobStore blobStore, String bucket) {
+        if (!blobStore.supportsBucketAccessControls()) {
+            return;
+        }
+        blobStore.putBucketOwnershipControls(
+                PutBucketOwnershipControlsRequest.builder()
+                        .bucket(bucket)
+                        .ownershipControls(OwnershipControls.builder()
+                                .rules(OwnershipControlsRule.builder()
+                                        .objectOwnership(
+                                                ObjectOwnership.OBJECT_WRITER)
+                                        .build())
+                                .build())
+                        .build());
+        blobStore.deletePublicAccessBlock(
+                DeletePublicAccessBlockRequest.builder()
+                        .bucket(bucket)
+                        .build());
     }
 
     /**

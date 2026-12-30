@@ -18,7 +18,11 @@ package org.gaul.s3proxy;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
@@ -50,6 +54,7 @@ public final class MultiDeletePartialFailureTest {
     /** Refuses one key the way a backend nobody anticipated might. */
     private static final class RefuseOneKey extends ForwardingBlobStore {
         private final String refusedKey;
+        private final List<DeleteObjectRequest> requests = new ArrayList<>();
 
         RefuseOneKey(BlobStore blobStore, String refusedKey) {
             super(blobStore);
@@ -62,17 +67,30 @@ public final class MultiDeletePartialFailureTest {
         }
 
         @Override
+        public boolean supportsObjectLock() {
+            return true;
+        }
+
+        @Override
         public DeleteObjectResponse removeBlob(DeleteObjectRequest request) {
+            requests.add(request);
             if (request.key().equals(refusedKey)) {
                 throw S3Exceptions.invalidArgument(
                         "Invalid version id specified");
+            } else if (request.key().equals("denied")) {
+                // as Azure, GCS and Swift report a permission failure
+                throw S3Exceptions.fromStatusCode(403);
+            } else if (request.key().equals("broken")) {
+                // as a filesystem store wraps an I/O error
+                throw new UncheckedIOException(
+                        new IOException("Input/output error"));
             }
             return delegate().removeBlob(request);
         }
     }
 
     private S3Proxy s3Proxy;
-    private BlobStore blobStore;
+    private RefuseOneKey blobStore;
     private S3Client client;
     private String containerName;
 
@@ -139,5 +157,93 @@ public final class MultiDeletePartialFailureTest {
         assertThat(error.key()).isEqualTo("refused");
         assertThat(error.code()).isEqualTo("InvalidArgument");
         assertThat(error.message()).isEqualTo("Invalid version id specified");
+    }
+
+    /**
+     * A condition has the keys deleted one by one, and the bypass the
+     * request asks for goes with each: dropped, it left every version under
+     * a GOVERNANCE retention refused.
+     */
+    @Test
+    public void testBypassGoesWithEachKeyOfAConditionalRequest() {
+        String eTag = client.putObject(
+                b -> b.bucket(containerName).key("first"),
+                RequestBody.fromString("content")).eTag();
+
+        for (Boolean bypass : new Boolean[] {true, null}) {
+            blobStore.requests.clear();
+            client.deleteObjects(b -> b.bucket(containerName)
+                    .bypassGovernanceRetention(bypass)
+                    .delete(d -> d.objects(
+                            ObjectIdentifier.builder().key("first")
+                                    .eTag(eTag).build(),
+                            ObjectIdentifier.builder().key("last").build())));
+
+            assertThat(blobStore.requests)
+                    .extracting(DeleteObjectRequest::key)
+                    .containsExactly("first", "last");
+            assertThat(blobStore.requests)
+                    .extracting(DeleteObjectRequest::bypassGovernanceRetention)
+                    .containsExactly(bypass, bypass);
+        }
+    }
+
+    /**
+     * A refusal a store names only by its status is named for its key by
+     * the code S3 gives that status, as the response would be for a single
+     * delete.  It was InternalError, which a client retries.
+     */
+    @Test
+    public void testStatusWithoutCodeIsNamedForItsKey() {
+        for (boolean conditional : new boolean[] {false, true}) {
+            String eTag = client.putObject(
+                    b -> b.bucket(containerName).key("denied"),
+                    RequestBody.fromString("content")).eTag();
+
+            var response = client.deleteObjects(b -> b.bucket(containerName)
+                    .delete(d -> d.objects(ObjectIdentifier.builder()
+                            .key("denied")
+                            .eTag(conditional ? eTag : null)
+                            .build())));
+
+            assertThat(response.errors()).as("conditional %s", conditional)
+                    .singleElement().satisfies(error -> {
+                        assertThat(error.key()).isEqualTo("denied");
+                        assertThat(error.code()).isEqualTo("AccessDenied");
+                    });
+        }
+    }
+
+    /**
+     * A failure that is not S3's is still only its key's: InternalError
+     * for that key, the others deleted.  Thrown, it failed the whole
+     * request with a 500 though the keys around it were deleted, both in
+     * the store's batch delete and in the key-by-key delete a condition
+     * asks for.
+     */
+    @Test
+    public void testOneBrokenKeyDoesNotFailTheRequest() {
+        for (boolean conditional : new boolean[] {false, true}) {
+            var identifiers = new ArrayList<ObjectIdentifier>();
+            for (String key : new String[] {"first", "broken", "last"}) {
+                String eTag = client.putObject(
+                        b -> b.bucket(containerName).key(key),
+                        RequestBody.fromString("content")).eTag();
+                identifiers.add(ObjectIdentifier.builder().key(key)
+                        .eTag(conditional ? eTag : null).build());
+            }
+
+            var response = client.deleteObjects(b -> b.bucket(containerName)
+                    .delete(d -> d.objects(identifiers)));
+
+            assertThat(response.deleted()).as("conditional %s", conditional)
+                    .extracting(d -> d.key())
+                    .containsExactlyInAnyOrder("first", "last");
+            assertThat(response.errors()).as("conditional %s", conditional)
+                    .singleElement().satisfies(error -> {
+                        assertThat(error.key()).isEqualTo("broken");
+                        assertThat(error.code()).isEqualTo("InternalError");
+                    });
+        }
     }
 }

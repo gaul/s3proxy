@@ -28,6 +28,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.HexFormat;
 import java.util.Random;
+import java.util.TreeMap;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -35,6 +36,7 @@ import javax.crypto.spec.SecretKeySpec;
 import com.google.common.hash.Hashing;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -161,6 +163,40 @@ public final class PresignedContentSha256Test {
                 "omits headers it declares as signed: x-amz-content-sha256");
     }
 
+    /**
+     * S3 takes a body in unsigned chunks only where the signature is in the
+     * headers.  Sent to a presigned URL it was stored with its framing.
+     */
+    @Test
+    public void testUnsignedChunksAreRefused() throws Exception {
+        assertUnsignedChunksRefused("5", 400, "InvalidRequest");
+    }
+
+    /** The length they decode to is asked for first. */
+    @Test
+    public void testUnsignedChunksWithoutDecodedLength() throws Exception {
+        assertUnsignedChunksRefused(null, 411, "MissingContentLength");
+    }
+
+    private void assertUnsignedChunksRefused(@Nullable String decodedLength,
+            int status, String code) throws Exception {
+        String token = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+        var builder = HttpRequest.newBuilder(presign(token,
+                /*parameterName=*/ null, /*parameterValue=*/ null, UNSIGNED,
+                "", "", decodedLength))
+                .header("x-amz-content-sha256", token)
+                .PUT(HttpRequest.BodyPublishers.ofString(
+                        "5\r\nhello\r\n0\r\n\r\n"));
+        if (decodedLength != null) {
+            builder.header("x-amz-decoded-content-length", decodedLength);
+        }
+        HttpResponse<String> response = httpClient.send(builder.build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(status);
+        assertThat(response.body()).contains("<Code>" + code + "</Code>");
+        assertThat(blobStore.blobExists(containerName, BLOB_NAME)).isFalse();
+    }
+
     /** A mismatch quotes what the proxy signed, as S3 does. */
     @Test
     public void testMismatchReportsCanonicalRequest() throws Exception {
@@ -197,6 +233,76 @@ public final class PresignedContentSha256Test {
         assertThat(response.body()).contains("XAmzContentSHA256Mismatch");
     }
 
+    /**
+     * A presigner that moves the x-amz-* headers into the query string
+     * leaves the hash there and signs host alone.  The signature covers the
+     * parameter, so the URL is pinned all the same.
+     */
+    @Test
+    public void testQueryPinnedContentSha256() throws Exception {
+        String hash = sha256(CONTENT);
+        HttpResponse<String> response = put(presignWithParameter(null,
+                "X-Amz-Content-Sha256", hash, UNSIGNED), null);
+        assertThat(response.statusCode()).isEqualTo(200);
+    }
+
+    /** A hash pinned in the query string that the body does not match. */
+    @Test
+    public void testQueryPinnedContentSha256Mismatch() throws Exception {
+        String hash = sha256("some other content");
+        HttpResponse<String> response = put(presignWithParameter(null,
+                "X-Amz-Content-Sha256", hash, UNSIGNED), null);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("XAmzContentSHA256Mismatch");
+        assertThat(blobStore.blobExists(containerName, BLOB_NAME)).isFalse();
+    }
+
+    /** Other signers write the hash they moved on the payload line too. */
+    @Test
+    public void testQueryPinnedContentSha256OnPayloadLine() throws Exception {
+        String hash = sha256(CONTENT);
+        HttpResponse<String> response = put(presignWithParameter(null,
+                "X-Amz-Content-Sha256", hash, hash), null);
+        assertThat(response.statusCode()).isEqualTo(200);
+
+        hash = sha256("some other content");
+        response = put(presignWithParameter(null,
+                "X-Amz-Content-Sha256", hash, hash), null);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("XAmzContentSHA256Mismatch");
+    }
+
+    /** The parameter keeps whatever case the header it stands for had. */
+    @Test
+    public void testQueryPinnedContentSha256LowerCase() throws Exception {
+        String hash = sha256("some other content");
+        HttpResponse<String> response = put(presignWithParameter(null,
+                "x-amz-content-sha256", hash, UNSIGNED), null);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("XAmzContentSHA256Mismatch");
+    }
+
+    /**
+     * A hash in the query string pins the body even beside a signed header
+     * that pins none.
+     */
+    @Test
+    public void testQueryPinnedBesideUnsignedPayloadHeader() throws Exception {
+        String hash = sha256("some other content");
+        HttpResponse<String> response = put(presignWithParameter(UNSIGNED,
+                "X-Amz-Content-Sha256", hash, UNSIGNED), UNSIGNED);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("XAmzContentSHA256Mismatch");
+    }
+
+    /** The token presigners usually move there pins nothing. */
+    @Test
+    public void testQueryUnsignedPayload() throws Exception {
+        HttpResponse<String> response = put(presignWithParameter(null,
+                "X-Amz-Content-Sha256", UNSIGNED, UNSIGNED), null);
+        assertThat(response.statusCode()).isEqualTo(200);
+    }
+
     private static String sha256(String s) {
         return Hashing.sha256().hashString(s, StandardCharsets.UTF_8)
                 .toString();
@@ -213,30 +319,90 @@ public final class PresignedContentSha256Test {
     }
 
     /**
+     * A parameter sent more than once is signed with every value, sorted.
+     * Only the first was canonicalized, so the request did not verify, and
+     * a value after the first could be changed without the signature
+     * noticing.
+     */
+    @Test
+    public void testRepeatedQueryParameterIsSigned() throws Exception {
+        // x-id, the operation name the AWS SDKs add, since a write refuses
+        // a parameter it does not take; it sorts after the X-Amz- ones.
+        HttpResponse<String> response = put(presign(null, UNSIGNED,
+                "&x-id=1&x-id=2", "&x-id=2&x-id=1"), null);
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+
+        response = put(presign(null, UNSIGNED, "&x-id=1&x-id=2",
+                "&x-id=1&x-id=3"), null);
+        assertThat(response.statusCode()).isEqualTo(403);
+    }
+
+    /**
      * Build a presigned PUT by hand so the test controls both the signed
      * header list and the payload line of the canonical request.
      */
     private URI presign(String headerValue, String payloadLine)
+            throws Exception {
+        return presign(headerValue, payloadLine, "", "");
+    }
+
+    /**
+     * Presigns a PUT, optionally with further query parameters.
+     *
+     * @param signedExtra further parameters as the canonical request has
+     *     them, sorted, each led by an ampersand
+     * @param sentExtra the same parameters as the URL carries them
+     */
+    private URI presign(String headerValue, String payloadLine,
+            String signedExtra, String sentExtra) throws Exception {
+        return presign(headerValue, /*parameterName=*/ null,
+                /*parameterValue=*/ null, payloadLine, signedExtra,
+                sentExtra, /*decodedLength=*/ null);
+    }
+
+    private URI presign(String headerValue, String parameterName,
+            String parameterValue, String payloadLine, String signedExtra,
+            String sentExtra, @Nullable String decodedLength)
             throws Exception {
         String timestamp = ISO8601.format(Instant.now());
         String date = timestamp.substring(0, 8);
         String scope = date + "/us-east-1/s3/aws4_request";
         String signedHeaders = headerValue != null ?
                 "host;x-amz-content-sha256" : "host";
-        String query = "X-Amz-Algorithm=AWS4-HMAC-SHA256" +
-                "&X-Amz-Credential=" +
-                urlEncode(identity + "/" + scope) +
-                "&X-Amz-Date=" + timestamp +
-                "&X-Amz-Expires=3600" +
-                "&X-Amz-SignedHeaders=" + urlEncode(signedHeaders);
+        if (decodedLength != null) {
+            signedHeaders += ";x-amz-decoded-content-length";
+        }
+        // Sorted by name, as the canonical query string has to be.
+        var parameters = new TreeMap<String, String>();
+        parameters.put("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+        parameters.put("X-Amz-Credential", identity + "/" + scope);
+        parameters.put("X-Amz-Date", timestamp);
+        parameters.put("X-Amz-Expires", "3600");
+        parameters.put("X-Amz-SignedHeaders", signedHeaders);
+        if (parameterName != null) {
+            parameters.put(parameterName, parameterValue);
+        }
+        var queryBuilder = new StringBuilder();
+        for (var entry : parameters.entrySet()) {
+            if (!queryBuilder.isEmpty()) {
+                queryBuilder.append('&');
+            }
+            queryBuilder.append(entry.getKey()).append('=')
+                    .append(urlEncode(entry.getValue()));
+        }
+        String query = queryBuilder.toString();
         String canonicalHeaders = "host:" + host + "\n";
         if (headerValue != null) {
             canonicalHeaders += "x-amz-content-sha256:" + headerValue + "\n";
         }
+        if (decodedLength != null) {
+            canonicalHeaders += "x-amz-decoded-content-length:" +
+                    decodedLength + "\n";
+        }
         String path = "/" + containerName + "/" + BLOB_NAME;
         String canonicalRequest = String.join("\n",
-                "PUT", path, query, canonicalHeaders, signedHeaders,
-                payloadLine);
+                "PUT", path, query + signedExtra, canonicalHeaders,
+                signedHeaders, payloadLine);
         String stringToSign = String.join("\n",
                 "AWS4-HMAC-SHA256", timestamp, scope,
                 sha256(canonicalRequest));
@@ -247,7 +413,17 @@ public final class PresignedContentSha256Test {
         key = hmac(key, "aws4_request");
         String signature = hex(hmac(key, stringToSign));
         return URI.create("http://" + host + path + "?" + query +
-                "&X-Amz-Signature=" + signature);
+                sentExtra + "&X-Amz-Signature=" + signature);
+    }
+
+    /**
+     * Presigns a PUT with the hash stated as a query parameter as well, under the
+     * name given, or not at all when that is null.
+     */
+    private URI presignWithParameter(String headerValue, String parameterName,
+            String parameterValue, String payloadLine) throws Exception {
+        return presign(headerValue, parameterName, parameterValue,
+                payloadLine, "", "", /*decodedLength=*/ null);
     }
 
     private static String urlEncode(String s) {

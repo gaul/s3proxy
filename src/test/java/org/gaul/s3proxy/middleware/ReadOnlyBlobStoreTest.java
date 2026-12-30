@@ -19,6 +19,7 @@ package org.gaul.s3proxy.middleware;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Random;
@@ -146,17 +147,34 @@ public final class ReadOnlyBlobStoreTest {
         var readOnlyOperations = Set.of(
                 "blobExists", "blobMetadata", "close", "delegate", "getBlob",
                 "getBlobAccess", "getBlobAcl", "getBucketEncryption",
+                "getBucketOwnershipControls", "getBucketTagging",
                 "getBucketVersioning", "getContainerAccess",
                 "getContainerAcl",
-                "getMinimumMultipartPartSize", "headBucket", "list",
+                "getMinimumMultipartPartSize", "getMultipartPart",
+                "getObjectLegalHold",
+                "checkDeleteConditions", "checkWriteConditions",
+                "getObjectLockConfiguration", "getObjectRetention",
+                "getObjectTagging", "getPublicAccessBlock",
+                "headBucket", "holdMultipartParts",
+                "judgesCompletionChecksum", "judgesCompletionParts",
+                "judgesPublicRead",
+                "keepsMultipartPartContent", "keepsVersions", "keyOrder",
+                "list",
                 "listMultipartUpload",
                 "listMultipartUploads", "listV1", "listVersions",
+                "multipartChecksumAlgorithm", "multipartChecksumType",
+                "readsMultipartParts",
+                "supportsBlobAccessControls", "supportsBucketAccessControls",
                 "supportsBucketEncryption", "supportsCopyMultipartPart",
-                "supportsServerSideEncryption", "supportsVersioning");
+                "supportsObjectLock",
+                "supportsServerSideEncryption", "supportsTagging",
+                "supportsVersioning");
 
         var missing = new ArrayList<String>();
         for (Method method : ForwardingBlobStore.class.getDeclaredMethods()) {
+            // a private helper forwards nothing
             if (method.isSynthetic() ||
+                    Modifier.isPrivate(method.getModifiers()) ||
                     readOnlyOperations.contains(method.getName())) {
                 continue;
             }

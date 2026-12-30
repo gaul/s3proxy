@@ -36,6 +36,8 @@ import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
@@ -44,8 +46,12 @@ import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -53,6 +59,8 @@ import software.amazon.awssdk.services.s3.model.HeadBucketResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -91,12 +99,12 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
     private LatencyBlobStore(BlobStore blobStore, Map<String, Long> latencies, Map<String, Long> speeds) {
         super(blobStore);
         this.latencies = requireNonNull(latencies);
-        for (String op : latencies.keySet()) {
-            checkArgument(latencies.get(op) >= 0, "Latency must be non negative for %s", op);
+        for (var entry : latencies.entrySet()) {
+            checkArgument(entry.getValue() >= 0, "Latency must be non negative for %s", entry.getKey());
         }
         this.speeds = requireNonNull(speeds);
-        for (String op : speeds.keySet()) {
-            checkArgument(speeds.get(op) > 0, "Speed must be positive for %s", op);
+        for (var entry : speeds.entrySet()) {
+            checkArgument(entry.getValue() > 0, "Speed must be positive for %s", entry.getKey());
         }
     }
 
@@ -107,8 +115,9 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
             if (!matcher.matches()) {
                 continue;
             }
-            String op = matcher.group("op");
-            long latency = Long.parseLong(properties.getProperty(key));
+            String op = requireNonNull(matcher.group("op"));
+            long latency = Long.parseLong(
+                    requireNonNull(properties.getProperty(key)));
             checkArgument(latency >= 0, "Latency must be non negative for %s", op);
             latencies.put(op, latency);
         }
@@ -122,8 +131,9 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
             if (!matcher.matches()) {
                 continue;
             }
-            String op = matcher.group("op");
-            long speed = Long.parseLong(properties.getProperty(key));
+            String op = requireNonNull(matcher.group("op"));
+            long speed = Long.parseLong(
+                    requireNonNull(properties.getProperty(key)));
             checkArgument(speed > 0, "Speed must be positive for %s", op);
             speeds.put(op, speed);
         }
@@ -183,9 +193,10 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
         simulateLatency(OP_DELETE_CONTAINER);
-        super.deleteBucket(container);
+        return super.deleteBucket(request);
     }
 
     @Override
@@ -227,6 +238,13 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
         return super.removeBlob(request);
     }
 
+    /** One round trip for the batch, as a backend's bulk delete takes. */
+    @Override
+    public DeleteObjectsResponse removeBlobs(DeleteObjectsRequest request) {
+        simulateLatency(OP_REMOVE_BLOB);
+        return delegate().removeBlobs(request);
+    }
+
     @Override
     public ObjectCannedACL getBlobAccess(String container, String name) {
         simulateLatency(OP_BLOB_ACCESS);
@@ -246,9 +264,10 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         simulateLatency(OP_MULTIPART_MESSAGE);
-        super.abortMultipartUpload(mpu);
+        return super.abortMultipartUpload(mpu, request);
     }
 
     @Override
@@ -277,6 +296,13 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public ListMultipartUploadsResponse listMultipartUploads(
+            ListMultipartUploadsRequest request) {
+        simulateLatency(OP_LIST_MULTIPART);
+        return delegate().listMultipartUploads(request);
+    }
+
+    @Override
     public long getMinimumMultipartPartSize() {
         simulateLatency(OP_MULTIPART_PARAM);
         return super.getMinimumMultipartPartSize();
@@ -301,5 +327,4 @@ public final class LatencyBlobStore extends ForwardingBlobStore {
             }
         }
     }
-
 }

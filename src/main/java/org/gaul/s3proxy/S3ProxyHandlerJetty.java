@@ -29,9 +29,11 @@ import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
+import org.eclipse.jetty.ee10.servlet.ServletContextRequest;
 import org.gaul.s3proxy.auth.AuthenticationType;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.sts.StsHandler;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,12 +57,13 @@ final class S3ProxyHandlerJetty extends HttpServlet {
             boolean ignoreUnknownHeaders,
             @Nullable CrossOriginResourceSharing corsRules,
             @Nullable String servicePath, int maximumTimeSkew,
-            @Nullable S3ProxyMetrics metrics) {
+            @Nullable S3ProxyMetrics metrics,
+            @Nullable StsHandler stsHandler) {
         handler = new S3ProxyHandler(blobStore, authenticationType, identity,
                 credential, virtualHost, maxSinglePartObjectSize,
                 v4MaxNonChunkedRequestSize, v4MaxChunkSize,
                 ignoreUnknownHeaders, corsRules,
-                servicePath, maximumTimeSkew);
+                servicePath, maximumTimeSkew, stsHandler);
         this.metrics = metrics;
     }
 
@@ -78,25 +81,41 @@ final class S3ProxyHandlerJetty extends HttpServlet {
         long startNanos = System.nanoTime();
         var ctx = new S3ProxyHandler.RequestContext();
 
-        try (InputStream is = request.getInputStream()) {
+        // Jetty looks up the charset a Content-Type names when it is asked
+        // for the request's parameters, and fails the request where Java
+        // has none by that name.  Here the type is only an object's metadata,
+        // to be stored whatever it says, so give Jetty its answer instead.
+        request.setCharacterEncoding("UTF-8");
 
-            handler.doHandle(request, request, response, is, ctx);
-        } catch (IllegalArgumentException iae) {
-            logger.debug("IllegalArgumentException:", iae);
-            response.sendError(HttpServletResponse.SC_BAD_REQUEST,
-                    iae.getMessage());
-            return;
-        } catch (IllegalStateException ise) {
-            // google-cloud-storage uses a different exception
-            String message = ise.getMessage();
-            if (message != null && message.startsWith("PreconditionFailed")) {
-                sendErrorResponse(request, response,
-                        S3ErrorCode.PRECONDITION_FAILED);
-                return;
+        // Opened only when an operation reads it, so that a request refused
+        // first is never sent a 100 Continue, and counted so that the drain
+        // after the response knows how much of the body is left; see
+        // RequestBodyInputStream.
+        var body = new RequestBodyInputStream(request);
+        request.setAttribute(S3ProxyHandler.REQUEST_BODY, body);
+        try (InputStream is = body) {
+
+            try {
+                handler.doHandle(request, request, response, is, ctx);
+            } finally {
+                // As soon as the body is no longer held, and before an
+                // error is written below, so that a client acting on that
+                // error is not refused for this request's share.
+                handler.releasePreAuthBody(request);
             }
-            logger.debug("IllegalStateException:", ise);
-            response.sendError(HttpServletResponse.SC_BAD_REQUEST,
-                    ise.getMessage());
+            handler.drainUnreadBodyAfterResponse(request, response);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            // Every refusal of what a request asked throws an S3 error of
+            // its own, and the parsers that throw these are caught where
+            // they are called.  One that arrives here is a fault on this
+            // side -- a precondition S3Proxy or a library broke, or data a
+            // backend returned malformed -- and not the client's.  These
+            // were answered 400, which blamed the client and kept the fault
+            // out of the log.
+            logger.warn("Unexpected {} answering {} {}",
+                    e.getClass().getSimpleName(), request.getMethod(),
+                    request.getRequestURI(), e);
+            sendErrorResponse(request, response, S3ErrorCode.INTERNAL_ERROR);
             return;
         } catch (IOException ioe) {
             var cause = Throwables.getCausalChain(ioe).stream()
@@ -142,6 +161,7 @@ final class S3ProxyHandlerJetty extends HttpServlet {
                 throw throwable;
             }
         } finally {
+            traceResponse(response);
             recordMetrics(request, response, ctx, startNanos);
         }
     }
@@ -156,6 +176,15 @@ final class S3ProxyHandlerJetty extends HttpServlet {
     private void handleAwsServiceException(HttpServletRequest request,
             HttpServletResponse response, AwsServiceException ase)
             throws IOException {
+        // A failure on this side or the backend's is the operator's to see:
+        // the client is told only that the request failed, and the detail,
+        // e.g. a credential supplier that lost its token, is in the
+        // exception.  501 says what is not supported, which is no fault.
+        if (ase.statusCode() >= 500 &&
+                ase.statusCode() != HttpServletResponse.SC_NOT_IMPLEMENTED) {
+            logger.warn("{} answering {} {}", ase.statusCode(),
+                    request.getMethod(), request.getRequestURI(), ase);
+        }
         // e.g. the ETag a 304 Not Modified echoes, or x-amz-delete-marker
         // and x-amz-version-id riding on a versioned backend's refusal to
         // read a delete marker
@@ -194,11 +223,10 @@ final class S3ProxyHandlerJetty extends HttpServlet {
             boolean notModified =
                     ("GET".equals(method) || "HEAD".equals(method)) &&
                     request.getHeader(HttpHeaders.IF_MATCH) == null &&
-                    request.getDateHeader(
-                            HttpHeaders.IF_UNMODIFIED_SINCE) == -1 &&
+                    !hasDateHeader(request,
+                            HttpHeaders.IF_UNMODIFIED_SINCE) &&
                     (request.getHeader(HttpHeaders.IF_NONE_MATCH) != null ||
-                     request.getDateHeader(
-                             HttpHeaders.IF_MODIFIED_SINCE) != -1);
+                     hasDateHeader(request, HttpHeaders.IF_MODIFIED_SINCE));
             if (notModified) {
                 response.setStatus(HttpServletResponse.SC_NOT_MODIFIED);
             } else {
@@ -206,22 +234,49 @@ final class S3ProxyHandlerJetty extends HttpServlet {
                         S3ErrorCode.PRECONDITION_FAILED);
             }
         }
-        case 416 -> sendErrorResponse(request, response,
-                S3ErrorCode.INVALID_RANGE);
-        case HttpServletResponse.SC_METHOD_NOT_ALLOWED ->
-            sendErrorResponse(request, response,
-                    S3ErrorCode.METHOD_NOT_ALLOWED);
-        // Swift returns 422 Unprocessable Entity
-        case HttpServletResponse.SC_BAD_REQUEST, 422 -> sendErrorResponse(
-                request, response, S3ErrorCode.BAD_DIGEST);
-        // Backends report authorization failures as 403; surface a proper
-        // AccessDenied error document rather than a bare 403 status.
-        case HttpServletResponse.SC_FORBIDDEN -> sendErrorResponse(
-                request, response, S3ErrorCode.ACCESS_DENIED);
         default -> {
-            logger.debug("AwsServiceException:", ase);
-            response.setStatus(status);
+            // The rest by the code S3 gives the status, as a DeleteObjects
+            // key's Error and a late completion name them: a bare 403 is
+            // AccessDenied, a bare 400 InvalidRequest -- not BadDigest,
+            // which told the client to retry, e.g. a key the store
+            // reserves, for good.  Answered with the status alone, an S3
+            // client reports an unknown error.
+            S3ErrorCode named = S3ErrorCode.fromErrorCode(
+                    S3Exceptions.errorCodeForStatus(status));
+            if (named != null) {
+                sendErrorResponse(request, response, named);
+            } else {
+                logger.debug("AwsServiceException:", ase);
+                response.setStatus(status);
+            }
         }
+        }
+    }
+
+    /** Whether the request carries the header as a date that parses. */
+    private static boolean hasDateHeader(HttpServletRequest request,
+            String headerName) {
+        try {
+            return request.getDateHeader(headerName) != -1;
+        } catch (IllegalArgumentException iae) {
+            // ignored when the request was served, so ignored here
+            return false;
+        }
+    }
+
+    /**
+     * Logs the status and headers of a response, as S3ProxyHandler logs the
+     * headers of the request it answers.  Issue #213.
+     */
+    private static void traceResponse(HttpServletResponse response) {
+        if (!logger.isTraceEnabled()) {
+            return;
+        }
+        logger.trace("response: {}", response.getStatus());
+        for (String headerName : response.getHeaderNames()) {
+            for (String value : response.getHeaders(headerName)) {
+                logger.trace("response header: {}: {}", headerName, value);
+            }
         }
     }
 
@@ -232,13 +287,23 @@ final class S3ProxyHandlerJetty extends HttpServlet {
             return;
         }
         long durationNanos = System.nanoTime() - startNanos;
+        // What crossed the connection, read from Jetty rather than counted
+        // here: the request body as it arrived, aws-chunked framing and all,
+        // and the response body as written, whether or not it has left the
+        // servlet's buffer yet.
+        var jettyRequest =
+                ServletContextRequest.getServletContextRequest(request);
+        long requestBytes = jettyRequest.getHttpInput().getContentReceived();
+        long responseBytes = jettyRequest.getHttpOutput().getWritten();
         metrics.recordRequest(
                 request.getMethod(),
                 request.getScheme(),
                 response.getStatus(),
                 ctx.getOperation(),
                 ctx.getBucket(),
-                durationNanos);
+                durationNanos,
+                requestBytes,
+                responseBytes);
     }
 
     public S3ProxyHandler getHandler() {

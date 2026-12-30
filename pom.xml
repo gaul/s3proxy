@@ -3,7 +3,7 @@
 
   <groupId>org.gaul</groupId>
   <artifactId>s3proxy</artifactId>
-  <version>4.2.0-SNAPSHOT</version>
+  <version>4.5.0-SNAPSHOT</version>
   <packaging>jar</packaging>
 
   <name>S3Proxy</name>
@@ -76,7 +76,7 @@
           <plugin>
             <groupId>org.codehaus.mojo</groupId>
             <artifactId>exec-maven-plugin</artifactId>
-            <version>3.6.4</version>
+            <version>3.8.0</version>
             <executions>
               <execution>
                 <id>jdeps-analysis</id>
@@ -122,7 +122,7 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-enforcer-plugin</artifactId>
-        <version>3.6.3</version>
+        <version>3.7.0</version>
         <executions>
           <execution>
             <id>enforce-maven</id>
@@ -132,7 +132,7 @@
             <configuration>
               <rules>
                 <requireMavenVersion>
-                  <version>3.6.3</version>
+                  <version>3.7.0</version>
                 </requireMavenVersion>
                 <requireJavaVersion>
                   <version>${java.version}</version>
@@ -161,7 +161,7 @@
       <plugin>
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>versions-maven-plugin</artifactId>
-        <version>2.22.0</version>
+        <version>2.26.0</version>
       </plugin>
       <plugin>
         <groupId>net.revelc.code</groupId>
@@ -209,7 +209,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
           <dependency>
             <groupId>com.puppycrawl.tools</groupId>
             <artifactId>checkstyle</artifactId>
-            <version>14.3.0</version>
+            <version>14.5.0</version>
           </dependency>
         </dependencies>
       </plugin>
@@ -249,12 +249,12 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
             <path>
               <groupId>com.google.errorprone</groupId>
               <artifactId>error_prone_core</artifactId>
-              <version>2.50.0</version>
+              <version>2.54.0</version>
             </path>
             <path>
               <groupId>com.uber.nullaway</groupId>
               <artifactId>nullaway</artifactId>
-              <version>0.14.2</version>
+              <version>0.14.4</version>
             </path>
           </annotationProcessorPaths>
         </configuration>
@@ -263,7 +263,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
             <id>default-compile</id>
             <configuration>
               <compilerArgs combine.children="append">
-                <arg>-Xplugin:ErrorProne ${errorprone.checks} -Xep:NullAway:ERROR -XepOpt:NullAway:AnnotatedPackages=org.gaul.s3proxy -XepOpt:NullAway:JSpecifyMode=true</arg>
+                <arg>-Xplugin:ErrorProne ${errorprone.checks} ${errorprone.nullchecks} -Xep:NullAway:ERROR -XepOpt:NullAway:OnlyNullMarked=true -XepOpt:NullAway:JSpecifyMode=true -XepOpt:NullAway:JSpecifyJDKModels=true -XepOpt:NullAway:CheckOptionalEmptiness=true -XepOpt:NullAway:ExhaustiveOverride=true -XepOpt:NullAway:HandleWildcardGenerics=true</arg>
               </compilerArgs>
             </configuration>
           </execution>
@@ -293,7 +293,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
       <plugin>
         <groupId>io.github.git-commit-id</groupId>
         <artifactId>git-commit-id-maven-plugin</artifactId>
-        <version>10.0.1</version>
+        <version>10.1.1</version>
         <executions>
           <execution>
             <goals>
@@ -410,7 +410,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-source-plugin</artifactId>
-        <version>3.4.0</version>
+        <version>3.5.0</version>
         <executions>
           <execution>
             <id>attach-sources</id>
@@ -439,7 +439,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
         <configuration>
           <argLine>-Xmx512m</argLine>
           <redirectTestOutputToFile>true</redirectTestOutputToFile>
-          <forkedProcessTimeoutInSeconds>300</forkedProcessTimeoutInSeconds>
+          <forkedProcessTimeoutInSeconds>${surefire.timeout}</forkedProcessTimeoutInSeconds>
           <runOrder>random</runOrder>
           <trimStackTrace>false</trimStackTrace>
           <properties>
@@ -448,22 +448,6 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
               <value>false</value>
             </property>
           </properties>
-        </configuration>
-      </plugin>
-      <plugin>
-        <groupId>com.github.spotbugs</groupId>
-        <artifactId>spotbugs-maven-plugin</artifactId>
-        <version>4.10.4.1</version>
-        <configuration>
-          <effort>Max</effort>
-          <omitVisitors>CrossSiteScripting,DefaultEncodingDetector,FindNullDeref</omitVisitors>
-          <plugins>
-            <plugin>
-              <groupId>jp.skypencil.findbugs.slf4j</groupId>
-              <artifactId>bug-pattern</artifactId>
-              <version>1.5.0</version>
-            </plugin>
-          </plugins>
         </configuration>
       </plugin>
       <plugin>
@@ -505,18 +489,22 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
 
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <java.version>17</java.version>
-    <aws-sdkv2.version>2.55.7</aws-sdkv2.version>
+    <java.version>21</java.version>
+    <!-- Seconds before a test JVM is killed.  A fuzzing run outlasts it,
+         so pass -Dsurefire.timeout=0 with JAZZER_FUZZ. -->
+    <surefire.timeout>300</surefire.timeout>
+    <aws-sdkv2.version>2.61.4</aws-sdkv2.version>
     <errorprone.checks>-Xep:JavaUtilDate:OFF -Xep:DefaultCharset:OFF -Xep:StringCaseLocaleUsage:OFF -Xep:ProtectedMembersInFinalClass:OFF -Xep:JavaTimeDefaultTimeZone:OFF</errorprone.checks>
+    <errorprone.nullchecks>-Xep:EqualsMissingNullable:ERROR -Xep:FieldMissingNullable:ERROR -Xep:JSpecifyUnrecognizedAnnotationLocation:ERROR -Xep:NullArgumentForNonNullParameter:ERROR -Xep:NullableOptional:ERROR -Xep:ParameterMissingNullable:ERROR -Xep:RedundantNullCheck:ERROR -Xep:RequireExplicitNullMarking:ERROR -Xep:ReturnMissingNullable:ERROR -Xep:VoidMissingNullable:ERROR</errorprone.nullchecks>
     <openstack4j.version>3.12</openstack4j.version>
-    <jetty.version>12.1.13</jetty.version>
+    <jetty.version>12.1.16</jetty.version>
     <modernizer.version>3.5.0</modernizer.version>
     <njord.version>0.7.5</njord.version>
-    <opentelemetry.version>1.66.0</opentelemetry.version>
-    <opentelemetry-semconv.version>1.44.0</opentelemetry-semconv.version>
+    <opentelemetry.version>1.69.1</opentelemetry.version>
+    <opentelemetry-semconv.version>1.45.0</opentelemetry-semconv.version>
     <slf4j.version>2.0.20</slf4j.version>
     <shade.prefix>${project.groupId}.shaded</shade.prefix>
-    <sshd.version>2.20.0</sshd.version>
+    <sshd.version>2.21.0</sshd.version>
     <surefire.version>3.5.6</surefire.version>
   </properties>
 
@@ -525,7 +513,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
       <dependency>
         <groupId>tools.jackson</groupId>
         <artifactId>jackson-bom</artifactId>
-        <version>3.2.3</version>
+        <version>3.3.1</version>
         <type>pom</type>
         <scope>import</scope>
       </dependency>
@@ -566,12 +554,12 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>io.opentelemetry</groupId>
       <artifactId>opentelemetry-exporter-prometheus</artifactId>
-      <version>1.66.0-alpha</version>
+      <version>1.69.1-alpha</version>
     </dependency>
     <dependency>
       <groupId>io.prometheus</groupId>
       <artifactId>prometheus-metrics-exposition-textformats</artifactId>
-      <version>1.9.0</version>
+      <version>1.10.0</version>
     </dependency>
     <dependency>
       <groupId>io.opentelemetry.semconv</groupId>
@@ -586,13 +574,13 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>ch.qos.logback</groupId>
       <artifactId>logback-classic</artifactId>
-      <version>1.6.4</version>
+      <version>1.6.10</version>
       <scope>runtime</scope>
     </dependency>
     <dependency>
       <groupId>com.google.cloud</groupId>
       <artifactId>google-cloud-storage</artifactId>
-      <version>2.74.0</version>
+      <version>2.82.0</version>
       <!-- GCloudBlobStore uses the HTTP transport, so the gRPC transport
            and the client-side-metrics stack it exports through are dead
            weight: some 30 MB of grpc (including grpc-xds and
@@ -647,7 +635,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>io.grpc</groupId>
       <artifactId>grpc-context</artifactId>
-      <version>1.84.0</version>
+      <version>1.86.0</version>
       <scope>runtime</scope>
     </dependency>
     <!-- Each Azure artifact swaps the default Netty HTTP transport for the
@@ -656,7 +644,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>com.azure</groupId>
       <artifactId>azure-storage-blob</artifactId>
-      <version>12.35.1</version>
+      <version>12.37.3</version>
       <exclusions>
         <exclusion>
           <groupId>com.azure</groupId>
@@ -670,7 +658,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>com.azure</groupId>
       <artifactId>azure-storage-blob-batch</artifactId>
-      <version>12.31.2</version>
+      <version>12.33.3</version>
       <exclusions>
         <exclusion>
           <groupId>com.azure</groupId>
@@ -681,7 +669,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>com.azure</groupId>
       <artifactId>azure-identity</artifactId>
-      <version>1.18.6</version>
+      <version>1.19.1</version>
       <exclusions>
         <exclusion>
           <groupId>com.azure</groupId>
@@ -692,7 +680,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>com.azure</groupId>
       <artifactId>azure-core-http-jdk-httpclient</artifactId>
-      <version>1.1.7</version>
+      <version>1.4.0</version>
       <scope>runtime</scope>
     </dependency>
     <dependency>
@@ -712,7 +700,7 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
     <dependency>
       <groupId>com.google.guava</groupId>
       <artifactId>guava</artifactId>
-      <version>33.7.1-jre</version>
+      <version>33.8.0-jre</version>
     </dependency>
     <dependency>
       <groupId>com.google.jimfs</groupId>
@@ -738,14 +726,14 @@ checkstyle.header.file.jclouds=src/main/config/copyright_header_jclouds.txt</pro
       <scope>test</scope>
     </dependency>
     <dependency>
-      <groupId>tools.jackson.dataformat</groupId>
-      <artifactId>jackson-dataformat-xml</artifactId>
+      <groupId>com.code-intelligence</groupId>
+      <artifactId>jazzer-junit</artifactId>
+      <version>0.30.0</version>
+      <scope>test</scope>
     </dependency>
     <dependency>
-      <groupId>com.github.spotbugs</groupId>
-      <artifactId>spotbugs-annotations</artifactId>
-      <version>4.10.4</version>
-      <scope>provided</scope>
+      <groupId>tools.jackson.dataformat</groupId>
+      <artifactId>jackson-dataformat-xml</artifactId>
     </dependency>
     <dependency>
       <groupId>org.jspecify</groupId>

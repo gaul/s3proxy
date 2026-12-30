@@ -21,6 +21,7 @@ package org.gaul.s3proxy;
 // implements SigV2, but only its header parsing is covered, by
 // S3AuthorizationHeaderTest; nothing signs a SigV2 request end to end.
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.InputStream;
@@ -42,6 +43,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
@@ -58,8 +60,11 @@ import com.google.common.hash.Hashing;
 import com.google.common.io.ByteSource;
 
 import org.assertj.core.api.Fail;
+import org.assertj.core.api.ThrowableAssert;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Constants;
+import org.gaul.s3proxy.checksum.FlexChecksum;
+import org.gaul.s3proxy.middleware.EncryptedBlobStore;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -81,6 +86,7 @@ import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.model.AccessControlPolicy;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
@@ -94,6 +100,7 @@ import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
+import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAttributesResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -103,6 +110,7 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectAttributes;
@@ -110,12 +118,17 @@ import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.ObjectLockEnabled;
 import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
+import software.amazon.awssdk.services.s3.model.ObjectLockMode;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
+import software.amazon.awssdk.services.s3.model.ObjectOwnership;
+import software.amazon.awssdk.services.s3.model.OwnershipControlsRule;
+import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.StorageClass;
+import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.Tagging;
 import software.amazon.awssdk.services.s3.model.Type;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
@@ -134,15 +147,6 @@ public final class AwsSdkTest {
 
     private static final ByteSource BYTE_SOURCE = ByteSource.wrap(new byte[1]);
     private static final long MINIMUM_MULTIPART_SIZE = 5 * 1024 * 1024;
-    /**
-     * LocalStack's port, and the only thing that tells it apart from the
-     * other emulators reached through the aws-s3 provider.  Several
-     * conditional operations below are answered by S3 and refused by
-     * LocalStack, so an emulator that answers them is given a port of its
-     * own -- MiniStack's lane publishes 4567 -- and this stays a test for
-     * LocalStack rather than a test for whoever holds 4566.
-     */
-    private static final int LOCALSTACK_PORT = 4566;
     private static final String ALL_USERS_GROUP =
             "http://acs.amazonaws.com/groups/global/AllUsers";
 
@@ -150,8 +154,8 @@ public final class AwsSdkTest {
     private URI s3EndpointUri;
     private S3Proxy s3Proxy;
     private BlobStore blobStore;
-    private URI blobStoreEndpoint;
     private String blobStoreType;
+    private String blobStoreEndpoint;
     private String containerName;
     private AwsBasicCredentials awsCreds;
     private S3Client client;
@@ -173,10 +177,10 @@ public final class AwsSdkTest {
         containerName = createRandomContainerName();
         info.getBlobStore().createContainer(containerName);
 
-        blobStoreEndpoint = URI.create(info.getProperties().getProperty(
-                Constants.PROPERTY_ENDPOINT, "http://stub"));
         blobStoreType = info.getProperties().getProperty(
                 Constants.PROPERTY_PROVIDER, "");
+        blobStoreEndpoint = info.getProperties().getProperty(
+                Constants.PROPERTY_ENDPOINT, "");
     }
 
     @AfterEach
@@ -228,6 +232,17 @@ public final class AwsSdkTest {
         client.putObject(b -> b.bucket(bucket).key(key),
                 RequestBody.fromInputStream(source.openStream(),
                         source.size()));
+    }
+
+    /**
+     * Whether the store versions every bucket from the start: an azureblob
+     * store with versioning on reports every container Enabled, since Azure
+     * versions the whole account and the data plane cannot turn that off
+     * for one container, so no bucket there is ever unversioned.
+     */
+    private boolean versionsEveryBucket() {
+        return blobStoreType.equals("azureblob") &&
+                blobStore.supportsVersioning();
     }
 
     @Test
@@ -457,15 +472,8 @@ public final class AwsSdkTest {
     @Test
     public void testPutObjectWithInvalidChecksumHeader() throws Exception {
         // A precomputed-checksum mismatch is detected mid-stream while the
-        // body is forwarded to the backend, so it surfaces as a clean
-        // BadDigest only on backends whose putBlob reads the payload once and
-        // propagates the error.  Skip the one that cannot:
-        // google-cloud-storage's Storage.createFrom() finalizes the
-        // resumable upload on close, leaving a 0-byte object that is
-        // indistinguishable on the wire from a legitimate empty-object PUT,
-        // so the rejected key still exists afterwards.
-        assumeTrue(!blobStoreType.equals("google-cloud-storage"));
-
+        // body is forwarded to the backend, so every store must keep nothing
+        // of a body whose read fails.
         var key = "testPutObjectInvalidChecksumHeader";
         var content = TestUtils.randomByteSource().slice(0, 1024).read();
         var crc32 = new CRC32();
@@ -516,6 +524,75 @@ public final class AwsSdkTest {
         }
         // the reserved persistence key must not leak as user metadata
         assertThat(headResponse.metadata()).isEmpty();
+    }
+
+    /**
+     * SHA-512 and MD5 are flexible checksums like the others: verified on
+     * the write, echoed by it, and kept for a read that asks.  Verified
+     * against AWS, which also refuses a value that does not describe the
+     * body with BadDigest.
+     */
+    @Test
+    public void testPutObjectChecksumSha512AndMd5() throws Exception {
+        var key = "testPutObjectChecksumSha512AndMd5";
+        var content = TestUtils.randomByteSource().slice(0, 1024).read();
+        var sha512 = Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-512").digest(content));
+        var md5 = Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("MD5").digest(content));
+
+        PutObjectResponse putResponse;
+        try {
+            putResponse = client.putObject(
+                    b -> b.bucket(containerName).key(key)
+                            .checksumSHA512(sha512),
+                    RequestBody.fromBytes(content));
+        } catch (S3Exception e) {
+            // An emulator behind aws-s3 that predates these algorithms
+            // refuses the header, and has nothing to get wrong here.
+            assumeTrue(e.statusCode() != 501);
+            throw e;
+        }
+        assertThat(putResponse.checksumSHA512()).isEqualTo(sha512);
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key));
+        assertThat(headResponse.checksumSHA512()).isNull();
+        headResponse = client.headObject(b -> b.bucket(containerName).key(key)
+                .checksumMode(ChecksumMode.ENABLED));
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            assertThat(headResponse.checksumSHA512()).isEqualTo(sha512);
+        }
+
+        putResponse = client.putObject(
+                b -> b.bucket(containerName).key(key).checksumMD5(md5),
+                RequestBody.fromBytes(content));
+        assertThat(putResponse.checksumMD5()).isEqualTo(md5);
+        headResponse = client.headObject(b -> b.bucket(containerName).key(key)
+                .checksumMode(ChecksumMode.ENABLED));
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            assertThat(headResponse.checksumMD5()).isEqualTo(md5);
+            // the earlier algorithm went with the object it described
+            assertThat(headResponse.checksumSHA512()).isNull();
+        }
+
+        // a digest of the right length that does not describe the body
+        var wrongSha512 = Base64.getEncoder().encodeToString(new byte[64]);
+        var wrongMd5 = Base64.getEncoder().encodeToString(new byte[16]);
+        assertThatThrownBy(() -> client.putObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumSHA512(wrongSha512),
+                RequestBody.fromBytes(content)))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(((S3Exception) thrown)
+                        .awsErrorDetails().errorCode())
+                        .isEqualTo("BadDigest"));
+        assertThatThrownBy(() -> client.putObject(
+                b -> b.bucket(containerName).key(key).checksumMD5(wrongMd5),
+                RequestBody.fromBytes(content)))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(((S3Exception) thrown)
+                        .awsErrorDetails().errorCode())
+                        .isEqualTo("BadDigest"));
     }
 
     @Test
@@ -648,9 +725,9 @@ public final class AwsSdkTest {
         assertThat(completeResponse.checksumSHA256()).isEqualTo(
                 compositeChecksum);
 
-        // only MULTIPART_REQUIRES_STUB backends persist the composite for
-        // later HeadObject requests
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType) &&
+        // only the stores that read their parts back persist the composite
+        // for later HeadObject requests
+        if (blobStore.readsMultipartParts() &&
                 !Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
             HeadObjectResponse headResponse = client.headObject(
                     b -> b.bucket(containerName).key(key)
@@ -665,7 +742,7 @@ public final class AwsSdkTest {
         // A full-object checksum describes the assembled object, so it is
         // the CRC the same bytes would have hashed to in one PutObject --
         // and unlike a composite it carries no "-<partCount>" suffix.
-        assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType));
+        assumeTrue(blobStore.readsMultipartParts());
         // the full-object marker rides on the stub, whose metadata must
         // survive until completion
         assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
@@ -738,6 +815,143 @@ public final class AwsSdkTest {
                 wholeChecksum);
     }
 
+    /**
+     * The x-amz-checksum-* header of a completion states the finished
+     * object's checksum.  Where S3Proxy can hold the object to it -- the
+     * stores whose parts it reads back, and aws-s3, which judges it itself --
+     * the truth completes and anything else is refused.  A store that keeps
+     * no part checksums and cannot show S3Proxy its parts would only compare
+     * it with the request's own XML, so it refuses the header instead.
+     */
+    @Test
+    public void testMultipartUploadObjectChecksumHeader() throws Exception {
+        var key = "testMultipartUploadObjectChecksumHeader";
+        var content = "multipart object checksum header"
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] partDigest = Hashing.sha256().hashBytes(content).asBytes();
+        String partChecksum = Base64.getEncoder().encodeToString(partDigest);
+        String objectChecksum = Base64.getEncoder().encodeToString(
+                Hashing.sha256().hashBytes(partDigest).asBytes()) + "-1";
+        String otherChecksum = Base64.getEncoder().encodeToString(
+                Hashing.sha256().hashBytes(new byte[32]).asBytes()) + "-1";
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.SHA256)).uploadId();
+        UploadPartResponse part = client.uploadPart(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId)
+                .partNumber(1).checksumSHA256(partChecksum),
+                RequestBody.fromBytes(content));
+        var parts = CompletedMultipartUpload.builder()
+                .parts(CompletedPart.builder().partNumber(1)
+                        .eTag(part.eTag()).checksumSHA256(partChecksum)
+                        .build())
+                .build();
+
+        boolean verifies = blobStore.readsMultipartParts() ||
+                blobStoreType.equals("aws-s3");
+        if (!verifies) {
+            try {
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .checksumSHA256(objectChecksum)
+                        .multipartUpload(parts));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(501);
+                assertThat(e.awsErrorDetails().errorCode())
+                        .isEqualTo("NotImplemented");
+            }
+            // without the header the upload completes as before
+            client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .multipartUpload(parts));
+            return;
+        }
+
+        try {
+            client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .checksumSHA256(otherChecksum)
+                    .multipartUpload(parts));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+        }
+
+        CompleteMultipartUploadResponse response =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .checksumSHA256(objectChecksum)
+                        .multipartUpload(parts));
+        assertThat(response.checksumSHA256()).isEqualTo(objectChecksum);
+    }
+
+    @Test
+    public void testMultipartUploadFullObjectChecksumWithoutPartChecksums()
+            throws Exception {
+        // S3 does not ask a full-object completion for the parts' checksums,
+        // so the value asserted for the object has to be held against the
+        // parts' content when the request names none -- not go uncompared.
+        assumeTrue(blobStore.readsMultipartParts());
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        var key = "testMultipartUploadFullObjectChecksumWithoutPartChecksums";
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+        var wholeChecksum = crc32cWireForm(whole);
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.CRC32_C)
+                .checksumType(ChecksumType.FULL_OBJECT)).uploadId();
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2),
+                RequestBody.fromBytes(part2));
+        var parts = CompletedMultipartUpload.builder()
+                .parts(
+                        CompletedPart.builder().partNumber(1)
+                                .eTag(partResponse1.eTag()).build(),
+                        CompletedPart.builder().partNumber(2)
+                                .eTag(partResponse2.eTag()).build())
+                .build();
+
+        try {
+            client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .checksumType(ChecksumType.FULL_OBJECT)
+                    .checksumCRC32C(crc32cWireForm(part1))
+                    .multipartUpload(parts));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "BadDigest");
+        }
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .checksumType(ChecksumType.FULL_OBJECT)
+                        .checksumCRC32C(wholeChecksum)
+                        .multipartUpload(parts));
+        assertThat(completeResponse.checksumCRC32C()).isEqualTo(wholeChecksum);
+
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumMode(ChecksumMode.ENABLED));
+        assertThat(headResponse.checksumCRC32C()).isEqualTo(wholeChecksum);
+    }
+
     private static String crc32cWireForm(byte[] content) {
         return Base64.getEncoder().encodeToString(ByteBuffer.allocate(
                 Integer.BYTES).putInt(
@@ -760,8 +974,362 @@ public final class AwsSdkTest {
         }
     }
 
+    /**
+     * CRC64NVME has no composite form: S3 defaults its uploads to
+     * FULL_OBJECT and refuses COMPOSITE, and a completion that names no
+     * object checksum still answers the checksum of the whole object.
+     */
+    @Test
+    public void testMultipartUploadCrc64NvmeIsFullObject() throws Exception {
+        var key = "testMultipartUploadCrc64NvmeIsFullObject";
+        try {
+            client.createMultipartUpload(b -> b.bucket(containerName)
+                    .key(key)
+                    .checksumAlgorithm(ChecksumAlgorithm.CRC64_NVME)
+                    .checksumType(ChecksumType.COMPOSITE));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "InvalidRequest");
+        }
+
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+        var part1Checksum = crc64NvmeWireForm(part1);
+        var part2Checksum = crc64NvmeWireForm(part2);
+        var wholeChecksum = crc64NvmeWireForm(whole);
+
+        CreateMultipartUploadResponse createResponse =
+                client.createMultipartUpload(b -> b.bucket(containerName)
+                        .key(key)
+                        .checksumAlgorithm(ChecksumAlgorithm.CRC64_NVME));
+        assertThat(createResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        String uploadId = createResponse.uploadId();
+
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1).checksumCRC64NVME(part1Checksum),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2).checksumCRC64NVME(part2Checksum),
+                RequestBody.fromBytes(part2));
+
+        // S3 lists the upload's algorithm and type, and each part's checksum
+        if (listsPartChecksums()) {
+            ListPartsResponse listParts = client.listParts(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId));
+            assertThat(listParts.checksumAlgorithm()).isEqualTo(
+                    ChecksumAlgorithm.CRC64_NVME);
+            assertThat(listParts.checksumType()).isEqualTo(
+                    ChecksumType.FULL_OBJECT);
+            assertThat(listParts.parts()).extracting(
+                    Part::checksumCRC64NVME).containsExactly(
+                            part1Checksum, part2Checksum);
+        }
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .multipartUpload(CompletedMultipartUpload.builder()
+                                .parts(
+                                        CompletedPart.builder().partNumber(1)
+                                                .eTag(partResponse1.eTag())
+                                                .checksumCRC64NVME(
+                                                        part1Checksum)
+                                                .build(),
+                                        CompletedPart.builder().partNumber(2)
+                                                .eTag(partResponse2.eTag())
+                                                .checksumCRC64NVME(
+                                                        part2Checksum)
+                                                .build())
+                                .build()));
+        assertThat(completeResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(completeResponse.checksumCRC64NVME()).isEqualTo(
+                wholeChecksum);
+
+        // kept by the stores whose parts S3Proxy reads back, and by those
+        // that make it from the part checksums they recorded
+        if ((blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum()) &&
+                !Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            HeadObjectResponse headResponse = client.headObject(
+                    b -> b.bucket(containerName).key(key)
+                            .checksumMode(ChecksumMode.ENABLED));
+            assertThat(headResponse.checksumType()).isEqualTo(
+                    ChecksumType.FULL_OBJECT);
+            assertThat(headResponse.checksumCRC64NVME()).isEqualTo(
+                    wholeChecksum);
+        }
+    }
+
+    /**
+     * The completion aws s3 cp makes: each part sent its CRC64NVME as a
+     * header, and the completion names none of them, only, when asked to,
+     * the checksum of the whole object, which is held to the parts.
+     */
+    @Test
+    public void testMultipartUploadCrc64NvmeObjectChecksumOnly()
+            throws Exception {
+        assumeTrue(blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum());
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        var key = "testMultipartUploadCrc64NvmeObjectChecksumOnly";
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+        var wholeChecksum = crc64NvmeWireForm(whole);
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.CRC64_NVME)).uploadId();
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part1)),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part2)),
+                RequestBody.fromBytes(part2));
+        var parts = CompletedMultipartUpload.builder()
+                .parts(
+                        CompletedPart.builder().partNumber(1)
+                                .eTag(partResponse1.eTag()).build(),
+                        CompletedPart.builder().partNumber(2)
+                                .eTag(partResponse2.eTag()).build())
+                .build();
+
+        try {
+            client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .checksumType(ChecksumType.FULL_OBJECT)
+                    .checksumCRC64NVME(crc64NvmeWireForm(part1))
+                    .multipartUpload(parts));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "BadDigest");
+        }
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .checksumType(ChecksumType.FULL_OBJECT)
+                        .checksumCRC64NVME(wholeChecksum)
+                        .multipartUpload(parts));
+        assertThat(completeResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(completeResponse.checksumCRC64NVME()).isEqualTo(
+                wholeChecksum);
+
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumMode(ChecksumMode.ENABLED));
+        assertThat(headResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(headResponse.checksumCRC64NVME()).isEqualTo(wholeChecksum);
+    }
+
+    /**
+     * Nor need the completion state that one: S3 computes a full-object
+     * checksum by the algorithm the upload was created with, as measured,
+     * and aws s3 cp completes this way unless told otherwise.
+     */
+    @Test
+    public void testMultipartUploadChecksumNotNamedAtCompletion()
+            throws Exception {
+        assumeTrue(blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum());
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+
+        var key = "testMultipartUploadChecksumNotNamedAtCompletion";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.CRC64_NVME)).uploadId();
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part1)),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2)
+                        .checksumCRC64NVME(crc64NvmeWireForm(part2)),
+                RequestBody.fromBytes(part2));
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .multipartUpload(m -> m.parts(
+                                CompletedPart.builder().partNumber(1)
+                                        .eTag(partResponse1.eTag()).build(),
+                                CompletedPart.builder().partNumber(2)
+                                        .eTag(partResponse2.eTag())
+                                        .build())));
+        assertThat(completeResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(completeResponse.checksumCRC64NVME()).isEqualTo(
+                crc64NvmeWireForm(whole));
+
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumMode(ChecksumMode.ENABLED));
+        assertThat(headResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(headResponse.checksumCRC64NVME()).isEqualTo(
+                crc64NvmeWireForm(whole));
+    }
+
+    /**
+     * The SDK computes a part's CRC as it sends the part and sends it as an
+     * aws-chunked trailer, which arrives after the part.  The object's
+     * checksum is still made from the parts' and kept.
+     */
+    @Test
+    public void testMultipartUploadTrailerChecksumIsKept() throws Exception {
+        assumeTrue(blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum());
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        var key = "testMultipartUploadTrailerChecksumIsKept";
+        var part1 = TestUtils.randomByteSource().slice(0, 5 * 1024 * 1024)
+                .read();
+        var part2 = TestUtils.randomByteSource()
+                .slice(5 * 1024 * 1024, 1024).read();
+        var whole = new byte[part1.length + part2.length];
+        System.arraycopy(part1, 0, whole, 0, part1.length);
+        System.arraycopy(part2, 0, whole, part1.length, part2.length);
+        var wholeChecksum = crc32cWireForm(whole);
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .checksumAlgorithm(ChecksumAlgorithm.CRC32_C)
+                .checksumType(ChecksumType.FULL_OBJECT)).uploadId();
+        UploadPartResponse partResponse1 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(1)
+                        .checksumAlgorithm(ChecksumAlgorithm.CRC32_C),
+                RequestBody.fromBytes(part1));
+        UploadPartResponse partResponse2 = client.uploadPart(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .partNumber(2)
+                        .checksumAlgorithm(ChecksumAlgorithm.CRC32_C),
+                RequestBody.fromBytes(part2));
+        assertThat(partResponse1.checksumCRC32C()).isEqualTo(
+                crc32cWireForm(part1));
+
+        if (listsPartChecksums()) {
+            ListPartsResponse listParts = client.listParts(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId));
+            assertThat(listParts.checksumAlgorithm()).isEqualTo(
+                    ChecksumAlgorithm.CRC32_C);
+            assertThat(listParts.checksumType()).isEqualTo(
+                    ChecksumType.FULL_OBJECT);
+            assertThat(listParts.parts()).extracting(Part::checksumCRC32C)
+                    .containsExactly(crc32cWireForm(part1),
+                            crc32cWireForm(part2));
+        }
+
+        CompleteMultipartUploadResponse completeResponse =
+                client.completeMultipartUpload(b -> b
+                        .bucket(containerName).key(key).uploadId(uploadId)
+                        .multipartUpload(CompletedMultipartUpload.builder()
+                                .parts(
+                                        CompletedPart.builder().partNumber(1)
+                                                .eTag(partResponse1.eTag())
+                                                .checksumCRC32C(partResponse1
+                                                        .checksumCRC32C())
+                                                .build(),
+                                        CompletedPart.builder().partNumber(2)
+                                                .eTag(partResponse2.eTag())
+                                                .checksumCRC32C(partResponse2
+                                                        .checksumCRC32C())
+                                                .build())
+                                .build()));
+        assertThat(completeResponse.checksumType()).isEqualTo(
+                ChecksumType.FULL_OBJECT);
+        assertThat(completeResponse.checksumCRC32C()).isEqualTo(wholeChecksum);
+
+        HeadObjectResponse headResponse = client.headObject(
+                b -> b.bucket(containerName).key(key)
+                        .checksumMode(ChecksumMode.ENABLED));
+        assertThat(headResponse.checksumCRC32C()).isEqualTo(wholeChecksum);
+    }
+
+    /**
+     * Whether ListParts reports the checksum each part was uploaded with.
+     * The stores that keep or read back the parts' checksums do, except
+     * behind the encrypting wrapper, which stores ciphertext the client's
+     * checksums do not describe and so passes none down.
+     */
+    private boolean listsPartChecksums() {
+        return (blobStore.readsMultipartParts() ||
+                blobStore.judgesCompletionChecksum()) &&
+                !Quirks.NO_PERSISTED_METADATA.contains(blobStoreType) &&
+                !(blobStore instanceof EncryptedBlobStore);
+    }
+
+    /**
+     * An upload created with no algorithm keeps no part checksums, even of
+     * parts that sent one, and ListParts names none, as on S3.
+     */
+    @Test
+    public void testListPartsWithoutAlgorithmListsNoChecksums()
+            throws Exception {
+        var key = "testListPartsWithoutAlgorithmListsNoChecksums";
+        var content = TestUtils.randomByteSource().slice(0, 1024).read();
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)).uploadId();
+        try {
+            client.uploadPart(b -> b.bucket(containerName).key(key)
+                            .uploadId(uploadId).partNumber(1)
+                            .checksumCRC32C(crc32cWireForm(content)),
+                    RequestBody.fromBytes(content));
+
+            ListPartsResponse listParts = client.listParts(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId));
+            assertThat(listParts.checksumAlgorithm()).isNull();
+            assertThat(listParts.checksumType()).isNull();
+            assertThat(listParts.parts()).hasSize(1);
+            assertThat(listParts.parts().get(0).checksumCRC32C()).isNull();
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId));
+        }
+    }
+
+    private static String crc64NvmeWireForm(byte[] content) {
+        var checksum = FlexChecksum.CRC64NVME.newChecksum();
+        checksum.update(content, 0, content.length);
+        return Base64.getEncoder().encodeToString(checksum.getChecksumBytes());
+    }
+
     @Test
     public void testNotFoundIsNotADeleteMarker() throws Exception {
+        // a versioned bucket's delete does leave a marker
+        assumeTrue(!versionsEveryBucket());
         var key = "testNotADeleteMarker";
         client.putObject(b -> b.bucket(containerName).key(key),
                 RequestBody.fromString("body"));
@@ -789,11 +1357,9 @@ public final class AwsSdkTest {
      * Whether the backend offers a conditional delete naming an ETag:
      * aws-s3 evaluates it on the backend and the nio2 stores compare
      * against their own metadata, except sftp which persists no ETag.
-     * LocalStack accepts the request and answers NotImplemented itself.
      */
     private boolean supportsIfMatchDeletes() {
-        return (blobStoreType.equals("aws-s3") &&
-                blobStoreEndpoint.getPort() != LOCALSTACK_PORT) ||
+        return blobStoreType.equals("aws-s3") ||
                 blobStoreType.equals("azureblob") ||
                 blobStoreType.equals("filesystem") ||
                 blobStoreType.equals("transient");
@@ -883,6 +1449,42 @@ public final class AwsSdkTest {
     }
 
     /**
+     * GLACIER is kept in Azure's Archive tier, which Azure reads only after
+     * rehydrating the blob.  S3 refuses a read or a copy of an object not
+     * yet restored with 403 InvalidObjectState; Azure's 409 BlobArchived,
+     * and the CannotVerifyCopySource a copy from URL reports it as, were a
+     * 500 InternalError.
+     */
+    @Test
+    public void testArchivedObjectIsInvalidObjectState() throws Exception {
+        assumeTrue(blobStoreType.equals("azureblob"));
+        var key = "archived";
+        client.putObject(b -> b.bucket(containerName).key(key)
+                .storageClass(StorageClass.GLACIER),
+                RequestBody.fromString("body"));
+
+        try {
+            var unused = client.getObjectAsBytes(
+                    b -> b.bucket(containerName).key(key));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(403);
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("InvalidObjectState");
+        }
+        try {
+            client.copyObject(b -> b.sourceBucket(containerName)
+                    .sourceKey(key).destinationBucket(containerName)
+                    .destinationKey(key + "-copy"));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(403);
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("InvalidObjectState");
+        }
+    }
+
+    /**
      * Azure conditions a delete on the ETag alone, so the size and time
      * forms are refused rather than answered against a read of the object
      * that anything could overtake.
@@ -916,11 +1518,15 @@ public final class AwsSdkTest {
         client.deleteObject(b -> b.bucket(containerName).key(key));
 
         // gone, its ETag condition is satisfied rather than failed: the
-        // service answers the pair 404 and the delete stays idempotent
-        client.deleteObject(b -> b.bucket(containerName).key(key)
-                .ifMatch("\"badetag\""));
-        client.deleteObject(b -> b.bucket(containerName).key(key)
-                .ifMatch("*"));
+        // service answers the pair 404 and the delete stays idempotent.  On
+        // a versioned bucket the key's current version is now a delete
+        // marker, which an ETag condition is judged against instead.
+        if (!versionsEveryBucket()) {
+            client.deleteObject(b -> b.bucket(containerName).key(key)
+                    .ifMatch("\"badetag\""));
+            client.deleteObject(b -> b.bucket(containerName).key(key)
+                    .ifMatch("*"));
+        }
     }
 
     @Test
@@ -1050,15 +1656,27 @@ public final class AwsSdkTest {
         }
 
         // the object survived all three; "null" names it as every object in
-        // an unversioned bucket carries that version
-        client.headObject(b -> b.bucket(containerName).key(key)
-                .versionId("null"));
+        // an unversioned bucket carries that version, which a middleware
+        // over a store that keeps versions cannot say of it
+        if (blobStore.keepsVersions()) {
+            try {
+                client.headObject(b -> b.bucket(containerName).key(key)
+                        .versionId("null"));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(501);
+            }
+        } else {
+            client.headObject(b -> b.bucket(containerName).key(key)
+                    .versionId("null"));
+        }
         client.deleteObject(b -> b.bucket(containerName).key(key)
                 .versionId("null"));
     }
 
     @Test
     public void testGetBucketVersioningUnversioned() throws Exception {
+        assumeTrue(!versionsEveryBucket());
         // a store without versioning still answers: never versioned
         var response = client.getBucketVersioning(
                 b -> b.bucket(containerName));
@@ -1110,14 +1728,12 @@ public final class AwsSdkTest {
      * Whether the backend resolves a conditional CompleteMultipartUpload.
      * GCS compose can only require that the target be absent and Swift's
      * manifest PUT honours only If-None-Match: *, so neither can answer a
-     * condition naming an ETag and s3proxy refuses; LocalStack accepts the
-     * request and answers NotImplemented itself.
+     * condition naming an ETag and s3proxy refuses.
      */
     private boolean supportsConditionalComplete() {
         return !blobStoreType.equals("google-cloud-storage") &&
                 !blobStoreType.equals("openstack-swift") &&
-                !blobStoreType.equals("sftp") &&
-                blobStoreEndpoint.getPort() != LOCALSTACK_PORT;
+                !blobStoreType.equals("sftp");
     }
 
     @Test
@@ -1180,6 +1796,134 @@ public final class AwsSdkTest {
         }
     }
 
+    /**
+     * A condition on the completion says nothing about who may read the
+     * object.  google-cloud-storage assembles more than one part with a
+     * compose and sets the access after it, and took the presence of a
+     * condition for a request to make the object public.
+     */
+    @Test
+    public void testConditionalCompleteKeepsObjectPrivate() throws Exception {
+        // Azure and Swift grant read at the container and report every blob
+        // private; sftp keeps no access at all.
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        String key = "conditional-complete-private";
+        var content = new byte[(int) MINIMUM_MULTIPART_SIZE];
+        String uploadId = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(key)).uploadId();
+        var completed = new ArrayList<CompletedPart>();
+        for (int i = 1; i <= 2; ++i) {
+            int partNumber = i;
+            UploadPartResponse part = client.uploadPart(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .partNumber(partNumber), RequestBody.fromBytes(content));
+            completed.add(CompletedPart.builder().partNumber(partNumber)
+                    .eTag(part.eTag()).build());
+        }
+        try {
+            client.completeMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId).ifNoneMatch("*")
+                    .multipartUpload(CompletedMultipartUpload.builder()
+                            .parts(completed).build()));
+        } catch (S3Exception e) {
+            // A backend that cannot complete conditionally says so, and has
+            // nothing to get wrong here.
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId));
+            assumeTrue(e.statusCode() != 501);
+            throw e;
+        }
+
+        assertThat(blobStore.getBlobAccess(containerName, key))
+                .isEqualTo(ObjectCannedACL.PRIVATE);
+    }
+
+    /**
+     * DELETE on a bucket with a subresource S3Proxy does not implement must
+     * not be taken for DeleteBucket: deleting an intelligent-tiering
+     * configuration deleted the bucket.
+     */
+    @Test
+    public void testDeleteBucketSubresourceKeepsBucket() throws Exception {
+        String bucket = containerName + "-tiering";
+        client.createBucket(b -> b.bucket(bucket));
+        try {
+            try {
+                client.deleteBucketIntelligentTieringConfiguration(b -> b
+                        .bucket(bucket).id("archive"));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(501);
+            }
+            client.headBucket(b -> b.bucket(bucket));
+        } finally {
+            client.deleteBucket(b -> b.bucket(bucket));
+        }
+    }
+
+    /**
+     * A completion either leaves the object or says it did not.  Swift
+     * refuses a manifest naming more segments than it is configured to
+     * allow, 1000 by default, and the client library reports that refusal
+     * as no ETag and no error: the store answered success for an object
+     * that was never written.
+     */
+    @Test
+    public void testCompleteMultipartUploadManyParts() throws Exception {
+        // Only Swift limits the parts of an upload below S3's own 10,000,
+        // and a thousand requests is a long test to run where it shows
+        // nothing.
+        assumeTrue(blobStoreType.equals("openstack-swift"));
+
+        // Asked of the store itself: the frontend holds every part but the
+        // last to S3's 5 MB minimum, and a thousand of those is 5 GB.
+        String key = "complete-many-parts";
+        int partCount = 1001;
+        var mpu = blobStore.initiateMultipartUpload(
+                software.amazon.awssdk.services.s3.model
+                        .CreateMultipartUploadRequest.builder()
+                        .bucket(containerName).key(key).build());
+        var completed = new ArrayList<CompletedPart>();
+        for (int i = 1; i <= partCount; ++i) {
+            var part = blobStore.uploadMultipartPart(mpu,
+                    software.amazon.awssdk.services.s3.model
+                            .UploadPartRequest.builder()
+                            .bucket(containerName).key(key)
+                            .uploadId(mpu.id()).partNumber(i)
+                            .contentLength(1L).build(),
+                    new java.io.ByteArrayInputStream(new byte[] {'x'}));
+            completed.add(CompletedPart.builder().partNumber(i)
+                    .eTag(part.eTag()).build());
+        }
+
+        boolean succeeded;
+        try {
+            blobStore.completeMultipartUpload(mpu,
+                    software.amazon.awssdk.services.s3.model
+                            .CompleteMultipartUploadRequest.builder()
+                            .bucket(containerName).key(key)
+                            .uploadId(mpu.id())
+                            .multipartUpload(CompletedMultipartUpload
+                                    .builder().parts(completed).build())
+                            .build());
+            succeeded = true;
+        } catch (RuntimeException re) {
+            succeeded = false;
+        }
+
+        if (succeeded) {
+            assertThat(client.headObject(b -> b.bucket(containerName)
+                    .key(key)).contentLength()).isEqualTo(partCount);
+        } else {
+            // the upload is still there to retry or abort
+            assertThat(client.listParts(b -> b.bucket(containerName)
+                    .key(key).uploadId(mpu.id())).parts()).isNotEmpty();
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(mpu.id()));
+        }
+    }
+
     private String currentETag(String key) {
         return client.headObject(
                 b -> b.bucket(containerName).key(key)).eTag();
@@ -1230,7 +1974,9 @@ public final class AwsSdkTest {
         Arrays.fill(content, (byte) 'A');
 
         String uploadId = client.createMultipartUpload(
-                b -> b.bucket(containerName).key(key)).uploadId();
+                b -> b.bucket(containerName).key(key)
+                        .contentType("text/plain")
+                        .metadata(Map.of("kept", "yes"))).uploadId();
         UploadPartResponse part = client.uploadPart(b -> b
                         .bucket(containerName).key(key).uploadId(uploadId)
                         .partNumber(1),
@@ -1250,6 +1996,11 @@ public final class AwsSdkTest {
                 b -> b.bucket(containerName).key(key).uploadId(uploadId)
                         .multipartUpload(parts));
         assertThat(retry.eTag()).isEqualTo(first.eTag());
+        // and must leave the object as the first completion made it
+        HeadObjectResponse head = client.headObject(
+                b -> b.bucket(containerName).key(key));
+        assertThat(head.contentType()).isEqualTo("text/plain");
+        assertThat(head.metadata()).containsEntry("kept", "yes");
 
         // an upload that never existed is still rejected
         try {
@@ -1285,6 +2036,403 @@ public final class AwsSdkTest {
             assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
                     "NoSuchUpload");
         }
+    }
+
+    /** A signed header whose value is quoted and holds a run of spaces. */
+    @Test
+    public void testSignedHeaderWithQuotedSpaces() throws Exception {
+        String key = "testSignedHeaderWithQuotedSpaces";
+        client.putObject(b -> b.bucket(containerName).key(key)
+                .contentDisposition("\"a  b   c\""),
+                RequestBody.fromString("content"));
+        // the write passing the signature check is the test; the value is
+        // read back only where the store keeps it
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            assertThat(client.headObject(b -> b.bucket(containerName)
+                    .key(key)).contentDisposition())
+                    .isEqualTo("\"a  b   c\"");
+        }
+    }
+
+    /**
+     * If-Match settles a request that also carries If-Unmodified-Since: S3
+     * serves, or copies, when the ETag matches although the date does not.
+     */
+    @Test
+    public void testIfMatchSettlesIfUnmodifiedSince() throws Exception {
+        // Azure is sent both conditions and requires both.
+        assumeTrue(!blobStoreType.equals("azureblob"));
+        String key = "testIfMatchSettlesIfUnmodifiedSince";
+        String eTag = client.putObject(b -> b.bucket(containerName).key(key),
+                RequestBody.fromString("content")).eTag();
+        Instant longAgo = Instant.parse("2000-01-01T00:00:00Z");
+
+        try (var object = client.getObject(b -> b.bucket(containerName)
+                .key(key).ifMatch(eTag).ifUnmodifiedSince(longAgo))) {
+            assertThat(object.readAllBytes()).isEqualTo(
+                    "content".getBytes(StandardCharsets.UTF_8));
+        }
+        client.copyObject(b -> b.sourceBucket(containerName).sourceKey(key)
+                .destinationBucket(containerName)
+                .destinationKey(key + "-copy")
+                .copySourceIfMatch(eTag)
+                .copySourceIfUnmodifiedSince(longAgo));
+        // and without the If-Match the date is judged
+        assertThatThrownBy(() -> client.getObject(b -> b
+                .bucket(containerName).key(key).ifUnmodifiedSince(longAgo)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(412));
+    }
+
+    /**
+     * An upload in progress is no object: neither its parts nor whatever
+     * the store keeps to track it appear in a listing of the bucket.
+     */
+    @Test
+    public void testListingHidesAnUploadInProgress() throws Exception {
+        String key = "testListingHidesAnUploadInProgress";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)).uploadId();
+        client.uploadPart(b -> b.bucket(containerName).key(key)
+                .uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("part"));
+
+        for (String delimiter : new String[] {null, "/"}) {
+            var listing = client.listObjectsV2(b -> b.bucket(containerName)
+                    .delimiter(delimiter));
+            assertThat(listing.contents()).as("delimiter %s", delimiter)
+                    .isEmpty();
+            assertThat(listing.commonPrefixes()).as("delimiter %s", delimiter)
+                    .isEmpty();
+        }
+
+        client.abortMultipartUpload(b -> b.bucket(containerName).key(key)
+                .uploadId(uploadId));
+    }
+
+    /**
+     * A batch delete naming a version the key does not have removes
+     * nothing: the current object is not that version.
+     */
+    @Test
+    public void testDeleteObjectsWithAVersionTheKeyLacks() throws Exception {
+        String key = "testDeleteObjectsWithAVersionTheKeyLacks";
+        client.putObject(b -> b.bucket(containerName).key(key),
+                RequestBody.fromString("content"));
+
+        try {
+            var object = ObjectIdentifier.builder().key(key)
+                    .versionId("3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY").build();
+            client.deleteObjects(b -> b.bucket(containerName)
+                    .delete(d -> d.objects(List.of(object))));
+        } catch (S3Exception e) {
+            // refusing the request whole is as good as refusing the entry
+            assertThat(e.statusCode()).isBetween(400, 501);
+        }
+
+        assertThat(client.headObject(b -> b.bucket(containerName).key(key))
+                .contentLength()).isEqualTo(7);
+    }
+
+    /**
+     * An unfinished upload does not hold its bucket: S3 deletes a bucket
+     * whose only contents are uploads in progress.
+     */
+    @Test
+    public void testDeleteBucketWithAnUploadInProgress() throws Exception {
+        // Swift and the nio2 stores keep the upload's parts where the
+        // bucket's objects are, and refuse the delete.
+        assumeTrue(!blobStoreType.equals("openstack-swift") &&
+                !Quirks.NIO2_BACKENDS.contains(blobStoreType));
+        String bucket = createRandomContainerName();
+        client.createBucket(b -> b.bucket(bucket));
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(bucket).key("key")).uploadId();
+        client.uploadPart(b -> b.bucket(bucket).key("key")
+                .uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("part"));
+
+        client.deleteBucket(b -> b.bucket(bucket));
+
+        assertThatThrownBy(() -> client.headBucket(b -> b.bucket(bucket)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(404));
+    }
+
+    /**
+     * S3 refuses a completion whose part list is not strictly ascending:
+     * a part out of order, or one named twice, is 400 InvalidPartOrder.
+     * Verified against AWS for each list below.  S3Proxy sorted the list
+     * and dropped duplicates, completing what S3 refuses.
+     */
+    @Test
+    public void testCompletePartsOutOfOrder() throws Exception {
+        String key = "testCompletePartsOutOfOrder";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)).uploadId();
+        var parts = new ArrayList<CompletedPart>();
+        for (int partNumber : new int[] {1, 2}) {
+            byte[] body = new byte[partNumber == 1 ? 5 * 1024 * 1024 : 1];
+            parts.add(CompletedPart.builder().partNumber(partNumber)
+                    .eTag(client.uploadPart(b -> b.bucket(containerName)
+                            .key(key).uploadId(uploadId)
+                            .partNumber(partNumber),
+                            RequestBody.fromBytes(body)).eTag())
+                    .build());
+        }
+        CompletedPart one = parts.get(0);
+        CompletedPart two = parts.get(1);
+        for (List<CompletedPart> named : List.of(List.of(two, one),
+                List.of(one, one), List.of(one, one, two),
+                List.of(one, two, two))) {
+            assertThatThrownBy(() -> client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .multipartUpload(CompletedMultipartUpload.builder()
+                            .parts(named).build())))
+                    .as(named.stream().map(CompletedPart::partNumber)
+                            .toList().toString())
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(400);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("InvalidPartOrder");
+                    });
+        }
+
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key(key).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(one, two).build()));
+        assertThat(client.headObject(b -> b.bucket(containerName).key(key))
+                .contentLength()).isEqualTo(5 * 1024 * 1024 + 1);
+    }
+
+    /**
+     * A completion naming a part number below 1 is InvalidArgument, ahead
+     * of the order; one above 10,000 is only a part never uploaded,
+     * InvalidPart, unless the order fails first.  Verified against AWS for
+     * each list below.  S3Proxy answered InvalidPartOrder to all of them.
+     */
+    @Test
+    public void testCompletePartNumbersOutOfRange() throws Exception {
+        String key = "testCompletePartNumbersOutOfRange";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)).uploadId();
+        // as large as a part not the last must be, lest [1,10001] be
+        // refused EntityTooSmall before part 10001 is looked for
+        String eTag = client.uploadPart(b -> b.bucket(containerName)
+                .key(key).uploadId(uploadId).partNumber(1),
+                RequestBody.fromBytes(new byte[5 * 1024 * 1024])).eTag();
+        for (var entry : List.of(
+                Map.entry(List.of(0, 1), "InvalidArgument"),
+                Map.entry(List.of(1, 0), "InvalidArgument"),
+                Map.entry(List.of(-1), "InvalidArgument"),
+                Map.entry(List.of(1, 10_001), "InvalidPart"),
+                Map.entry(List.of(10_001, 1), "InvalidPartOrder"))) {
+            var named = entry.getKey().stream()
+                    .map(n -> CompletedPart.builder().partNumber(n)
+                            .eTag(eTag).build())
+                    .toList();
+            assertThatThrownBy(() -> client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .multipartUpload(CompletedMultipartUpload.builder()
+                            .parts(named).build())))
+                    .as(entry.getKey().toString())
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(400);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo(entry.getValue());
+                    });
+        }
+        client.abortMultipartUpload(b -> b.bucket(containerName).key(key)
+                .uploadId(uploadId));
+    }
+
+    /**
+     * Two uploads to one key, completed one after the other.  S3 keeps
+     * them apart and the second replaces the first.  Azure stages both on
+     * the one blob and discards the second's parts when the first commits;
+     * what this asks of it is that the second then fails as an upload or
+     * a part that is not there, which a client can act on.
+     */
+    @Test
+    public void testTwoUploadsToOneKey() throws Exception {
+        String key = "testTwoUploadsToOneKey";
+        var uploadIds = new ArrayList<String>();
+        var parts = new ArrayList<CompletedPart>();
+        for (String content : List.of("first", "second")) {
+            String uploadId = client.createMultipartUpload(b -> b
+                    .bucket(containerName).key(key)).uploadId();
+            uploadIds.add(uploadId);
+            parts.add(CompletedPart.builder().partNumber(1)
+                    .eTag(client.uploadPart(b -> b.bucket(containerName)
+                            .key(key).uploadId(uploadId).partNumber(1),
+                            RequestBody.fromString(content)).eTag())
+                    .build());
+        }
+
+        client.completeMultipartUpload(b -> b.bucket(containerName).key(key)
+                .uploadId(uploadIds.get(0))
+                .multipartUpload(m -> m.parts(parts.get(0))));
+        try {
+            client.completeMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadIds.get(1))
+                    .multipartUpload(m -> m.parts(parts.get(1))));
+        } catch (S3Exception e) {
+            assertThat(blobStoreType).isEqualTo("azureblob");
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isIn("NoSuchUpload", "InvalidPart");
+            return;
+        }
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(key)).asUtf8String()).isEqualTo("second");
+    }
+
+    /**
+     * Pages of a delimited listing join up wherever they end, on a key or
+     * on a common prefix, with and without a prefix to list.  Azure listed
+     * nothing after a common prefix when there was one, and a versioned
+     * listing passed over a common prefix that a page ended just before.
+     */
+    @Test
+    public void testListPagesAcrossCommonPrefixes() throws Exception {
+        for (String key : List.of("a-1", "a.txt", "a/1", "a/2", "aa", "ab/1",
+                "ab/2", "b")) {
+            client.putObject(b -> b.bucket(containerName).key(key),
+                    RequestBody.empty());
+        }
+        for (String prefix : new String[] {null, "a"}) {
+            var expected = new ArrayList<String>(
+                    List.of("a-1", "a.txt", "a/", "aa", "ab/"));
+            if (prefix == null) {
+                expected.add("b");
+            }
+            for (int maxKeys = 1; maxKeys <= 6; ++maxKeys) {
+                int pageKeys = maxKeys;
+                var namesV1 = new ArrayList<String>();
+                String marker = null;
+                do {
+                    String pageMarker = marker;
+                    var page = client.listObjects(b -> b.bucket(containerName)
+                            .prefix(prefix).delimiter("/").maxKeys(pageKeys)
+                            .marker(pageMarker));
+                    var names = new TreeSet<String>();
+                    page.contents().forEach(object ->
+                            names.add(object.key()));
+                    page.commonPrefixes().forEach(group ->
+                            names.add(group.prefix()));
+                    namesV1.addAll(names);
+                    marker = page.nextMarker();
+                } while (marker != null);
+                assertThat(namesV1).as("V1 prefix %s max-keys %s", prefix,
+                        maxKeys).isEqualTo(expected);
+
+                var namesV2 = new ArrayList<String>();
+                for (var page : client.listObjectsV2Paginator(b -> b
+                        .bucket(containerName).prefix(prefix).delimiter("/")
+                        .maxKeys(pageKeys))) {
+                    var names = new TreeSet<String>();
+                    page.contents().forEach(object ->
+                            names.add(object.key()));
+                    page.commonPrefixes().forEach(group ->
+                            names.add(group.prefix()));
+                    namesV2.addAll(names);
+                }
+                assertThat(namesV2).as("V2 prefix %s max-keys %s", prefix,
+                        maxKeys).isEqualTo(expected);
+            }
+        }
+        // a start-after before the prefix, and one after all it covers
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName)
+                .prefix("ab").startAfter("a-1")).contents())
+                .extracting(S3Object::key).containsExactly("ab/1", "ab/2");
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName)
+                .prefix("a").startAfter("b")).contents()).isEmpty();
+        // S3 lists no common prefix that start-after lies in
+        for (String startAfter : List.of("a/", "a/1", "a/2")) {
+            var page = client.listObjectsV2(b -> b.bucket(containerName)
+                    .prefix("a").delimiter("/").startAfter(startAfter));
+            assertThat(page.contents()).as(startAfter)
+                    .extracting(S3Object::key).containsExactly("aa");
+            assertThat(page.commonPrefixes()).as(startAfter)
+                    .extracting(group -> group.prefix())
+                    .containsExactly("ab/");
+        }
+    }
+
+    /** A delimiter of several characters groups keys where it occurs. */
+    @Test
+    public void testListMultiCharacterDelimiter() throws Exception {
+        // the nio2 stores refuse every delimiter but "/"
+        assumeTrue(!Quirks.NIO2_BACKENDS.contains(blobStoreType));
+        // fake-gcs-server and Azurite group at the delimiter's first
+        // character
+        assumeTrue(!blobStoreType.equals("google-cloud-storage") &&
+                !blobStoreType.equals("azureblob"));
+        for (String key : List.of("a--b", "a--c", "a-d", "e", "f--g")) {
+            client.putObject(b -> b.bucket(containerName).key(key),
+                    RequestBody.empty());
+        }
+        for (int maxKeys : new int[] {1000, 2, 1}) {
+            var keys = new ArrayList<String>();
+            var prefixes = new ArrayList<String>();
+            String token = null;
+            do {
+                String pageToken = token;
+                var page = client.listObjectsV2(b -> b.bucket(containerName)
+                        .delimiter("--").maxKeys(maxKeys)
+                        .continuationToken(pageToken));
+                page.contents().forEach(object -> keys.add(object.key()));
+                page.commonPrefixes().forEach(
+                        prefix -> prefixes.add(prefix.prefix()));
+                token = page.nextContinuationToken();
+            } while (token != null);
+            assertThat(keys).as("max-keys %s", maxKeys)
+                    .containsExactly("a-d", "e");
+            assertThat(prefixes).as("max-keys %s", maxKeys)
+                    .containsExactly("a--", "f--");
+        }
+    }
+
+    @Test
+    public void testPartOperationsWithoutCreate() throws Exception {
+        String key = "testPartOperationsWithoutCreate";
+        String source = "testPartOperationsWithoutCreate-source";
+        client.putObject(b -> b.bucket(containerName).key(source),
+                RequestBody.fromString("source"));
+        var calls = new ArrayList<ThrowableAssert.ThrowingCallable>();
+        calls.add(() -> client.uploadPart(b -> b.bucket(containerName)
+                .key(key).uploadId("does-not-exist").partNumber(1),
+                RequestBody.fromString("part")));
+        calls.add(() -> client.uploadPartCopy(b -> b
+                .sourceBucket(containerName).sourceKey(source)
+                .destinationBucket(containerName).destinationKey(key)
+                .uploadId("does-not-exist").partNumber(1)));
+        // Swift lists no parts for an upload that is not open: that is how
+        // the frontend tells a completion retried from a first one.
+        if (!blobStoreType.equals("openstack-swift")) {
+            calls.add(() -> client.listParts(b -> b.bucket(containerName)
+                    .key(key).uploadId("does-not-exist")));
+        }
+        for (var call : calls) {
+            assertThatThrownBy(call)
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(404);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("NoSuchUpload");
+                    });
+        }
+
+        // and an aborted upload takes no more parts
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)).uploadId();
+        client.abortMultipartUpload(b -> b.bucket(containerName).key(key)
+                .uploadId(uploadId));
+        assertThatThrownBy(() -> client.uploadPart(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId)
+                .partNumber(1), RequestBody.fromString("part")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("NoSuchUpload"));
     }
 
     @Test
@@ -1327,6 +2475,49 @@ public final class AwsSdkTest {
         }
     }
 
+    /**
+     * A copy of an object assembled from parts has the ETag the copy
+     * answered, whichever way it is asked for, and answers to it.
+     */
+    @Test
+    public void testCopyOfAMultipartObjectKeepsItsETag() throws Exception {
+        int partSize = (int) Math.max(5 * 1024 * 1024,
+                blobStore.getMinimumMultipartPartSize());
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("from")).uploadId();
+        var parts = new ArrayList<CompletedPart>();
+        for (int size : new int[] {partSize, 10}) {
+            int partNumber = parts.size() + 1;
+            parts.add(CompletedPart.builder().partNumber(partNumber)
+                    .eTag(client.uploadPart(b -> b.bucket(containerName)
+                            .key("from").uploadId(uploadId)
+                            .partNumber(partNumber),
+                            RequestBody.fromBytes(new byte[size])).eTag())
+                    .build());
+        }
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key("from").uploadId(uploadId)
+                .multipartUpload(m -> m.parts(parts)));
+
+        String eTag = client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("from").destinationBucket(containerName)
+                .destinationKey("to")).copyObjectResult().eTag();
+
+        assertThat(client.headObject(b -> b.bucket(containerName).key("to"))
+                .eTag()).isEqualTo(eTag);
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName)
+                .prefix("to")).contents()).extracting(S3Object::eTag)
+                .containsExactly(eTag);
+        var get = client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("to").ifMatch(eTag));
+        assertThat(get.response().eTag()).isEqualTo(eTag);
+        assertThat(get.asByteArray()).hasSize(partSize + 10);
+        assertThatThrownBy(() -> client.getObjectAsBytes(b -> b
+                .bucket(containerName).key("to").ifNoneMatch(eTag)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(304));
+    }
+
     @Test
     public void testMultipartCopyPreconditionFailed() throws Exception {
         assumeTrue(!blobStoreType.equals("openstack-swift"));
@@ -1362,6 +2553,89 @@ public final class AwsSdkTest {
     }
 
     @Test
+    public void testCopyObjectSourcePreconditionFailed() throws Exception {
+        assumeTrue(!blobStoreType.equals("openstack-swift"));
+        // the preconditions compare against the source's stored ETag
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        String sourceBlobName = "testCopyObjectSourcePrecondition-source";
+        String targetBlobName = "testCopyObjectSourcePrecondition-target";
+
+        String sourceETag = client.putObject(
+                b -> b.bucket(containerName).key(sourceBlobName),
+                RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
+                        BYTE_SOURCE.size())).eTag();
+        Instant beforeSource = client.headObject(
+                b -> b.bucket(containerName).key(sourceBlobName))
+                .lastModified().minus(Duration.ofHours(1));
+
+        // Azure answers each failed source condition its own way: a bare
+        // 304 for if-none-match and a 412 CannotVerifyCopySource for
+        // if-unmodified-since.  S3 answers 412 for all of them.
+        try {
+            client.copyObject(b -> b
+                    .sourceBucket(containerName)
+                    .sourceKey(sourceBlobName)
+                    .destinationBucket(containerName)
+                    .destinationKey(targetBlobName)
+                    .copySourceIfNoneMatch(sourceETag));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(412);
+        }
+        try {
+            client.copyObject(b -> b
+                    .sourceBucket(containerName)
+                    .sourceKey(sourceBlobName)
+                    .destinationBucket(containerName)
+                    .destinationKey(targetBlobName)
+                    .copySourceIfUnmodifiedSince(beforeSource));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(412);
+        }
+        assertThat(blobStore.blobExists(containerName, targetBlobName))
+                .isFalse();
+    }
+
+    /**
+     * A part copied from a range takes the bytes the range names, and a
+     * range that runs past the end of the source names bytes that are not
+     * there.  The stores that copy a part natively were asked only whether
+     * the source was as long as the range, so one that began far enough in
+     * went through.
+     */
+    @Test
+    public void testMultipartUploadCopyRangePastTheEnd() throws Exception {
+        String sourceBlobName = "copy-range-past-the-end-source";
+        String targetBlobName = "copy-range-past-the-end-target";
+        client.putObject(b -> b.bucket(containerName).key(sourceBlobName),
+                RequestBody.fromString("fifteen bytes!!"));
+        String uploadId = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(targetBlobName)).uploadId();
+
+        for (String range : List.of("bytes=10-19", "bytes=15-15",
+                "bytes=0-9223372036854775807")) {
+            try {
+                client.uploadPartCopy(b -> b
+                        .sourceBucket(containerName)
+                        .sourceKey(sourceBlobName)
+                        .destinationBucket(containerName)
+                        .destinationKey(targetBlobName)
+                        .uploadId(uploadId)
+                        .copySourceRange(range)
+                        .partNumber(1));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                // the last is refused for its length before its end
+                assertThat(e.statusCode()).as(range).isIn(400, 416);
+            }
+        }
+        assertThat(client.listParts(b -> b.bucket(containerName)
+                .key(targetBlobName).uploadId(uploadId)).parts()).isEmpty();
+    }
+
+    @Test
     public void testMultipartUploadConditionalCopy() throws Exception {
         assumeTrue(!blobStoreType.equals("openstack-swift"));
         // the preconditions compare against the source's stored ETag
@@ -1389,6 +2663,25 @@ public final class AwsSdkTest {
                     .destinationKey(targetBlobName)
                     .uploadId(uploadId)
                     .copySourceIfNoneMatch(sourceETag)
+                    .partNumber(1));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(412);
+        }
+
+        // Nor can a copy-source-if-unmodified-since from before the source
+        // was written.
+        Instant beforeSource = client.headObject(
+                b -> b.bucket(containerName).key(sourceBlobName))
+                .lastModified().minus(Duration.ofHours(1));
+        try {
+            client.uploadPartCopy(b -> b
+                    .sourceBucket(containerName)
+                    .sourceKey(sourceBlobName)
+                    .destinationBucket(containerName)
+                    .destinationKey(targetBlobName)
+                    .uploadId(uploadId)
+                    .copySourceIfUnmodifiedSince(beforeSource)
                     .partNumber(1));
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
         } catch (S3Exception e) {
@@ -1577,9 +2870,13 @@ public final class AwsSdkTest {
         long size = partSize + 1;
         ByteSource byteSource = TestUtils.randomByteSource().slice(0, size);
 
+        // Named at creation: S3 records no part checksum for an upload begun
+        // without an algorithm, and refuses a completion that names one as
+        // InvalidPart.
         CreateMultipartUploadResponse initResponse =
                 client.createMultipartUpload(
-                        b -> b.bucket(containerName).key(key));
+                        b -> b.bucket(containerName).key(key)
+                                .checksumAlgorithm(ChecksumAlgorithm.SHA256));
         String uploadId = initResponse.uploadId();
 
         ByteSource byteSource1 = byteSource.slice(0, partSize);
@@ -1667,6 +2964,39 @@ public final class AwsSdkTest {
         }
     }
 
+    @Test
+    public void testMultipartUploadWrongPartChecksum() throws Exception {
+        // the backends whose parts S3Proxy reads back to compare
+        assumeTrue(blobStore.readsMultipartParts());
+        String key = "multipart-upload-wrong-checksum";
+        String uploadId = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(key)).uploadId();
+        UploadPartResponse part = client.uploadPart(b -> b
+                .bucket(containerName).key(key).uploadId(uploadId)
+                .partNumber(1),
+                RequestBody.fromBytes("uploaded".getBytes(
+                        StandardCharsets.UTF_8)));
+
+        // The checksum is that of other content than the part's, so S3
+        // rejects the completion as it does one naming another ETag.
+        String checksum = Base64.getEncoder().encodeToString(sha256(
+                "expected".getBytes(StandardCharsets.UTF_8)));
+        try {
+            client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(key).uploadId(uploadId)
+                    .multipartUpload(CompletedMultipartUpload.builder()
+                            .parts(CompletedPart.builder().partNumber(1)
+                                    .eTag(part.eTag())
+                                    .checksumSHA256(checksum).build())
+                            .build()));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "InvalidPart");
+        }
+    }
+
     private static byte[] sha256(byte[] data) throws NoSuchAlgorithmException {
         return MessageDigest.getInstance("SHA-256").digest(data);
     }
@@ -1730,7 +3060,11 @@ public final class AwsSdkTest {
 
     @Test
     public void testUpdateBlobXmlAcls() throws Exception {
-        assumeTrue(!Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType));
+        // NTFS has no permission bits for the store to keep an ACL in
+        assumeTrue(!TestUtils.filesystemOnWindows());
+        assumeTrue(blobStore.supportsBlobAccessControls());
+
+        TestUtils.allowAcls(blobStore, containerName);
 
         String blobName = "testUpdateBlobXmlAcls-blob";
         putBlob(containerName, blobName, BYTE_SOURCE);
@@ -1775,6 +3109,144 @@ public final class AwsSdkTest {
         }
     }
 
+    // Measured against S3: PutObjectAcl answers 400 MalformedACLError for
+    // a policy without an Owner and for a Grant without a Grantee or a
+    // Permission.
+    @Test
+    public void testUpdateBlobXmlAclsMalformed() throws Exception {
+        assumeTrue(blobStore.supportsBlobAccessControls());
+
+        String blobName = "testUpdateBlobXmlAclsMalformed-blob";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        GetObjectAclResponse acl = client.getObjectAcl(
+                b -> b.bucket(containerName).key(blobName));
+        var grantee = acl.grants().get(0).grantee();
+        var policies = List.of(
+                AccessControlPolicy.builder().grants(acl.grants()).build(),
+                AccessControlPolicy.builder().owner(acl.owner())
+                        .grants(Grant.builder()
+                                .permission(Permission.FULL_CONTROL).build())
+                        .build(),
+                AccessControlPolicy.builder().owner(acl.owner())
+                        .grants(Grant.builder().grantee(grantee).build())
+                        .build());
+        for (AccessControlPolicy policy : policies) {
+            try {
+                client.putObjectAcl(b -> b.bucket(containerName)
+                        .key(blobName).accessControlPolicy(policy));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(400);
+                assertThat(e.awsErrorDetails().errorCode())
+                        .isEqualTo("MalformedACLError");
+            }
+        }
+    }
+
+    /**
+     * A policy that the checksum sent with it does not describe is refused
+     * rather than applied.  The checksum is all that ties a presigned
+     * PutObjectAcl to the policy its signer meant, and S3 holds the body to
+     * Content-MD5 and to x-amz-checksum-* alike.
+     */
+    @Test
+    public void testUpdateBlobXmlAclsBadDigest() throws Exception {
+        assumeTrue(blobStore.supportsBlobAccessControls());
+
+        String blobName = "testUpdateBlobXmlAclsBadDigest-blob";
+        putBlob(containerName, blobName, BYTE_SOURCE);
+
+        GetObjectAclResponse acl = client.getObjectAcl(
+                b -> b.bucket(containerName).key(blobName));
+        var withRead = new ArrayList<>(acl.grants());
+        withRead.add(Grant.builder()
+                .grantee(Grantee.builder().type(Type.GROUP)
+                        .uri(ALL_USERS_GROUP).build())
+                .permission(Permission.READ)
+                .build());
+        // each the digest of no bytes
+        var digests = Map.of(
+                "Content-MD5", "1B2M2Y8AsgTpgAmY7PhCfg==",
+                "x-amz-checksum-sha256",
+                "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=");
+        for (var digest : digests.entrySet()) {
+            try {
+                client.putObjectAcl(b -> b.bucket(containerName).key(blobName)
+                        .overrideConfiguration(o -> o.putHeader(
+                                digest.getKey(), digest.getValue()))
+                        .accessControlPolicy(p -> p.owner(acl.owner())
+                                .grants(withRead)));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(400);
+                assertThat(e.awsErrorDetails().errorCode())
+                        .isEqualTo("BadDigest");
+            }
+            assertThat(client.getObjectAcl(
+                    b -> b.bucket(containerName).key(blobName)).grants())
+                    .containsExactlyInAnyOrderElementsOf(acl.grants());
+        }
+    }
+
+    // Measured against S3: CompleteMultipartUpload answers 400 MalformedXML
+    // for a Part without an ETag element.
+    @Test
+    public void testCompleteMultipartUploadMissingETag() throws Exception {
+        var key = "testCompleteMultipartUploadMissingETag";
+        String uploadId = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(key)).uploadId();
+        try {
+            client.uploadPart(b -> b.bucket(containerName).key(key)
+                            .uploadId(uploadId).partNumber(1),
+                    RequestBody.fromBytes(new byte[1]));
+            client.completeMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId)
+                    .multipartUpload(CompletedMultipartUpload.builder()
+                            .parts(CompletedPart.builder().partNumber(1)
+                                    .build())
+                            .build()));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("MalformedXML");
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId));
+        }
+    }
+
+    // Measured against S3: CompleteMultipartUpload answers 400 MalformedXML
+    // for a Part without a PartNumber element.
+    @Test
+    public void testCompleteMultipartUploadMissingPartNumber()
+            throws Exception {
+        var key = "testCompleteMultipartUploadMissingPartNumber";
+        String uploadId = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(key)).uploadId();
+        try {
+            UploadPartResponse part = client.uploadPart(b -> b
+                            .bucket(containerName).key(key)
+                            .uploadId(uploadId).partNumber(1),
+                    RequestBody.fromBytes(new byte[1]));
+            client.completeMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId)
+                    .multipartUpload(CompletedMultipartUpload.builder()
+                            .parts(CompletedPart.builder().eTag(part.eTag())
+                                    .build())
+                            .build()));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("MalformedXML");
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key(key).uploadId(uploadId));
+        }
+    }
+
     @Test
     public void testSetBlobAclMissingObjectSurfacesError() throws Exception {
         // A real ACL failure must surface rather than being swallowed as a
@@ -1815,6 +3287,16 @@ public final class AwsSdkTest {
             // Avoid blob names that end with a dot (.), a forward slash (/), or
             // a sequence or combination of the two.
             prefix = prefix.replace("./", "/") + ".";
+        } else if (blobStoreType.equals("sftp")) {
+            // The server may read a backslash as a path separator, so the
+            // sftp store refuses a key holding one.
+            prefix = prefix.replace("\\", "");
+        }
+        if (TestUtils.filesystemOnWindows()) {
+            // Windows cannot spell these in a file name, and drops a dot
+            // that ends one.
+            prefix = prefix.replaceAll("[\\\\:*?\"<>|]", "")
+                    .replace("./", "/");
         }
         String blobName = prefix + "foo";
         putBlob(containerName, blobName, BYTE_SOURCE);
@@ -1852,11 +3334,10 @@ public final class AwsSdkTest {
     public void testMultipartStubHiddenFromList() throws Exception {
         // An in-progress multipart upload must not expose its internal stub
         // blob via ListObjects, matching S3 semantics where multipart
-        // internals are not visible until the upload completes.  Only
-        // MULTIPART_REQUIRES_STUB backends store the stub via S3ProxyHandler
-        // and hide it from list(); the *-sdk backends track multipart state
-        // internally.
-        assumeTrue(Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType));
+        // internals are not visible until the upload completes.  Only the
+        // nio2 backends keep the stub among the bucket's blobs and hide it
+        // from list(); the others keep multipart state apart from them.
+        assumeTrue(blobStore.readsMultipartParts());
         String key = UUID.randomUUID().toString();
         CreateMultipartUploadResponse initResponse =
                 client.createMultipartUpload(
@@ -2002,21 +3483,74 @@ public final class AwsSdkTest {
     }
 
     @Test
-    public void testPartNumberMarker() throws Exception {
-        String blobName = "test-part-number-marker";
-        CreateMultipartUploadResponse result = client.createMultipartUpload(
-                b -> b.bucket(containerName).key(blobName));
-
-        client.listParts(b -> b.bucket(containerName).key(blobName)
-                .uploadId(result.uploadId()).partNumberMarker(0));
-
+    public void testDeleteMultipleObjectsKeyTooLong() throws Exception {
+        // These keys arrive in the body, where only the body's own limit
+        // bounds them, so each is held to the 1024 bytes S3 allows a key.
+        String blobName = "a/".repeat(512) + "b";
         try {
-            client.listParts(b -> b.bucket(containerName).key(blobName)
-                    .uploadId(result.uploadId()).partNumberMarker(1));
+            client.deleteObjects(b -> b.bucket(containerName)
+                    .delete(d -> d.objects(
+                            ObjectIdentifier.builder().key(blobName).build())));
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
         } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
             assertThat(e.awsErrorDetails().errorCode())
-                    .isEqualTo("NotImplemented");
+                    .isEqualTo("KeyTooLongError");
+        }
+    }
+
+    @Test
+    public void testListPartsPaging() throws Exception {
+        // As S3 pages ListParts: the next marker is the page's last part
+        // whether or not more follow, and 0 for a page of none.
+        String blobName = "test-list-parts-paging";
+        ByteSource byteSource = TestUtils.randomByteSource().slice(0, 1);
+        CreateMultipartUploadResponse result = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(blobName));
+        try {
+            for (int i = 1; i <= 3; ++i) {
+                int partNumber = i;
+                client.uploadPart(b -> b.bucket(containerName).key(blobName)
+                                .uploadId(result.uploadId())
+                                .partNumber(partNumber),
+                        RequestBody.fromInputStream(byteSource.openStream(),
+                                byteSource.size()));
+            }
+
+            var first = client.listParts(b -> b.bucket(containerName)
+                    .key(blobName).uploadId(result.uploadId()).maxParts(2));
+            assertThat(first.parts()).extracting(Part::partNumber)
+                    .containsExactly(1, 2);
+            assertThat(first.isTruncated()).isTrue();
+            assertThat(first.maxParts()).isEqualTo(2);
+            assertThat(first.partNumberMarker()).isEqualTo(0);
+            assertThat(first.nextPartNumberMarker()).isEqualTo(2);
+
+            var second = client.listParts(b -> b.bucket(containerName)
+                    .key(blobName).uploadId(result.uploadId()).maxParts(2)
+                    .partNumberMarker(first.nextPartNumberMarker()));
+            assertThat(second.parts()).extracting(Part::partNumber)
+                    .containsExactly(3);
+            assertThat(second.isTruncated()).isFalse();
+            assertThat(second.partNumberMarker()).isEqualTo(2);
+            assertThat(second.nextPartNumberMarker()).isEqualTo(3);
+
+            var past = client.listParts(b -> b.bucket(containerName)
+                    .key(blobName).uploadId(result.uploadId())
+                    .partNumberMarker(10));
+            assertThat(past.parts()).isEmpty();
+            assertThat(past.isTruncated()).isFalse();
+            assertThat(past.partNumberMarker()).isEqualTo(10);
+            assertThat(past.nextPartNumberMarker()).isEqualTo(0);
+
+            assertThatThrownBy(() -> client.listParts(b -> b
+                    .bucket(containerName).key(blobName)
+                    .uploadId(result.uploadId()).maxParts(-1)))
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(400);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("InvalidArgument");
+                    });
         } finally {
             client.abortMultipartUpload(b -> b.bucket(containerName)
                     .key(blobName).uploadId(result.uploadId()));
@@ -2043,6 +3577,18 @@ public final class AwsSdkTest {
             // some backends return a generic 404 instead of NoSuchBucket
             assertThat(e.statusCode()).isEqualTo(404);
         }
+    }
+
+    @Test
+    public void testCreateMultipartUploadNoSuchBucket() throws Exception {
+        String missing = createRandomContainerName();
+        assertThatThrownBy(() -> client.createMultipartUpload(
+                b -> b.bucket(missing).key("key")))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(404);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("NoSuchBucket");
+                });
     }
 
     @Test
@@ -2103,8 +3649,9 @@ public final class AwsSdkTest {
 
     @Test
     public void testContainerCreateDelete() throws Exception {
-        assumeTrue(blobStoreEndpoint.getPort() != LOCALSTACK_PORT);
-        // LocalStack in us-east-1 returns 200 OK for duplicate bucket creation (legacy S3 behavior)
+        // In us-east-1 S3 answers 200 to creating a bucket the caller
+        // already owns, and MiniStack follows it; elsewhere
+        // it answers BucketAlreadyOwnedByYou, as S3Proxy's own stores do.
         // https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html
         assumeTrue(!blobStoreType.equals("aws-s3"));
         String containerName2 = createRandomContainerName();
@@ -2139,8 +3686,11 @@ public final class AwsSdkTest {
 
     @Test
     public void testContainerCreateObjectLockEnabled() throws Exception {
-        // Object lock needs versioning, which S3Proxy does not implement.
-        // S3Proxy answers this itself, before the backend sees the request.
+        // A store without object lock cannot give the bucket what it asks
+        // for, and an ordinary bucket in its place would be less than
+        // that.  S3Proxy answers this itself, before the backend sees the
+        // request.  testObjectLock covers the stores that keep locks.
+        assumeTrue(!blobStore.supportsObjectLock());
         String containerName2 = createRandomContainerName();
         try {
             client.createBucket(b -> b.bucket(containerName2)
@@ -2365,12 +3915,6 @@ public final class AwsSdkTest {
      */
     @Test
     public void testBlobListV2StartAfterCommonPrefix() throws Exception {
-        // LocalStack measures start-after against the keys rolled up behind
-        // the prefix rather than the prefix it reported, so it hands back
-        // the group the caller has just paged past.  Its own list-objects
-        // marker skips that group, as S3 does.
-        assumeTrue(blobStoreEndpoint.getPort() != LOCALSTACK_PORT);
-
         putBlob(containerName, "boo/bar", BYTE_SOURCE);
         putBlob(containerName, "boo/baz", BYTE_SOURCE);
         putBlob(containerName, "cquux/thud", BYTE_SOURCE);
@@ -2447,6 +3991,253 @@ public final class AwsSdkTest {
         client.deleteObject(b -> b.bucket(containerName).key(blobName));
     }
 
+    /**
+     * A PUT that is refused stores nothing, and that includes the prefixes
+     * of its key: the nio2 stores left the directories they had made for
+     * it, which listed as common prefixes and held DeleteBucket to 409.
+     */
+    @Test
+    public void testFailedPutLeavesNoPrefix() throws Exception {
+        try {
+            client.putObject(b -> b.bucket(containerName)
+                    .key("failed-put/dir/key")
+                    // the digest of no bytes
+                    .contentMD5("1B2M2Y8AsgTpgAmY7PhCfg=="),
+                    RequestBody.fromString("content"));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+        }
+
+        var listing = client.listObjectsV2(b -> b.bucket(containerName)
+                .delimiter("/"));
+        assertThat(listing.commonPrefixes()).isEmpty();
+        assertThat(listing.contents()).isEmpty();
+    }
+
+    /**
+     * A key ending in a slash is a directory on the nio2 stores, which keeps
+     * no content, but its body is verified like any other: the stores
+     * answered without reading it, so a digest that did not describe the
+     * body was accepted and reported as the checksum of the marker.
+     */
+    @Test
+    public void testDirectoryMarkerBodyIsVerified() throws Exception {
+        assumeTrue(Quirks.NIO2_BACKENDS.contains(blobStoreType));
+
+        String marker = "verified-marker/";
+        // A marker with content is refused, since 083c501 for the content
+        // itself, before or after its digest is looked at.
+        try {
+            client.putObject(b -> b.bucket(containerName).key(marker)
+                    // the digest of no bytes
+                    .contentMD5("1B2M2Y8AsgTpgAmY7PhCfg=="),
+                    RequestBody.fromString("content"));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+        }
+        // An empty one is held to its digest: this is the SHA-256 of
+        // "content", which an empty marker would have reported as its own.
+        try {
+            client.putObject(b -> b.bucket(containerName).key(marker)
+                    .checksumSHA256(
+                            "7XACtDnprIRfIjV9giusFERzD722AW0+yUMil7nsn3M="),
+                    RequestBody.empty());
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo("BadDigest");
+        }
+
+        var listing = client.listObjectsV2(b -> b.bucket(containerName)
+                .delimiter("/"));
+        assertThat(listing.commonPrefixes()).isEmpty();
+        assertThat(listing.contents()).isEmpty();
+    }
+
+    /**
+     * Nor does a directory marker answer for content it did not keep: a
+     * checksum that is right for a body the store dropped is wrong for the
+     * empty object a read finds, and so is one left by an earlier marker.
+     */
+    @Test
+    public void testDirectoryMarkerChecksumDescribesMarker() throws Exception {
+        assumeTrue(Quirks.NIO2_BACKENDS.contains(blobStoreType));
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        String marker = "checksum-marker/";
+        var content = "content".getBytes(StandardCharsets.UTF_8);
+        // a body the marker cannot keep is refused, its checksum with it
+        assertThatThrownBy(() -> client.putObject(b -> b
+                .bucket(containerName).key(marker)
+                .checksumSHA256(Base64.getEncoder().encodeToString(
+                        Hashing.sha256().hashBytes(content).asBytes())),
+                RequestBody.fromBytes(content)))
+                .isInstanceOfSatisfying(S3Exception.class,
+                        e -> assertThat(e.statusCode()).isEqualTo(400));
+        HeadObjectResponse metadata;
+
+        // the checksum of no bytes does describe the marker
+        String emptySha256 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        client.putObject(b -> b.bucket(containerName).key(marker)
+                .checksumSHA256(emptySha256), RequestBody.empty());
+        metadata = client.headObject(b -> b.bucket(containerName).key(marker)
+                .checksumMode(ChecksumMode.ENABLED));
+        assertThat(metadata.checksumSHA256()).isEqualTo(emptySha256);
+
+        // and goes when the marker is written again without it
+        String emptyCrc32 = "AAAAAA==";
+        client.putObject(b -> b.bucket(containerName).key(marker)
+                .checksumCRC32(emptyCrc32), RequestBody.empty());
+        metadata = client.headObject(b -> b.bucket(containerName).key(marker)
+                .checksumMode(ChecksumMode.ENABLED));
+        assertThat(metadata.checksumSHA256()).isNull();
+        assertThat(metadata.checksumCRC32()).isEqualTo(emptyCrc32);
+    }
+
+    /**
+     * The names a store keeps for itself are reserved at the top of a
+     * bucket.  Under a prefix they are keys like any other: the nio2 stores
+     * accepted such a PUT and then left the object out of every listing.
+     */
+    @Test
+    public void testReservedNameUnderPrefixIsListed() throws Exception {
+        var keys = List.of("dir/.mpus-key", "dir/.s3proxy-slash",
+                "dir/.s3proxy-versions");
+        for (String key : keys) {
+            client.putObject(b -> b.bucket(containerName).key(key),
+                    RequestBody.fromString("content"));
+        }
+
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName))
+                .contents()).extracting(S3Object::key)
+                .containsExactlyElementsOf(keys);
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName)
+                .prefix("dir/").delimiter("/"))
+                .contents()).extracting(S3Object::key)
+                .containsExactlyElementsOf(keys);
+    }
+
+    /**
+     * "key" and "key/" are two keys.  A filesystem cannot hold both, and a
+     * store on one may refuse the second, but whatever it does with "key/"
+     * must leave the object "key" alone: the nio2 stores resolved both to
+     * one file, so a PUT of "key/" rewrote the object's ETag, a GET of it
+     * returned the object and a DELETE of it deleted the object.
+     */
+    @Test
+    public void testTrailingSlashKeyIsNotTheObject() throws Exception {
+        String key = "slash-is-not-the-object";
+        String slashKey = key + "/";
+        client.putObject(b -> b.bucket(containerName).key(key),
+                RequestBody.fromString("content"));
+        String eTag = client.headObject(b -> b.bucket(containerName)
+                .key(key)).eTag();
+
+        boolean stored;
+        try {
+            client.putObject(b -> b.bucket(containerName).key(slashKey),
+                    RequestBody.empty());
+            stored = true;
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+            stored = false;
+        }
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key(key)).eTag()).isEqualTo(eTag);
+
+        if (stored) {
+            assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                    .key(slashKey)).asByteArray()).isEmpty();
+        } else {
+            try {
+                client.getObjectAsBytes(b -> b.bucket(containerName)
+                        .key(slashKey));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(404);
+            }
+        }
+
+        client.deleteObject(b -> b.bucket(containerName).key(slashKey));
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(key)).asUtf8String()).isEqualTo("content");
+    }
+
+    /**
+     * "key" and "key/name" are two keys as well.  A store on a filesystem
+     * may refuse the second, which needs a directory where the object is,
+     * but must leave the object "key" alone: where the filesystem keeps no
+     * extended attributes, as behind sftp, the nio2 stores failed the PUT
+     * and then removed the object as an empty directory the PUT had made.
+     */
+    @Test
+    public void testKeyUnderAnObjectIsNotTheObject() throws Exception {
+        String key = "object-is-not-a-prefix";
+        client.putObject(b -> b.bucket(containerName).key(key),
+                RequestBody.fromString("content"));
+
+        try {
+            client.putObject(b -> b.bucket(containerName).key(key + "/name"),
+                    RequestBody.fromString("below"));
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+        }
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(key)).asUtf8String()).isEqualTo("content");
+    }
+
+    /**
+     * The other way about: whatever a store does with "key" must leave the
+     * object "key/" alone.  The nio2 stores keep "key/" as a directory and
+     * publish "key" by renaming a file onto that path, which rename(2)
+     * refuses but REPLACE_EXISTING may carry out by deleting an empty
+     * directory: on the transient store a PUT of "key" deleted "key/".
+     */
+    @Test
+    public void testObjectIsNotTheTrailingSlashKey() throws Exception {
+        // a directory marker is a directory plus an xattr, which sftp
+        // cannot keep
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        String key = "object-is-not-the-slash-key";
+        String slashKey = key + "/";
+        client.putObject(b -> b.bucket(containerName).key(slashKey)
+                .metadata(Map.of("department", "finance")),
+                RequestBody.empty());
+
+        boolean stored;
+        try {
+            client.putObject(b -> b.bucket(containerName).key(key),
+                    RequestBody.fromString("content"));
+            stored = true;
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+            stored = false;
+        }
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key(slashKey)).metadata())
+                .containsEntry("department", "finance");
+
+        if (stored) {
+            assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                    .key(key)).asUtf8String()).isEqualTo("content");
+        } else {
+            try {
+                client.getObjectAsBytes(b -> b.bucket(containerName)
+                        .key(key));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(404);
+            }
+            // nor is the directory lost to the keys below it
+            client.putObject(b -> b.bucket(containerName)
+                    .key(slashKey + "below"),
+                    RequestBody.fromString("content"));
+        }
+    }
+
     @Test
     public void testDirectoryMarkerWithoutTrailingSlash() throws Exception {
         // Real S3 distinguishes "foo" from "foo/" as literal keys. The
@@ -2511,6 +4302,9 @@ public final class AwsSdkTest {
         // must succeed and remove only the marker, not fail with 500 because
         // the underlying directory is non-empty.
         assumeTrue(Quirks.NIO2_BACKENDS.contains(blobStoreType));
+        // a directory marker is a directory plus an xattr, which sftp
+        // cannot keep, so it refuses the marker
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
 
         String marker = "testdir-9142/";
         client.putObject(b -> b.bucket(containerName).key(marker),
@@ -2534,6 +4328,41 @@ public final class AwsSdkTest {
         assertThat(client.headObject(
                 b -> b.bucket(containerName).key(marker + "child")))
                 .isNotNull();
+    }
+
+    @Test
+    public void testDirectoryMarkerMetadataIsReplaced() throws Exception {
+        // A marker is the directory itself and its attributes are written in
+        // place.  Neither overwriting the marker nor deleting it from above
+        // the keys that keep its directory may leave the old metadata to be
+        // served with the next marker stored there.
+        assumeTrue(Quirks.NIO2_BACKENDS.contains(blobStoreType));
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        String marker = "testdir-stale-metadata/";
+        client.putObject(b -> b.bucket(containerName).key(marker)
+                .contentDisposition("attachment; filename=old")
+                .metadata(Map.of("old", "value")),
+                RequestBody.empty());
+        putBlob(containerName, marker + "child", BYTE_SOURCE);
+
+        client.putObject(b -> b.bucket(containerName).key(marker)
+                .cacheControl("no-store")
+                .metadata(Map.of("new", "value")),
+                RequestBody.empty());
+        HeadObjectResponse overwritten = client.headObject(
+                b -> b.bucket(containerName).key(marker));
+        assertThat(overwritten.metadata()).isEqualTo(Map.of("new", "value"));
+        assertThat(overwritten.contentDisposition()).isNull();
+        assertThat(overwritten.cacheControl()).isEqualTo("no-store");
+
+        client.deleteObject(b -> b.bucket(containerName).key(marker));
+        client.putObject(b -> b.bucket(containerName).key(marker),
+                RequestBody.empty());
+        HeadObjectResponse recreated = client.headObject(
+                b -> b.bucket(containerName).key(marker));
+        assertThat(recreated.metadata()).isEmpty();
+        assertThat(recreated.cacheControl()).isNull();
     }
 
     @Test
@@ -2655,11 +4484,46 @@ public final class AwsSdkTest {
         assertThat(meta.contentLength()).isEqualTo(0L);
         assertThat(meta.metadata()).containsEntry("mode", "16832");
 
-        // The reserved backing store is hidden: "/" is not enumerated.
+        // The reserved backing store is hidden, but the key it stands for
+        // is listed like any other: an object no listing shows is one its
+        // owner cannot find to delete, and the bucket cannot be deleted
+        // around it.
         ListObjectsV2Response list = client.listObjectsV2(
                 b -> b.bucket(containerName));
         assertThat(list.contents().stream().map(S3Object::key))
+                .containsExactly("/", "sibling.txt");
+        assertThat(list.contents().get(0).size()).isEqualTo(0L);
+        list = client.listObjectsV2(
+                b -> b.bucket(containerName).delimiter("/"));
+        assertThat(list.commonPrefixes()).extracting(CommonPrefix::prefix)
+                .containsExactly("/");
+        assertThat(list.contents().stream().map(S3Object::key))
                 .containsExactly("sibling.txt");
+        // as the prefix itself it is an object, whatever the delimiter
+        list = client.listObjectsV2(
+                b -> b.bucket(containerName).prefix("/").delimiter("/"));
+        assertThat(list.commonPrefixes()).isEmpty();
+        assertThat(list.contents().stream().map(S3Object::key))
+                .containsExactly("/");
+        // and it keeps its place in the order when a listing is paged
+        assertThat(client.listObjectsV2(
+                b -> b.bucket(containerName).startAfter("/")).contents()
+                .stream().map(S3Object::key)).containsExactly("sibling.txt");
+        // ListObjectVersions takes what is current from the same listing
+        if (blobStore.supportsVersioning()) {
+            assertThat(client.listObjectVersions(
+                    b -> b.bucket(containerName)).versions())
+                    .extracting(version -> version.key())
+                    .containsExactly("/", "sibling.txt");
+        }
+        // the backing store's own name matches no prefix
+        for (String prefix : List.of(".s3proxy-s", ".s3proxy-slash",
+                ".s3proxy-slash/")) {
+            list = client.listObjectsV2(
+                    b -> b.bucket(containerName).prefix(prefix));
+            assertThat(list.contents()).isEmpty();
+            assertThat(list.commonPrefixes()).isEmpty();
+        }
 
         // DELETE "/" removes only that object, never the bucket or the sibling.
         blobStore.removeBlob(containerName, "/");
@@ -2680,11 +4544,315 @@ public final class AwsSdkTest {
     }
 
     @Test
+    public void testSlashKeyDoesNotKeepBucketFromDelete() throws Exception {
+        // The key "/" was left out of every listing, so a bucket holding it
+        // listed as empty while DeleteBucket refused it as not.  Emptying a
+        // bucket from its listing has to be enough to delete it.
+        assumeTrue(Quirks.NIO2_BACKENDS.contains(blobStoreType));
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        blobStore.putBlob(TestUtils.putRequest(containerName, "/",
+                ByteSource.empty()), ByteSource.empty().openStream());
+
+        ListObjectsV2Response list = client.listObjectsV2(
+                b -> b.bucket(containerName));
+        assertThat(list.contents().stream().map(S3Object::key))
+                .containsExactly("/");
+        for (S3Object object : list.contents()) {
+            blobStore.removeBlob(containerName, object.key());
+        }
+        client.deleteBucket(b -> b.bucket(containerName));
+        assertThat(blobStore.containerExists(containerName)).isFalse();
+    }
+
+    /**
+     * If-Match and If-None-Match on a copy guard the destination, in the
+     * forms S3 takes: an If-Match naming an ETag and If-None-Match: *.
+     * Every store that judges them is covered; the rest refuse the request.
+     */
+    @Test
+    public void testCopyObjectDestinationConditions() throws Exception {
+        // Swift and sftp judge no condition on a copy
+        assumeTrue(!blobStoreType.equals("openstack-swift") &&
+                !blobStoreType.equals("sftp"));
+        String source = "testCopyObjectDestinationConditions-source";
+        String dest = "testCopyObjectDestinationConditions-dest";
+        String sourceETag = client.putObject(
+                b -> b.bucket(containerName).key(source),
+                RequestBody.fromString("new")).eTag();
+
+        // nothing there to have matched
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(source)
+                .destinationBucket(containerName).destinationKey(dest)
+                .ifMatch(sourceETag)))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(
+                        ((S3Exception) thrown).statusCode()).isEqualTo(404));
+
+        // If-None-Match: * writes a destination that is not there
+        client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(source)
+                .destinationBucket(containerName).destinationKey(dest)
+                .ifNoneMatch("*"));
+        // and refuses one that is
+        String destETag = client.putObject(
+                b -> b.bucket(containerName).key(dest),
+                RequestBody.fromString("old")).eTag();
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(source)
+                .destinationBucket(containerName).destinationKey(dest)
+                .ifNoneMatch("*")))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(
+                        ((S3Exception) thrown).statusCode()).isEqualTo(412));
+
+        // an ETag the destination does not have
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(source)
+                .destinationBucket(containerName).destinationKey(dest)
+                .ifMatch("\"0123456789abcdef0123456789abcdef\"")))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(
+                        ((S3Exception) thrown).statusCode()).isEqualTo(412));
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(dest)).asUtf8String()).isEqualTo("old");
+
+        // and the one it has
+        client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(source)
+                .destinationBucket(containerName).destinationKey(dest)
+                .ifMatch(destETag));
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(dest)).asUtf8String()).isEqualTo("new");
+    }
+
+    /**
+     * The ETag a copy reports is the ETag of the object it left.  azureblob
+     * set a REPLACE copy's metadata in a second request, which changes the
+     * ETag, so the one in the response had already gone stale.
+     */
+    @Test
+    public void testCopyObjectReplaceReportsItsETag() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("replace-source")
+                .metadata(Map.of("from", "source")),
+                RequestBody.fromString("content"));
+
+        var copy = client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("replace-source").destinationBucket(containerName)
+                .destinationKey("replace-copy")
+                .metadataDirective("REPLACE")
+                .metadata(Map.of("to", "copy")));
+
+        var head = client.headObject(b -> b.bucket(containerName)
+                .key("replace-copy"));
+        // sftp keeps none of an object's metadata
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            assertThat(head.metadata()).containsExactly(
+                    Map.entry("to", "copy"));
+        }
+        assertThat(copy.copyObjectResult().eTag()).isEqualTo(head.eTag());
+    }
+
+    /** The bucket is what is missing, not the source, which is there. */
+    @Test
+    public void testCopyObjectToAMissingBucket() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("copy-source"),
+                RequestBody.fromString("content"));
+        String missing = createRandomContainerName();
+        for (String directive : List.of("COPY", "REPLACE")) {
+            assertThatThrownBy(() -> client.copyObject(b -> b
+                    .sourceBucket(containerName).sourceKey("copy-source")
+                    .destinationBucket(missing).destinationKey("copy")
+                    .metadataDirective(directive)))
+                    .as(directive)
+                    .isInstanceOfSatisfying(S3Exception.class, e -> {
+                        assertThat(e.statusCode()).isEqualTo(404);
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("NoSuchBucket");
+                    });
+        }
+    }
+
+    /**
+     * REPLACE replaces the content headers with the rest of the metadata: S3
+     * clears those the copy does not name.  Azure kept all of the source's,
+     * and Swift its Cache-Control and Expires.
+     */
+    @Test
+    public void testCopyObjectReplaceDropsContentHeaders() throws Exception {
+        boolean emulated = blobStoreEndpoint.startsWith("http:");
+        // fake-gcs-server keeps those a copy does not name, unlike GCS
+        assumeTrue(!blobStoreType.equals("google-cloud-storage") ||
+                !emulated);
+
+        client.putObject(b -> b.bucket(containerName).key("headers-source")
+                .cacheControl("max-age=3600")
+                .contentDisposition("attachment; filename=old.jpg")
+                .contentEncoding("compress")
+                .contentLanguage("fr")
+                .contentType("text/plain")
+                .expires(Instant.parse("2040-01-01T00:00:00Z")),
+                RequestBody.fromString("content"));
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("headers-source").destinationBucket(containerName)
+                .destinationKey("headers-copy")
+                .metadataDirective("REPLACE")
+                .contentType("text/html"));
+
+        var head = client.headObject(b -> b.bucket(containerName)
+                .key("headers-copy"));
+        assertThat(head.cacheControl()).isNull();
+        assertThat(head.contentDisposition()).isNull();
+        // MiniStack keeps this one, unlike S3
+        if (!blobStoreType.equals("aws-s3") || !emulated) {
+            assertThat(head.contentEncoding()).isNull();
+        }
+        assertThat(head.contentLanguage()).isNull();
+        assertThat(head.expiresString()).isNull();
+        // sftp keeps none of an object's metadata
+        if (!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType)) {
+            assertThat(head.contentType()).isEqualTo("text/html");
+        }
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("headers-copy")).asUtf8String()).isEqualTo("content");
+    }
+
+    /**
+     * A copy that replaces the metadata may not set the entry this proxy
+     * keeps a validated checksum under, which a checksum-mode read reports
+     * back as the object's checksum.
+     */
+    @Test
+    public void testCopyObjectReplaceCannotForgeAChecksum() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("forge-source"),
+                RequestBody.fromString("content"));
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("forge-source").destinationBucket(containerName)
+                .destinationKey("forge-copy")
+                .metadataDirective("REPLACE")
+                .metadata(Map.of("s3proxy_checksum_crc32", "AAAAAA==")));
+
+        var head = client.headObject(b -> b.bucket(containerName)
+                .key("forge-copy").checksumMode(ChecksumMode.ENABLED));
+        assertThat(head.checksumCRC32()).isNotEqualTo("AAAAAA==");
+        assertThat(head.metadata()).isEmpty();
+    }
+
+    /**
+     * Expires is metadata like the other content headers, kept by a copy
+     * and replaced by one that replaces; the storage class is the copy's
+     * own.  The nio2 stores carried neither.
+     */
+    @Test
+    public void testCopyObjectExpiresAndStorageClass() throws Exception {
+        assumeTrue(blobStoreType.equals("transient") ||
+                blobStoreType.equals("filesystem"));
+
+        var expires = Instant.parse("2040-01-01T00:00:00Z");
+        var later = Instant.parse("2050-01-01T00:00:00Z");
+        client.putObject(b -> b.bucket(containerName).key("expires-source")
+                .expires(expires).storageClass(StorageClass.STANDARD_IA),
+                RequestBody.fromString("content"));
+        String expiresString = client.headObject(b -> b
+                .bucket(containerName).key("expires-source"))
+                .expiresString();
+        assertThat(expiresString).isNotNull();
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("expires-source").destinationBucket(containerName)
+                .destinationKey("expires-copy"));
+        var copy = client.headObject(b -> b.bucket(containerName)
+                .key("expires-copy"));
+        assertThat(copy.expiresString()).isEqualTo(expiresString);
+        // not the source's: a copy rests in STANDARD unless it asks
+        assertThat(copy.storageClass()).isNotEqualTo(
+                StorageClass.STANDARD_IA);
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("expires-source").destinationBucket(containerName)
+                .destinationKey("expires-replace")
+                .metadataDirective("REPLACE").expires(later)
+                .storageClass(StorageClass.GLACIER));
+        var replace = client.headObject(b -> b.bucket(containerName)
+                .key("expires-replace"));
+        assertThat(replace.expiresString()).isNotNull()
+                .isNotEqualTo(expiresString);
+        assertThat(replace.storageClass()).isEqualTo(StorageClass.GLACIER);
+    }
+
+    /** A copy into another storage class keeps the source's metadata. */
+    @Test
+    public void testCopyObjectStorageClassKeepsMetadata() throws Exception {
+        // As in testStorageClass
+        assumeTrue(!blobStoreType.equals("openstack-swift"));
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+        // fake-gcs-server drops the class that a copy names
+        assumeTrue(!blobStoreType.equals("google-cloud-storage") ||
+                !blobStoreEndpoint.startsWith("http:"));
+
+        client.putObject(b -> b.bucket(containerName).key("class-source")
+                .contentType("text/x-class").metadata(Map.of("k", "v")),
+                RequestBody.fromString("content"));
+        for (var directive : List.of("COPY", "REPLACE")) {
+            client.copyObject(b -> b.sourceBucket(containerName)
+                    .sourceKey("class-source")
+                    .destinationBucket(containerName)
+                    .destinationKey("class-copy")
+                    .metadataDirective(directive)
+                    .contentType("text/x-class").metadata(Map.of("k", "v"))
+                    .storageClass(StorageClass.STANDARD_IA));
+            var copy = client.headObject(b -> b.bucket(containerName)
+                    .key("class-copy"));
+            assertThat(copy.storageClass()).as(directive)
+                    .isEqualTo(StorageClass.STANDARD_IA);
+            assertThat(copy.contentType()).as(directive)
+                    .isEqualTo("text/x-class");
+            assertThat(copy.metadata()).as(directive)
+                    .containsEntry("k", "v");
+        }
+    }
+
+    @Test
+    public void testMultipartUploadPublicRead() throws Exception {
+        // NTFS has no permission bits for the store to keep an ACL in
+        assumeTrue(!TestUtils.filesystemOnWindows());
+        // Azure and Swift grant read at the container
+        assumeTrue(!blobStoreType.equals("azureblob") &&
+                !blobStoreType.equals("openstack-swift"));
+        TestUtils.allowAcls(blobStore, containerName);
+
+        // The access an upload is created with is the access the object it
+        // completes has, although the completion does not restate it.
+        String key = "multipart-public-read";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(key)
+                .acl(ObjectCannedACL.PUBLIC_READ)).uploadId();
+        var part = client.uploadPart(b -> b.bucket(containerName).key(key)
+                        .uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("content"));
+        client.completeMultipartUpload(b -> b.bucket(containerName).key(key)
+                .uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part.eTag()).build())
+                        .build()));
+
+        assertThat(blobStore.getBlobAccess(containerName, key))
+                .isEqualTo(ObjectCannedACL.PUBLIC_READ);
+    }
+
+    @Test
     public void testCopyObjectPublicRead() throws Exception {
+        // NTFS has no permission bits for the store to keep an ACL in
+        assumeTrue(!TestUtils.filesystemOnWindows());
         // Azure and Swift grant read at the container, so a per-blob ACL has
         // nowhere to live and the copy is refused instead.
         assumeTrue(!blobStoreType.equals("azureblob") &&
                 !blobStoreType.equals("openstack-swift"));
+        TestUtils.allowAcls(blobStore, containerName);
 
         client.putObject(b -> b.bucket(containerName).key("source"),
                 RequestBody.fromString("content"));
@@ -2703,8 +4871,321 @@ public final class AwsSdkTest {
                 .isEqualTo(ObjectCannedACL.PRIVATE);
     }
 
+    /**
+     * The AWS CLI names how a copy treats tags and annotations on every
+     * copy it makes, so S3's values for either must copy, and a value S3
+     * does not know is InvalidArgument.  See issue #1279.
+     */
+    @Test
+    public void testCopyObjectTaggingAndAnnotationDirectives()
+            throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("source"),
+                RequestBody.fromString("content"));
+
+        for (String tagging : List.of("COPY", "REPLACE")) {
+            for (String annotation : List.of("COPY", "EXCLUDE")) {
+                String key = "copy-" + tagging + "-" + annotation;
+                client.copyObject(b -> b.sourceBucket(containerName)
+                        .sourceKey("source").destinationBucket(containerName)
+                        .destinationKey(key)
+                        .taggingDirective(tagging)
+                        .annotationDirective(annotation));
+                assertThat(client.getObjectAsBytes(b -> b
+                        .bucket(containerName).key(key)).asUtf8String())
+                        .isEqualTo("content");
+            }
+        }
+
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("source")
+                .destinationBucket(containerName).destinationKey("bad")
+                .taggingDirective("MERGE")))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(400);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("InvalidArgument");
+                });
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("source")
+                .destinationBucket(containerName).destinationKey("bad")
+                .annotationDirective("REPLACE")))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(400);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("InvalidArgument");
+                });
+    }
+
+    /**
+     * aws-s3 relays the tags S3 holds rather than the empty set the stores
+     * without tags answer, so the AWS CLI carries them to a copy it makes
+     * in parts instead of dropping them.  A copy keeps them, as S3's does,
+     * unless the copy replaces them.  See issue #1279.
+     */
+    @Test
+    public void testGetObjectTaggingRelaysAwsS3Tags() throws Exception {
+        assumeTrue(blobStoreType.equals("aws-s3"));
+        // S3Proxy refuses to write tags, so the store writes them itself.
+        var content = ByteSource.wrap("content".getBytes(
+                StandardCharsets.UTF_8));
+        blobStore.putBlob(TestUtils.putRequest(containerName, "tagged",
+                content).toBuilder()
+                .tagging("color=blue")
+                .build(), content.openStream());
+        var expected = List.of(Tag.builder().key("color").value("blue")
+                .build());
+
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("tagged")).tagSet()).isEqualTo(expected);
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("tagged").destinationBucket(containerName)
+                .destinationKey("copied"));
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("copied")).tagSet()).isEqualTo(expected);
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("tagged").destinationBucket(containerName)
+                .destinationKey("replaced").taggingDirective("REPLACE"));
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("replaced")).tagSet()).isEmpty();
+    }
+
+    /**
+     * A write naming a query parameter its operation does not take is
+     * refused rather than performed as the plain write.  S3 keeps adding
+     * subresources -- ?annotation replaced and deleted objects before it was
+     * refused by name -- so one S3Proxy has never heard of must not
+     * overwrite or delete anything, and neither may one S3Proxy knows from
+     * another operation, such as ?acl on a DELETE.
+     */
+    @Test
+    public void testUnknownWriteParameterIsRefused() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("kept"),
+                RequestBody.fromString("content"));
+
+        for (String parameter : List.of("s3-feature-from-the-future",
+                "acl", "attributes")) {
+            assertThatThrownBy(() -> client.deleteObject(b -> b
+                    .bucket(containerName).key("kept")
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            parameter, ""))))
+                    .as(parameter)
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+        }
+        for (String parameter : List.of("s3-feature-from-the-future",
+                "attributes", "versioning")) {
+            assertThatThrownBy(() -> client.putObject(b -> b
+                    .bucket(containerName).key("kept")
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            parameter, "")),
+                    RequestBody.fromString("replaced")))
+                    .as(parameter)
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+        }
+        assertThatThrownBy(() -> client.createMultipartUpload(b -> b
+                .bucket(containerName).key("kept")
+                .overrideConfiguration(o -> o.putRawQueryParameter(
+                        "s3-feature-from-the-future", ""))))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThatThrownBy(() -> client.deleteBucket(b -> b
+                .bucket(containerName)
+                .overrideConfiguration(o -> o.putRawQueryParameter(
+                        "acl", ""))))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("kept")).asUtf8String()).isEqualTo("content");
+        assertThat(client.listMultipartUploads(b -> b.bucket(containerName))
+                .uploads()).isEmpty();
+
+        // A read is answered as it was: clients add parameters of their
+        // own to a GET, a cache buster for one, and S3 ignores them.
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("kept").overrideConfiguration(o -> o
+                        .putRawQueryParameter("v", "123")))
+                .asUtf8String()).isEqualTo("content");
+    }
+
+    /**
+     * S3Proxy keeps no annotations.  Before ?annotation was refused, putting
+     * one replaced the object with it, deleting one deleted the object, and
+     * listing them answered the object's bytes as a 500.
+     */
+    @Test
+    public void testAnnotationsAreRefusedAndLeaveTheObject() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("annotated"),
+                RequestBody.fromString("content"));
+
+        assertThatThrownBy(() -> client.putObjectAnnotation(b -> b
+                .bucket(containerName).key("annotated")
+                .annotationName("name"),
+                RequestBody.fromString("payload")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThatThrownBy(() -> client.listObjectAnnotations(b -> b
+                .bucket(containerName).key("annotated")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+        assertThatThrownBy(() -> client.deleteObjectAnnotation(b -> b
+                .bucket(containerName).key("annotated")
+                .annotationName("name")))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(501));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("annotated")).asUtf8String()).isEqualTo("content");
+    }
+
+    /**
+     * S3Proxy keeps no tags, so an object's are the empty set S3 answers for
+     * one never tagged, which is all the AWS CLI needs to copy it in parts,
+     * and a bucket's are S3's NoSuchTagSet.  Writing either is still
+     * refused.  See issue #1279.
+     */
+    @Test
+    public void testGetTaggingOfUntaggedObjectAndBucket() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("untagged"),
+                RequestBody.fromString("content"));
+
+        assertThat(client.getObjectTagging(b -> b.bucket(containerName)
+                .key("untagged")).tagSet()).isEmpty();
+        assertThatThrownBy(() -> client.getObjectTagging(b -> b
+                .bucket(containerName).key("missing")))
+                .isInstanceOf(NoSuchKeyException.class);
+        assertThatThrownBy(() -> client.getBucketTagging(b -> b
+                .bucket(containerName)))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(404);
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("NoSuchTagSet");
+                });
+        assertThatThrownBy(() -> client.getBucketTagging(b -> b
+                .bucket(containerName + "-missing")))
+                .isInstanceOf(NoSuchBucketException.class);
+
+        if (blobStore.supportsTagging()) {
+            return;
+        }
+        // A store that keeps no tags refuses every write of them rather
+        // than drop them: on the object, the bucket, or a write's own.
+        var tagging = Tagging.builder().tagSet(Tag.builder()
+                .key("k").value("v").build()).build();
+        List<ThrowableAssert.ThrowingCallable> writes = List.of(
+                () -> client.putObjectTagging(b -> b.bucket(containerName)
+                        .key("untagged").tagging(tagging)),
+                () -> client.deleteObjectTagging(b -> b
+                        .bucket(containerName).key("untagged")),
+                () -> client.putBucketTagging(b -> b.bucket(containerName)
+                        .tagging(tagging)),
+                () -> client.deleteBucketTagging(b -> b
+                        .bucket(containerName)),
+                () -> client.putObject(b -> b.bucket(containerName)
+                        .key("untagged").tagging("k=v"),
+                        RequestBody.fromString("replaced")),
+                () -> client.copyObject(b -> b.sourceBucket(containerName)
+                        .sourceKey("untagged")
+                        .destinationBucket(containerName)
+                        .destinationKey("untagged-copy")
+                        .taggingDirective("REPLACE").tagging("k=v")),
+                () -> client.createMultipartUpload(b -> b
+                        .bucket(containerName).key("untagged-upload")
+                        .tagging("k=v")));
+        for (var write : writes) {
+            assertThatThrownBy(write)
+                    .isInstanceOfSatisfying(S3Exception.class, e ->
+                            assertThat(e.statusCode()).isEqualTo(501));
+        }
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("untagged")).asUtf8String()).isEqualTo("content");
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName))
+                .contents()).hasSize(1);
+        assertThat(client.listMultipartUploads(b -> b.bucket(containerName))
+                .uploads()).isEmpty();
+    }
+
+    /**
+     * A store that keeps tags, aws-s3, is handed every write of them: a
+     * put's, a multipart upload's and a copy's own, and the object's and
+     * the bucket's tag sets.  See issue #1279.
+     */
+    @Test
+    public void testTaggingWrites() throws Exception {
+        assumeTrue(blobStore.supportsTagging());
+
+        client.putObject(b -> b.bucket(containerName).key("put")
+                .tagging("a=1&b=two%20words"),
+                RequestBody.fromString("content"));
+        assertThat(objectTags("put")).containsExactlyInAnyOrder(
+                Map.entry("a", "1"), Map.entry("b", "two words"));
+
+        client.putObjectTagging(b -> b.bucket(containerName).key("put")
+                .tagging(Tagging.builder().tagSet(Tag.builder().key("c")
+                        .value("3").build()).build()));
+        assertThat(objectTags("put")).containsExactly(Map.entry("c", "3"));
+        client.deleteObjectTagging(b -> b.bucket(containerName).key("put"));
+        assertThat(objectTags("put")).isEmpty();
+
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("upload").tagging("d=4"))
+                .uploadId();
+        var part = client.uploadPart(b -> b.bucket(containerName)
+                .key("upload").uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("content"));
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key("upload").uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part.eTag()).build())
+                        .build()));
+        assertThat(objectTags("upload")).containsExactly(Map.entry("d", "4"));
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("upload").destinationBucket(containerName)
+                .destinationKey("copy").taggingDirective("REPLACE")
+                .tagging("e=5"));
+        assertThat(objectTags("copy")).containsExactly(Map.entry("e", "5"));
+
+        client.putBucketTagging(b -> b.bucket(containerName)
+                .tagging(Tagging.builder().tagSet(Tag.builder().key("f")
+                        .value("6").build()).build()));
+        assertThat(client.getBucketTagging(b -> b.bucket(containerName))
+                .tagSet()).containsExactly(Tag.builder().key("f").value("6")
+                        .build());
+        client.deleteBucketTagging(b -> b.bucket(containerName));
+        assertThatThrownBy(() -> client.getBucketTagging(b -> b
+                .bucket(containerName)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.awsErrorDetails().errorCode())
+                                .isEqualTo("NoSuchTagSet"));
+    }
+
+    private List<Map.Entry<String, String>> objectTags(String key) {
+        return client.getObjectTagging(b -> b.bucket(containerName).key(key))
+                .tagSet().stream()
+                .map(tag -> Map.entry(tag.key(), tag.value()))
+                .toList();
+    }
+
+    /**
+     * The ownership a CreateBucket naming an ACL needs on a store that keeps
+     * S3's setting for it, since a bucket there takes no ACL unless it says
+     * so; null elsewhere.  S3 itself also blocks public access on a new
+     * bucket and so refuses a public ACL at creation regardless, which the
+     * emulators these tests run against do not.
+     */
+    private @Nullable ObjectOwnership objectWriterIfControlled() {
+        return blobStore.supportsBucketAccessControls() ?
+                ObjectOwnership.OBJECT_WRITER : null;
+    }
+
     @Test
     public void testCreateContainerPublicRead() throws Exception {
+        // NTFS has no permission bits for the store to keep an ACL in
+        assumeTrue(!TestUtils.filesystemOnWindows());
         // The access a container is created with must be the access it has.
         // Backends that carry it in a second call after the create can report
         // success having applied only the first half.
@@ -2712,6 +5193,7 @@ public final class AwsSdkTest {
         blobStore.createContainer(CreateBucketRequest.builder()
                 .bucket(publicContainer)
                 .acl(BucketCannedACL.PUBLIC_READ)
+                .objectOwnership(objectWriterIfControlled())
                 .build());
         try {
             assertThat(blobStore.getContainerAccess(publicContainer))
@@ -2723,11 +5205,14 @@ public final class AwsSdkTest {
 
     @Test
     public void testCreateContainerPublicReadWrite() throws Exception {
+        // NTFS has no permission bits for the store to keep an ACL in
+        assumeTrue(!TestUtils.filesystemOnWindows());
         assumeTrue(!Quirks.NO_PUBLIC_WRITE_ACCESS.contains(blobStoreType));
         String publicContainer = createRandomContainerName();
         blobStore.createContainer(CreateBucketRequest.builder()
                 .bucket(publicContainer)
                 .acl(BucketCannedACL.PUBLIC_READ_WRITE)
+                .objectOwnership(objectWriterIfControlled())
                 .build());
         try {
             assertThat(blobStore.getContainerAccess(publicContainer))
@@ -2739,8 +5224,11 @@ public final class AwsSdkTest {
 
     @Test
     public void testPublicReadWriteBucketAnonymousWrite() throws Exception {
+        // NTFS has no permission bits for the store to keep an ACL in
+        assumeTrue(!TestUtils.filesystemOnWindows());
         assumeTrue(!Quirks.NO_PUBLIC_WRITE_ACCESS.contains(blobStoreType));
 
+        TestUtils.allowAcls(blobStore, containerName);
         client.putBucketAcl(b -> b.bucket(containerName)
                 .acl(BucketCannedACL.PUBLIC_READ_WRITE));
 
@@ -2773,6 +5261,7 @@ public final class AwsSdkTest {
     public void testPublicReadBucketRefusesAnonymousWrite() throws Exception {
         // The write half is granted by public-read-write alone; a merely
         // readable bucket must go on refusing anonymous writes.
+        TestUtils.allowAcls(blobStore, containerName);
         client.putBucketAcl(b -> b.bucket(containerName)
                 .acl(BucketCannedACL.PUBLIC_READ));
 
@@ -2840,6 +5329,9 @@ public final class AwsSdkTest {
     public void testReservedSlashBlobNameRejected() throws Exception {
         // The reserved name backing "/" must not be addressable as an ordinary
         // key, or a client could interfere with the "/" object's storage.
+        // InvalidArgument, as for the store's other reserved names: the
+        // bare 400 it was had the frontend answer BadDigest, which a client
+        // retries.
         assumeTrue(Quirks.NIO2_BACKENDS.contains(blobStoreType));
 
         try {
@@ -2849,6 +5341,8 @@ public final class AwsSdkTest {
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
         } catch (S3Exception e) {
             assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("InvalidArgument");
         }
     }
 
@@ -2955,6 +5449,60 @@ public final class AwsSdkTest {
                 RequestBody.fromString("body"));
         assertThat(client.headObject(b -> b.bucket(containerName).key(blobName))
                 .contentEncoding()).isNull();
+    }
+
+    /**
+     * The CRT behind aws s3 cp states the object's size on every completion,
+     * which was refused NotImplemented as an unknown header.  A size the
+     * parts come to completes; another is refused, as on S3.
+     */
+    @Test
+    public void testMultipartUploadObjectSize() throws Exception {
+        String blobName = "multipart-upload-object-size";
+        CreateMultipartUploadResponse result = client.createMultipartUpload(
+                b -> b.bucket(containerName).key(blobName));
+        ByteSource byteSource = TestUtils.randomByteSource().slice(
+                0, MINIMUM_MULTIPART_SIZE + 1);
+        ByteSource byteSource1 = byteSource.slice(0, MINIMUM_MULTIPART_SIZE);
+        ByteSource byteSource2 = byteSource.slice(MINIMUM_MULTIPART_SIZE, 1);
+        long size = byteSource.size();
+        UploadPartResponse part1 = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName)
+                .uploadId(result.uploadId()).partNumber(1),
+                RequestBody.fromInputStream(byteSource1.openStream(),
+                        byteSource1.size()));
+        UploadPartResponse part2 = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName)
+                .uploadId(result.uploadId()).partNumber(2),
+                RequestBody.fromInputStream(byteSource2.openStream(),
+                        byteSource2.size()));
+        var completed = CompletedMultipartUpload.builder()
+                .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part1.eTag()).build(),
+                        CompletedPart.builder().partNumber(2)
+                                .eTag(part2.eTag()).build())
+                .build();
+
+        try {
+            client.completeMultipartUpload(b -> b
+                    .bucket(containerName).key(blobName)
+                    .uploadId(result.uploadId())
+                    .mpuObjectSize(size + 1)
+                    .multipartUpload(completed));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("InvalidRequest");
+        }
+
+        client.completeMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)
+                .uploadId(result.uploadId())
+                .mpuObjectSize(size)
+                .multipartUpload(completed));
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key(blobName)).contentLength()).isEqualTo(size);
     }
 
     @Test
@@ -3088,6 +5636,287 @@ public final class AwsSdkTest {
             try (InputStream expected = byteSource.openStream()) {
                 assertThat((InputStream) object).hasSameContentAs(expected);
             }
+        }
+    }
+
+    /**
+     * An upload ID is whatever the client sends, and a store that keeps an
+     * upload under a name must not take the name of an object for one:
+     * azureblob deleted the object an "upload ID" spelled.
+     */
+    @Test
+    public void testAbortMultipartUploadNamingAnObject() throws Exception {
+        String blobName = "abort-names-an-object";
+        client.putObject(b -> b.bucket(containerName).key(blobName),
+                RequestBody.fromString("content"));
+
+        try {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key("another-key").uploadId(blobName));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "NoSuchUpload");
+        }
+
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key(blobName)).contentLength()).isEqualTo(7);
+    }
+
+    /**
+     * A part refused for its Content-MD5 must leave the part it would have
+     * replaced as it was: azureblob compared the digest only after staging
+     * the block, so completing with the earlier part assembled the refused
+     * bytes.
+     */
+    @Test
+    public void testUploadPartBadDigestKeepsEarlierPart() throws Exception {
+        String blobName = "upload-part-bad-digest";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)).uploadId();
+        var good = client.uploadPart(b -> b.bucket(containerName)
+                .key(blobName).uploadId(uploadId).partNumber(1),
+                RequestBody.fromString("good"));
+
+        try {
+            // the MD5 of no bytes at all
+            client.uploadPart(b -> b.bucket(containerName).key(blobName)
+                    .uploadId(uploadId).partNumber(1)
+                    .contentMD5("1B2M2Y8AsgTpgAmY7PhCfg=="),
+                    RequestBody.fromString("evil"));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "BadDigest");
+        }
+
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key(blobName).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(good.eTag()).build())
+                        .build()));
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(blobName)).asUtf8String()).isEqualTo("good");
+    }
+
+    /**
+     * A part for an upload that was never created, or is over, is refused:
+     * there is nothing for it to become part of.
+     */
+    @Test
+    public void testUploadPartUnknownUpload() throws Exception {
+        // The other stores accept the part and keep it where no completion
+        // will find it.
+        assumeTrue(blobStoreType.equals("azureblob") ||
+                blobStoreType.equals("google-cloud-storage"));
+
+        String blobName = "upload-part-unknown-upload";
+        String aborted = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)).uploadId();
+        client.abortMultipartUpload(b -> b.bucket(containerName)
+                .key(blobName).uploadId(aborted));
+
+        for (String uploadId : List.of("bogus", aborted)) {
+            try {
+                client.uploadPart(b -> b.bucket(containerName).key(blobName)
+                        .uploadId(uploadId).partNumber(1),
+                        RequestBody.fromString("content"));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(404);
+                assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                        "NoSuchUpload");
+            }
+        }
+
+        // nor is a part copied from another object
+        assumeTrue(blobStoreType.equals("google-cloud-storage"));
+        client.putObject(b -> b.bucket(containerName).key(blobName),
+                RequestBody.fromString("content"));
+        for (String uploadId : List.of("bogus", aborted)) {
+            try {
+                client.uploadPartCopy(b -> b
+                        .sourceBucket(containerName).sourceKey(blobName)
+                        .destinationBucket(containerName)
+                        .destinationKey(blobName)
+                        .uploadId(uploadId).partNumber(1));
+                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+            } catch (S3Exception e) {
+                assertThat(e.statusCode()).isEqualTo(404);
+                assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                        "NoSuchUpload");
+            }
+        }
+    }
+
+    /**
+     * An upload may consist of a single part of no bytes, which is how some
+     * clients write an empty object.  azureblob cannot stage an empty block
+     * and answered 500.
+     */
+    @Test
+    public void testMultipartUploadEmptyPart() throws Exception {
+        String blobName = "multipart-upload-empty-part";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)).uploadId();
+        UploadPartResponse part = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName).uploadId(uploadId)
+                .partNumber(1), RequestBody.empty());
+
+        assertThat(client.listParts(b -> b.bucket(containerName)
+                .key(blobName).uploadId(uploadId)).parts())
+                .extracting(p -> p.size()).containsExactly(0L);
+
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key(blobName).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part.eTag()).build())
+                        .build()));
+
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key(blobName)).contentLength()).isZero();
+    }
+
+    /** Nor does an empty last part add to, or take from, the ones before. */
+    @Test
+    public void testMultipartUploadEmptyLastPart() throws Exception {
+        String blobName = "multipart-upload-empty-last-part";
+        var content = new byte[(int) MINIMUM_MULTIPART_SIZE];
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)).uploadId();
+        UploadPartResponse first = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName).uploadId(uploadId)
+                .partNumber(1), RequestBody.fromBytes(content));
+        UploadPartResponse last = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName).uploadId(uploadId)
+                .partNumber(2), RequestBody.empty());
+
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key(blobName).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                        .eTag(first.eTag()).build(),
+                                CompletedPart.builder().partNumber(2)
+                                        .eTag(last.eTag()).build())
+                        .build()));
+
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key(blobName)).contentLength())
+                .isEqualTo(MINIMUM_MULTIPART_SIZE);
+    }
+
+    /**
+     * A part sent after its upload was completed has nothing to join, and
+     * must not reach the finished object: openstack-swift keeps a completed
+     * upload's parts as the object's segments, and wrote the late part over
+     * one of them.
+     */
+    @Test
+    public void testUploadPartAfterComplete() throws Exception {
+        // The other stores accept the part, though to no effect.
+        assumeTrue(blobStoreType.equals("openstack-swift") ||
+                blobStoreType.equals("azureblob") ||
+                blobStoreType.equals("google-cloud-storage"));
+
+        String blobName = "upload-part-after-complete";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)).uploadId();
+        UploadPartResponse part = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName).uploadId(uploadId)
+                .partNumber(1), RequestBody.fromString("first"));
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key(blobName).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part.eTag()).build())
+                        .build()));
+
+        try {
+            client.uploadPart(b -> b.bucket(containerName).key(blobName)
+                    .uploadId(uploadId).partNumber(1),
+                    RequestBody.fromString("later"));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "NoSuchUpload");
+        }
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(blobName)).asUtf8String()).isEqualTo("first");
+    }
+
+    /**
+     * ListMultipartUploads folds keys by the delimiter into common prefixes,
+     * selects by prefix, and pages by its markers, each entry once.  The
+     * delimiter used to be taken and ignored, every upload under a folder
+     * listed one by one.
+     */
+    @Test
+    public void testListMultipartUploadsDelimiterAndPaging() throws Exception {
+        // aws-s3 relays its backend's listing.  S3 folds, but a common
+        // prefix does not advance its next key marker: a page that ends in
+        // one names the last upload before it, or none at all, so the prefix
+        // comes again on the next page, and at one entry a page S3 never
+        // gets past it.  MiniStack does the same.  The other
+        // stores list each prefix once and resume after it.
+        boolean pagesPrefixes = !blobStoreType.equals("aws-s3");
+        for (String key : List.of("a", "dir/x", "dir/y", "dir/sub/z", "e",
+                "e")) {
+            client.createMultipartUpload(b -> b.bucket(containerName)
+                    .key(key));
+        }
+
+        var folded = client.listMultipartUploads(b -> b
+                .bucket(containerName).delimiter("/"));
+        assertThat(folded.uploads()).extracting(
+                software.amazon.awssdk.services.s3.model.MultipartUpload::key)
+                .containsExactly("a", "e", "e");
+        assertThat(folded.commonPrefixes()).extracting(CommonPrefix::prefix)
+                .containsExactly("dir/");
+        assertThat(folded.isTruncated()).isFalse();
+
+        var below = client.listMultipartUploads(b -> b.bucket(containerName)
+                .prefix("dir/").delimiter("/"));
+        assertThat(below.uploads()).extracting(
+                software.amazon.awssdk.services.s3.model.MultipartUpload::key)
+                .containsExactly("dir/x", "dir/y");
+        assertThat(below.commonPrefixes()).extracting(CommonPrefix::prefix)
+                .containsExactly("dir/sub/");
+
+        for (String delimiter : pagesPrefixes ?
+                new String[] {null, "/"} : new String[] {null}) {
+            var listed = new ArrayList<String>();
+            String keyMarker = null;
+            String uploadIdMarker = null;
+            // six entries at one a page, and a backend that cannot page
+            // on fails here rather than holding the lane forever
+            for (int pages = 0; ; ++pages) {
+                assertThat(pages).as("delimiter %s", delimiter)
+                        .isLessThan(7);
+                String km = keyMarker;
+                String um = uploadIdMarker;
+                var page = client.listMultipartUploads(b -> b
+                        .bucket(containerName).delimiter(delimiter)
+                        .maxUploads(1).keyMarker(km).uploadIdMarker(um));
+                assertThat(page.uploads().size() +
+                        page.commonPrefixes().size()).isLessThanOrEqualTo(1);
+                page.uploads().forEach(u -> listed.add(u.key()));
+                page.commonPrefixes().forEach(p -> listed.add(p.prefix()));
+                if (!page.isTruncated()) {
+                    break;
+                }
+                keyMarker = page.nextKeyMarker();
+                uploadIdMarker = page.nextUploadIdMarker();
+            }
+            assertThat(listed).as("delimiter %s", delimiter)
+                    .containsExactlyElementsOf(delimiter == null ?
+                            List.of("a", "dir/sub/z", "dir/x", "dir/y", "e",
+                                    "e") :
+                            List.of("a", "dir/", "e", "e"));
         }
     }
 
@@ -3536,9 +6365,6 @@ public final class AwsSdkTest {
         // 304 Not Modified.  Real S3 and Swift evaluate the wildcard natively;
         // google-cloud-storage, azureblob, and the nio2 backends
         // emulate the conditional inside s3proxy, which this also exercises.
-        // LocalStack does not implement the If-Match/If-None-Match "*"
-        // wildcard, returning 412 where real S3 returns 200/304.
-        assumeTrue(blobStoreEndpoint.getPort() != LOCALSTACK_PORT);
 
         String blobName = "blob-name";
         client.putObject(b -> b.bucket(containerName).key(blobName),
@@ -3565,7 +6391,7 @@ public final class AwsSdkTest {
     @Test
     public void testConditionalHeadWildcard() throws Exception {
         // As testConditionalGetWildcard, for the read that fetches only
-        // metadata.  No backend is excluded here, LocalStack included:
+        // metadata.  No backend is excluded here:
         // s3proxy settles a HEAD's conditions itself and never passes them
         // down, so the answer is its own whatever the store would have said.
         String blobName = "blob-name";
@@ -3588,6 +6414,137 @@ public final class AwsSdkTest {
         }
     }
 
+    /**
+     * A suffix range of no bytes, bytes=-0, cannot be satisfied, and S3
+     * answers it 416.  Any other suffix of an empty object is the whole of
+     * it, which RFC 9110 counts satisfiable and S3 answers 200 with the
+     * empty object and no Content-Range, since none can name a range of no
+     * bytes.  azureblob resolves a suffix against the blob's size itself
+     * and answered both 500.
+     */
+    @Test
+    public void testSuffixRangeOfNoBytes() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("range-empty"),
+                RequestBody.empty());
+        client.putObject(b -> b.bucket(containerName).key("range-full"),
+                RequestBody.fromString("content"));
+
+        assertThatThrownBy(() -> client.getObjectAsBytes(b -> b
+                .bucket(containerName).key("range-full").range("bytes=-0")))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(
+                        ((S3Exception) thrown).statusCode()).isEqualTo(416));
+
+        var empty = client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("range-empty").range("bytes=-5"));
+        assertThat(empty.response().sdkHttpResponse().statusCode())
+                .isEqualTo(200);
+        assertThat(empty.response().contentRange()).isNull();
+        assertThat(empty.asByteArray()).isEmpty();
+    }
+
+    /**
+     * Deleting an object that is not there succeeds; deleting one from a
+     * bucket that is not there does not.
+     */
+    @Test
+    public void testDeleteObjectInMissingBucket() throws Exception {
+
+        try {
+            client.deleteObject(b -> b.bucket(containerName + "-missing")
+                    .key("key"));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(404);
+            assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                    "NoSuchBucket");
+        }
+    }
+
+    /**
+     * The same of a batch, whose objects a backend may report missing alike
+     * whether or not their bucket is there.
+     */
+    @Test
+    public void testDeleteObjectsInMissingBucket() throws Exception {
+        var delete = Delete.builder().objects(
+                ObjectIdentifier.builder().key("first").build(),
+                ObjectIdentifier.builder().key("second").build()).build();
+
+        assertThat(client.deleteObjects(b -> b.bucket(containerName)
+                .delete(delete)).deleted()).hasSize(2);
+        assertThatThrownBy(() -> client.deleteObjects(b -> b
+                .bucket(containerName + "-missing").delete(delete)))
+                .isInstanceOfSatisfying(S3Exception.class, e -> {
+                    assertThat(e.statusCode()).isEqualTo(404);
+                    assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
+                            "NoSuchBucket");
+                });
+    }
+
+    /** HEAD reports the content headers an object was stored with. */
+    @Test
+    public void testHeadObjectContentHeaders() throws Exception {
+        // sftp keeps none of an object's metadata
+        assumeTrue(!Quirks.NO_PERSISTED_METADATA.contains(blobStoreType));
+
+        String blobName = "head-content-headers";
+        client.putObject(b -> b.bucket(containerName).key(blobName)
+                .contentType("text/plain")
+                .contentDisposition("attachment; filename=\"a.txt\"")
+                .contentEncoding("identity"),
+                RequestBody.fromString("content"));
+
+        HeadObjectResponse head = client.headObject(
+                b -> b.bucket(containerName).key(blobName));
+        assertThat(head.contentType()).isEqualTo("text/plain");
+        assertThat(head.contentDisposition())
+                .isEqualTo("attachment; filename=\"a.txt\"");
+        assertThat(head.contentEncoding()).isEqualTo("identity");
+    }
+
+    /**
+     * The ETag an object reports is the one its conditions are judged by,
+     * whatever its backend's own: openstack-swift reports a composite ETag
+     * for an object assembled from parts and left If-Match and
+     * If-None-Match to Swift, which compared them with another.
+     */
+    @Test
+    public void testConditionalGetMultipartObject() throws Exception {
+        String blobName = "conditional-get-multipart";
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key(blobName)).uploadId();
+        UploadPartResponse part = client.uploadPart(b -> b
+                .bucket(containerName).key(blobName).uploadId(uploadId)
+                .partNumber(1), RequestBody.fromString("content"));
+        client.completeMultipartUpload(b -> b.bucket(containerName)
+                .key(blobName).uploadId(uploadId)
+                .multipartUpload(CompletedMultipartUpload.builder()
+                        .parts(CompletedPart.builder().partNumber(1)
+                                .eTag(part.eTag()).build())
+                        .build()));
+        String eTag = client.headObject(b -> b.bucket(containerName)
+                .key(blobName)).eTag();
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key(blobName).ifMatch(eTag)).asUtf8String())
+                .isEqualTo("content");
+        try {
+            client.getObjectAsBytes(b -> b.bucket(containerName)
+                    .key(blobName).ifNoneMatch(eTag));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(304);
+        }
+        try {
+            client.getObjectAsBytes(b -> b.bucket(containerName)
+                    .key(blobName).ifMatch("\"0123456789abcdef\""));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(412);
+        }
+    }
+
     @Test
     public void testConditionalGetModifiedSince() throws Exception {
         // HTTP conditional dates have one-second granularity while backend
@@ -3595,8 +6552,6 @@ public final class AwsSdkTest {
         // If-Modified-Since equals the object's own Last-Modified must be
         // treated as "not modified" (304), and If-Unmodified-Since with the
         // same value as "unmodified" (200).
-        assumeTrue(blobStoreType.equals("google-cloud-storage") ||
-                blobStoreType.equals("azureblob"));
 
         String blobName = "conditional-since";
         client.putObject(b -> b.bucket(containerName).key(blobName),
@@ -3622,6 +6577,23 @@ public final class AwsSdkTest {
             assertThat((InputStream) object).isNotNull();
             object.transferTo(OutputStream.nullOutputStream());
         }
+
+        // HEAD judges the same two conditions, in the frontend
+        try {
+            client.headObject(b -> b.bucket(containerName).key(blobName)
+                    .ifModifiedSince(lastModified));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.statusCode()).isEqualTo(304);
+        }
+        client.headObject(b -> b.bucket(containerName).key(blobName)
+                .ifUnmodifiedSince(lastModified));
+
+        // and so does the source of a copy
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey(blobName).destinationBucket(containerName)
+                .destinationKey(blobName + "-copy")
+                .copySourceIfUnmodifiedSince(lastModified));
     }
 
     @Test
@@ -3721,9 +6693,11 @@ public final class AwsSdkTest {
     public void testUnknownHeader() throws Exception {
         String blobName = "test-unknown-header";
         try {
+            // An x-amz- header S3Proxy does not know names a feature it
+            // lacks, so it is refused rather than ignored.
             client.putObject(b -> b.bucket(containerName).key(blobName)
-                            .tagging(Tagging.builder().tagSet(List.of())
-                                    .build()),
+                            .overrideConfiguration(o -> o.putHeader(
+                                    "x-amz-s3proxy-unknown", "value")),
                     RequestBody.fromInputStream(BYTE_SOURCE.openStream(),
                             BYTE_SOURCE.size()));
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
@@ -3744,25 +6718,133 @@ public final class AwsSdkTest {
         }
     }
 
+    /**
+     * The two settings S3 gates ACLs behind, on a store that keeps them:
+     * both are set, read back and removed through their subresources.
+     */
+    @Test
+    public void testBucketAccessControls() throws Exception {
+        assumeTrue(blobStore.supportsBucketAccessControls());
+        String bucket = createRandomContainerName();
+        client.createBucket(b -> b.bucket(bucket));
+        try {
+            client.putBucketOwnershipControls(b -> b.bucket(bucket)
+                    .ownershipControls(c -> c.rules(
+                            OwnershipControlsRule.builder()
+                                    .objectOwnership(ObjectOwnership
+                                            .BUCKET_OWNER_ENFORCED)
+                                    .build())));
+            assertThat(client.getBucketOwnershipControls(
+                    b -> b.bucket(bucket)).ownershipControls().rules())
+                    .extracting(rule -> rule.objectOwnership())
+                    .containsExactly(ObjectOwnership.BUCKET_OWNER_ENFORCED);
+
+            client.putPublicAccessBlock(b -> b.bucket(bucket)
+                    .publicAccessBlockConfiguration(c -> c
+                            .blockPublicAcls(true)
+                            .ignorePublicAcls(false)
+                            .blockPublicPolicy(true)
+                            .restrictPublicBuckets(false)));
+            var block = client.getPublicAccessBlock(b -> b.bucket(bucket))
+                    .publicAccessBlockConfiguration();
+            assertThat(block.blockPublicAcls()).isTrue();
+            assertThat(block.ignorePublicAcls()).isFalse();
+            assertThat(block.blockPublicPolicy()).isTrue();
+            assertThat(block.restrictPublicBuckets()).isFalse();
+
+            client.deletePublicAccessBlock(b -> b.bucket(bucket));
+            client.deleteBucketOwnershipControls(b -> b.bucket(bucket));
+            client.headBucket(b -> b.bucket(bucket));
+        } finally {
+            client.deleteBucket(b -> b.bucket(bucket));
+        }
+    }
+
+    /** The ownership a CreateBucket names is the one the bucket has. */
+    @Test
+    public void testContainerCreateObjectOwnership() throws Exception {
+        assumeTrue(blobStore.supportsBucketAccessControls());
+        String bucket = createRandomContainerName();
+        client.createBucket(b -> b.bucket(bucket)
+                .objectOwnership(ObjectOwnership.OBJECT_WRITER));
+        try {
+            assertThat(client.getBucketOwnershipControls(
+                    b -> b.bucket(bucket)).ownershipControls().rules())
+                    .extracting(rule -> rule.objectOwnership())
+                    .containsExactly(ObjectOwnership.OBJECT_WRITER);
+        } finally {
+            client.deleteBucket(b -> b.bucket(bucket));
+        }
+    }
+
+    /** An ownership S3 does not have is refused, not handed on. */
+    @Test
+    public void testContainerCreateInvalidObjectOwnership() throws Exception {
+        assumeTrue(blobStore.supportsBucketAccessControls());
+        String bucket = createRandomContainerName();
+        assertThatThrownBy(() -> client.createBucket(b -> b.bucket(bucket)
+                .overrideConfiguration(o -> o.putHeader(
+                        "x-amz-object-ownership", "Bogus"))))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(((S3Exception) thrown)
+                        .awsErrorDetails().errorCode())
+                        .isEqualTo("InvalidArgument"));
+    }
+
+    /** A store without the setting refuses a bucket that asks for one. */
+    @Test
+    public void testContainerCreateObjectOwnershipNotImplemented()
+            throws Exception {
+        assumeTrue(!blobStore.supportsBucketAccessControls());
+        String bucket = createRandomContainerName();
+        assertThatThrownBy(() -> client.createBucket(b -> b.bucket(bucket)
+                .objectOwnership(ObjectOwnership.OBJECT_WRITER)))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(((S3Exception) thrown)
+                        .awsErrorDetails().errorCode())
+                        .isEqualTo("NotImplemented"));
+        assertThatThrownBy(() -> client.getPublicAccessBlock(
+                b -> b.bucket(containerName)))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(((S3Exception) thrown)
+                        .awsErrorDetails().errorCode())
+                        .isEqualTo("NotImplemented"));
+    }
+
     @Test
     public void testBucketSubresourceDeleteDoesNotDeleteBucket()
             throws Exception {
         // DELETE on a bucket dispatches to DeleteBucket without inspecting
         // the subresource, so an unhandled one must be rejected earlier.
         // ?policy is rejected only here; GetBucketPolicy still answers.
+        try {
+            client.deleteBucketPolicy(b -> b.bucket(containerName));
+            Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+        } catch (S3Exception e) {
+            assertThat(e.awsErrorDetails().errorCode())
+                    .isEqualTo("NotImplemented");
+        }
+        assertThat(client.listBuckets().buckets().stream()
+                .anyMatch(b -> b.name().equals(containerName))).isTrue();
+
+        // The ownership controls and the public access block have a real
+        // DELETE on a store that keeps them, and are refused on the rest.
+        // Either way only the setting may go, never the bucket.
         for (var operation : List.<Runnable>of(
-                () -> client.deleteBucketPolicy(
-                        b -> b.bucket(containerName)),
                 () -> client.deleteBucketOwnershipControls(
                         b -> b.bucket(containerName)),
                 () -> client.deletePublicAccessBlock(
                         b -> b.bucket(containerName)))) {
             try {
                 operation.run();
-                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+                if (!blobStore.supportsBucketAccessControls()) {
+                    Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+                }
             } catch (S3Exception e) {
-                assertThat(e.awsErrorDetails().errorCode())
-                        .isEqualTo("NotImplemented");
+                if (!blobStore.supportsBucketAccessControls()) {
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("NotImplemented");
+                }
             }
             assertThat(client.listBuckets().buckets().stream()
                     .anyMatch(b -> b.name().equals(containerName))).isTrue();
@@ -3805,10 +6887,17 @@ public final class AwsSdkTest {
                         .key(blobName)))) {
             try {
                 operation.run();
-                Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+                // A store that keeps locks answers these as S3 does, which
+                // for a bucket without the lock is a refusal of its own.
+                // Either way the object below is what was written.
+                if (!blobStore.supportsObjectLock()) {
+                    Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
+                }
             } catch (S3Exception e) {
-                assertThat(e.awsErrorDetails().errorCode())
-                        .isEqualTo("NotImplemented");
+                if (!blobStore.supportsObjectLock()) {
+                    assertThat(e.awsErrorDetails().errorCode())
+                            .isEqualTo("NotImplemented");
+                }
             }
         }
 
@@ -3820,11 +6909,121 @@ public final class AwsSdkTest {
         }
     }
 
+    /**
+     * Object lock on a store that keeps it: the lock a write names is
+     * reported on a read, the retention and the legal hold are read and
+     * changed through their subresources, and a locked version is refused
+     * deletion until the caller bypasses a GOVERNANCE retention.
+     */
+    @Test
+    public void testObjectLock() throws Exception {
+        assumeTrue(blobStore.supportsObjectLock());
+        String bucket = createRandomContainerName();
+        String key = "locked";
+        client.createBucket(b -> b.bucket(bucket)
+                .objectLockEnabledForBucket(true));
+        String versionId = null;
+        try {
+            assertThat(client.getObjectLockConfiguration(
+                    b -> b.bucket(bucket)).objectLockConfiguration()
+                    .objectLockEnabled()).isEqualTo(ObjectLockEnabled.ENABLED);
+
+            client.putObjectLockConfiguration(b -> b.bucket(bucket)
+                    .objectLockConfiguration(c -> c
+                            .objectLockEnabled(ObjectLockEnabled.ENABLED)
+                            .rule(r -> r.defaultRetention(d -> d
+                                    .mode(ObjectLockRetentionMode.GOVERNANCE)
+                                    .days(1)))));
+            var retention = client.getObjectLockConfiguration(
+                    b -> b.bucket(bucket)).objectLockConfiguration().rule()
+                    .defaultRetention();
+            assertThat(retention.mode())
+                    .isEqualTo(ObjectLockRetentionMode.GOVERNANCE);
+            assertThat(retention.days()).isEqualTo(1);
+
+            // whole seconds, as S3 keeps the date
+            Instant until = Instant.now().plus(1, ChronoUnit.HOURS)
+                    .truncatedTo(ChronoUnit.SECONDS);
+            versionId = client.putObject(b -> b.bucket(bucket).key(key)
+                            .objectLockMode(ObjectLockMode.GOVERNANCE)
+                            .objectLockRetainUntilDate(until),
+                    RequestBody.fromString("payload")).versionId();
+            String version = versionId;
+
+            var head = client.headObject(b -> b.bucket(bucket).key(key));
+            assertThat(head.objectLockMode())
+                    .isEqualTo(ObjectLockMode.GOVERNANCE);
+            assertThat(head.objectLockRetainUntilDate()).isEqualTo(until);
+            var read = client.getObjectRetention(
+                    b -> b.bucket(bucket).key(key)).retention();
+            assertThat(read.mode())
+                    .isEqualTo(ObjectLockRetentionMode.GOVERNANCE);
+            assertThat(read.retainUntilDate()).isEqualTo(until);
+
+            // extending needs no bypass
+            Instant later = until.plus(1, ChronoUnit.HOURS);
+            client.putObjectRetention(b -> b.bucket(bucket).key(key)
+                    .retention(r -> r
+                            .mode(ObjectLockRetentionMode.GOVERNANCE)
+                            .retainUntilDate(later)));
+            assertThat(client.getObjectRetention(
+                    b -> b.bucket(bucket).key(key)).retention()
+                    .retainUntilDate()).isEqualTo(later);
+
+            client.putObjectLegalHold(b -> b.bucket(bucket).key(key)
+                    .legalHold(h -> h.status(ObjectLockLegalHoldStatus.ON)));
+            assertThat(client.getObjectLegalHold(
+                    b -> b.bucket(bucket).key(key)).legalHold().status())
+                    .isEqualTo(ObjectLockLegalHoldStatus.ON);
+            assertThat(client.headObject(b -> b.bucket(bucket).key(key))
+                    .objectLockLegalHoldStatus())
+                    .isEqualTo(ObjectLockLegalHoldStatus.ON);
+            client.putObjectLegalHold(b -> b.bucket(bucket).key(key)
+                    .legalHold(h -> h.status(ObjectLockLegalHoldStatus.OFF)));
+
+            // the version is protected, and stays readable
+            assertThatThrownBy(() -> client.deleteObject(b -> b
+                    .bucket(bucket).key(key).versionId(version)))
+                    .isInstanceOf(S3Exception.class)
+                    .satisfies(thrown -> assertThat(
+                            ((S3Exception) thrown).statusCode())
+                            .isEqualTo(403));
+            assertThat(client.getObjectAsBytes(b -> b.bucket(bucket).key(key)
+                    .versionId(version)).asUtf8String())
+                    .isEqualTo("payload");
+
+            // a retention names a mode and a date together
+            assertThatThrownBy(() -> client.putObject(b -> b.bucket(bucket)
+                            .key("half")
+                            .objectLockMode(ObjectLockMode.GOVERNANCE),
+                    RequestBody.fromString("payload")))
+                    .isInstanceOf(S3Exception.class)
+                    .satisfies(thrown -> assertThat(
+                            ((S3Exception) thrown).statusCode())
+                            .isEqualTo(400));
+        } finally {
+            // GOVERNANCE gives way to the bypass, so the bucket can go.
+            var versions = client.listObjectVersions(b -> b.bucket(bucket));
+            for (var version : versions.versions()) {
+                client.deleteObject(b -> b.bucket(bucket).key(version.key())
+                        .versionId(version.versionId())
+                        .bypassGovernanceRetention(true));
+            }
+            for (var marker : versions.deleteMarkers()) {
+                client.deleteObject(b -> b.bucket(bucket).key(marker.key())
+                        .versionId(marker.versionId())
+                        .bypassGovernanceRetention(true));
+            }
+            client.deleteBucket(b -> b.bucket(bucket));
+        }
+    }
+
     @Test
     public void testBucketObjectLockNotImplemented() throws Exception {
         // PUT on a bucket dispatches to CreateBucket, and GET to a listing
         // that a client parses as an empty ObjectLockConfiguration -- which
         // reads as "locking is configured" when nothing of the sort is.
+        assumeTrue(!blobStore.supportsObjectLock());
         for (var operation : List.<Runnable>of(
                 () -> client.putObjectLockConfiguration(
                         b -> b.bucket(containerName).objectLockConfiguration(
@@ -3862,9 +7061,9 @@ public final class AwsSdkTest {
                     .partNumber(2));
             Fail.failBecauseExceptionWasNotThrown(S3Exception.class);
         } catch (S3Exception e) {
-            assertThat(e.statusCode()).isEqualTo(400);
+            assertThat(e.statusCode()).isEqualTo(416);
             assertThat(e.awsErrorDetails().errorCode()).isEqualTo(
-                    "InvalidPart");
+                    "InvalidPartNumber");
         }
     }
 
@@ -4174,5 +7373,277 @@ public final class AwsSdkTest {
 
     static String createRandomContainerName() {
         return "s3proxy-" + new Random().nextInt(Integer.MAX_VALUE);
+    }
+
+    private static void assertRefused(Throwable thrown, int status,
+            String code, String message) {
+        assertThat(thrown).isInstanceOf(S3Exception.class);
+        var e = (S3Exception) thrown;
+        assertThat(e.statusCode()).isEqualTo(status);
+        assertThat(e.awsErrorDetails().errorCode()).isEqualTo(code);
+        assertThat(e.awsErrorDetails().errorMessage()).isEqualTo(message);
+    }
+
+    /**
+     * A request for an object's ACL that names a copy source is neither.
+     * It ran as the copy, replacing the object with the source and never
+     * reading the ACL.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testPutObjectAclWithCopySource() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("acl-source"),
+                RequestBody.fromString("source"));
+        client.putObject(b -> b.bucket(containerName).key("acl-target"),
+                RequestBody.fromString("target"));
+
+        assertThatThrownBy(() -> client.putObjectAcl(b -> b
+                .bucket(containerName).key("acl-target")
+                .acl(ObjectCannedACL.PRIVATE)
+                .overrideConfiguration(o -> o.putHeader("x-amz-copy-source",
+                        containerName + "/acl-source"))))
+                .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                        "You can only specify a copy source header for" +
+                        " copy requests."));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("acl-target")).asUtf8String()).isEqualTo("target");
+    }
+
+    /**
+     * Nor is a part of an upload an ACL: the part was stored.  Measured on
+     * S3, 2026-12-28.
+     */
+    @Test
+    public void testUploadPartWithAcl() throws Exception {
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("acl-part")).uploadId();
+        try {
+            assertThatThrownBy(() -> client.uploadPart(b -> b
+                    .bucket(containerName).key("acl-part")
+                    .uploadId(uploadId).partNumber(1)
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            "acl", "")), RequestBody.fromString("part")))
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Conflicting query string parameters: acl," +
+                            " partNumber, uploadId"));
+            assertThat(client.listParts(b -> b.bucket(containerName)
+                    .key("acl-part").uploadId(uploadId)).parts()).isEmpty();
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key("acl-part").uploadId(uploadId));
+        }
+    }
+
+    /**
+     * An ACL request that states no ACL, in a header or a body, is refused
+     * rather than taken for private.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testPutAclWithoutAnAcl() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("acl-none"),
+                RequestBody.fromString("content"));
+
+        assertThatThrownBy(() -> client.putObjectAcl(b -> b
+                .bucket(containerName).key("acl-none")))
+                .satisfies(e -> assertRefused(e, 400,
+                        "MissingSecurityHeader",
+                        "Your request was missing a required header"));
+        assertThatThrownBy(() -> client.putBucketAcl(b -> b
+                .bucket(containerName)))
+                .satisfies(e -> assertRefused(e, 400,
+                        "MissingSecurityHeader",
+                        "Your request was missing a required header"));
+    }
+
+    /**
+     * Replacing an object's metadata does not change its bytes, so the
+     * checksum it was stored with is still its checksum.  The copy dropped
+     * it with the rest of the source's metadata.  Measured on S3,
+     * 2026-12-28.
+     */
+    @Test
+    public void testCopyObjectReplaceKeepsTheChecksum() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("sum")
+                .checksumAlgorithm(ChecksumAlgorithm.CRC32)
+                .metadata(Map.of("color", "blue")),
+                RequestBody.fromString("content"));
+        String checksum = client.headObject(b -> b.bucket(containerName)
+                .key("sum").checksumMode(ChecksumMode.ENABLED))
+                .checksumCRC32();
+        // a store that keeps no checksum has none to lose
+        assumeTrue(checksum != null);
+
+        client.copyObject(b -> b.sourceBucket(containerName)
+                .sourceKey("sum").destinationBucket(containerName)
+                .destinationKey("sum").metadataDirective("REPLACE")
+                .metadata(Map.of("shape", "round")));
+
+        var head = client.headObject(b -> b.bucket(containerName)
+                .key("sum").checksumMode(ChecksumMode.ENABLED));
+        assertThat(head.checksumCRC32()).isEqualTo(checksum);
+        assertThat(head.metadata()).containsExactlyEntriesOf(
+                Map.of("shape", "round"));
+    }
+
+    /**
+     * A part copy names both ends of its range.  An open end and a suffix
+     * were copied, past every check of the part's size.  Measured on S3,
+     * 2026-12-28.
+     */
+    @Test
+    public void testUploadPartCopyRangeForm() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("range-source"),
+                RequestBody.fromString("0123456789"));
+        String uploadId = client.createMultipartUpload(b -> b
+                .bucket(containerName).key("range-target")).uploadId();
+        try {
+            for (String range : List.of("bytes=5-", "bytes=-5",
+                    "bytes=+0-4", "bytes=0-+4")) {
+                assertThatThrownBy(() -> client.uploadPartCopy(b -> b
+                        .sourceBucket(containerName)
+                        .sourceKey("range-source")
+                        .destinationBucket(containerName)
+                        .destinationKey("range-target")
+                        .uploadId(uploadId).partNumber(1)
+                        .copySourceRange(range)))
+                        .as(range)
+                        .satisfies(e -> assertRefused(e, 400,
+                                "InvalidArgument",
+                                "The x-amz-copy-source-range value must be" +
+                                " of the form bytes=first-last where first" +
+                                " and last are the zero-based offsets of" +
+                                " the first and last bytes to copy"));
+            }
+            client.uploadPartCopy(b -> b.sourceBucket(containerName)
+                    .sourceKey("range-source")
+                    .destinationBucket(containerName)
+                    .destinationKey("range-target")
+                    .uploadId(uploadId).partNumber(1)
+                    .copySourceRange("bytes=0-4"));
+        } finally {
+            client.abortMultipartUpload(b -> b.bucket(containerName)
+                    .key("range-target").uploadId(uploadId));
+        }
+    }
+
+    /**
+     * A metadata directive is COPY or REPLACE, spelt so.  Anything else
+     * was taken for COPY, and the copy answered 200 without the metadata
+     * it was sent to set.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testCopyObjectUnknownMetadataDirective() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("directive"),
+                RequestBody.fromString("content"));
+
+        for (String directive : List.of("REPLACEE", "replace")) {
+            assertThatThrownBy(() -> client.copyObject(b -> b
+                    .sourceBucket(containerName).sourceKey("directive")
+                    .destinationBucket(containerName)
+                    .destinationKey("directive-copy")
+                    .metadataDirective(directive)
+                    .metadata(Map.of("shape", "round"))))
+                    .as(directive)
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Unknown metadata directive."));
+        }
+    }
+
+    /**
+     * "null" names the null version, which in a bucket that was never
+     * versioned is the object.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testGetNullVersionOfUnversionedBucket() throws Exception {
+        assumeTrue(blobStoreType.equals("transient") ||
+                blobStoreType.equals("transient-nio2") ||
+                blobStoreType.equals("filesystem") ||
+                blobStoreType.equals("filesystem-nio2"));
+
+        client.putObject(b -> b.bucket(containerName).key("unversioned"),
+                RequestBody.fromString("content"));
+
+        assertThat(client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("unversioned").versionId("null")).asUtf8String())
+                .isEqualTo("content");
+        assertThat(client.headObject(b -> b.bucket(containerName)
+                .key("unversioned").versionId("null")).contentLength())
+                .isEqualTo(7);
+    }
+
+    /**
+     * A part past an object's last is not there to read, which is not the
+     * InvalidPart a completion answers.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testGetPartPastTheLast() throws Exception {
+        client.putObject(b -> b.bucket(containerName).key("one-part"),
+                RequestBody.fromString("content"));
+
+        assertThatThrownBy(() -> client.getObjectAsBytes(b -> b
+                .bucket(containerName).key("one-part").partNumber(2)))
+                .satisfies(e -> assertRefused(e, 416, "InvalidPartNumber",
+                        "The requested partnumber is not satisfiable"));
+        assertThatThrownBy(() -> client.headObject(b -> b
+                .bucket(containerName).key("one-part").partNumber(2)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(416));
+    }
+
+    /**
+     * The bucket-key header is true or false, in any case.  Another value
+     * was read as false.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testBucketKeyEnabledIsABoolean() throws Exception {
+        // a store that cannot encrypt refuses the header family whole
+        assumeTrue(blobStore.supportsServerSideEncryption());
+
+        for (String value : List.of("yes", "1")) {
+            assertThatThrownBy(() -> client.putObject(b -> b
+                    .bucket(containerName).key("bucket-key")
+                    .overrideConfiguration(o -> o.putHeader(
+                            "x-amz-server-side-encryption-bucket-key-enabled",
+                            value)), RequestBody.fromString("content")))
+                    .as(value)
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Value should be either 'true' or 'false'"));
+        }
+    }
+
+    /**
+     * The canonical query string is sorted by the names as they are
+     * encoded, which puts "a%3Ab" ahead of "a.b".  Sorted as sent, a
+     * request S3 verifies was refused.  Measured on S3, 2026-12-28.
+     */
+    @Test
+    public void testSignatureSortsEncodedParameterNames() throws Exception {
+        client.listObjectsV2(b -> b.bucket(containerName)
+                .overrideConfiguration(o -> o
+                        .putRawQueryParameter("a.b", "1")
+                        .putRawQueryParameter("a:b", "2")));
+    }
+
+    /**
+     * A request is signed in its Authorization header or in its query
+     * string, not both.  Signed in the header and carrying the query
+     * parameters too, it was authenticated by the one and then read as the
+     * other, a presigned URL, whose body is not hashed.  Measured on S3,
+     * 2026-12-28.
+     */
+    @Test
+    public void testHeaderAndQuerySignature() throws Exception {
+        for (String parameter : List.of("X-Amz-Algorithm", "Signature")) {
+            assertThatThrownBy(() -> client.listObjectsV2(b -> b
+                    .bucket(containerName)
+                    .overrideConfiguration(o -> o.putRawQueryParameter(
+                            parameter, "AWS4-HMAC-SHA256"))))
+                    .as(parameter)
+                    .satisfies(e -> assertRefused(e, 400, "InvalidArgument",
+                            "Only one auth mechanism allowed; only the" +
+                            " X-Amz-Algorithm query parameter, Signature" +
+                            " query string parameter or the Authorization" +
+                            " header should be specified"));
+        }
     }
 }

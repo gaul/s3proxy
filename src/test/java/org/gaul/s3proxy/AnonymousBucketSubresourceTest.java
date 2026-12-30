@@ -23,6 +23,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Random;
 
 import com.google.common.io.ByteSource;
@@ -200,6 +201,22 @@ public final class AnonymousBucketSubresourceTest {
         assertThat(response.body()).doesNotContain(CONTENT);
     }
 
+    /**
+     * GetObjectTagging answers to s3:GetObjectTagging, which no ACL grant
+     * carries, and GetBucketTagging to s3:GetBucketTagging.  Both were 501
+     * before S3Proxy answered them.
+     */
+    @Test
+    public void testTaggingIsRefused() throws Exception {
+        HttpResponse<String> response = get(
+                publicBucket + "/" + KEY + "?tagging");
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).doesNotContain(CONTENT);
+        response = get(publicBucket + "?tagging");
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).doesNotContain("<ListBucketResult");
+    }
+
     /** ListParts answers to s3:ListMultipartUploadParts. */
     @Test
     public void testObjectListPartsIsRefused() throws Exception {
@@ -222,7 +239,7 @@ public final class AnonymousBucketSubresourceTest {
     public void testPrivateBucketRefusesEveryListing() throws Exception {
         String[] queries = {
             "", "?versions", "?uploads", "?versioning", "?encryption",
-            "?acl", "?location", "?policy",
+            "?acl", "?location", "?policy", "?tagging",
         };
         for (String query : queries) {
             HttpResponse<String> response = get(privateBucket + query);
@@ -231,6 +248,105 @@ public final class AnonymousBucketSubresourceTest {
                             query, response.statusCode())
                     .isEqualTo(403);
         }
+    }
+
+    /**
+     * A subresource S3Proxy does not implement is refused, as it is for a
+     * signed request, and not read as the object or listing beside it.
+     */
+    @Test
+    public void testUnsupportedSubresourceIsNotTheObject() throws Exception {
+        assertThat(get(publicBucket + "/" + KEY + "?torrent").statusCode())
+                .isEqualTo(501);
+        // The object lock subresources answer to permissions no ACL
+        // grants, so an unsigned request is refused them outright, whether
+        // or not the store behind keeps locks.
+        for (String query : new String[] {"?retention", "?legal-hold"}) {
+            assertThat(get(publicBucket + "/" + KEY + query).statusCode())
+                    .isEqualTo(403);
+        }
+        assertThat(get(publicBucket + "?object-lock").statusCode())
+                .isEqualTo(403);
+        for (String query : new String[] {"?lifecycle", "?cors"}) {
+            assertThat(get(publicBucket + query).statusCode())
+                    .isEqualTo(501);
+        }
+    }
+
+    /**
+     * Nor written or deleted as one: on a bucket anyone may write to, a
+     * DELETE of an object's tagging deleted the object and a PUT of it
+     * replaced the object with the tagging document.
+     */
+    @Test
+    public void testUnsupportedSubresourceWriteLeavesObject()
+            throws Exception {
+        blobStore.setContainerAccess(publicBucket,
+                BucketCannedACL.PUBLIC_READ_WRITE);
+        String object = publicBucket + "/" + KEY;
+
+        // Writing tags answers to s3:PutObjectTagging, which no ACL grants,
+        // whether or not the store keeps tags.
+        assertThat(send("DELETE", object + "?tagging", "").statusCode())
+                .isEqualTo(403);
+        assertThat(send("PUT", object + "?tagging",
+                "<Tagging><TagSet/></Tagging>").statusCode()).isEqualTo(403);
+        // S3's object annotations, which did the same until refused
+        assertThat(send("DELETE", object + "?annotation&annotationName=n",
+                "").statusCode()).isEqualTo(501);
+        assertThat(send("PUT", object + "?annotation&annotationName=n",
+                "payload").statusCode()).isEqualTo(501);
+        assertThat(send("PUT", object + "?renameObject", "").statusCode())
+                .isEqualTo(501);
+        // nor one S3Proxy has never heard of, or one another operation takes
+        for (String query : List.of("?s3-feature-from-the-future", "?acl",
+                "?attributes")) {
+            assertThat(send("DELETE", object + query, "").statusCode())
+                    .as(query).isEqualTo(501);
+        }
+        for (String query : List.of("?s3-feature-from-the-future",
+                "?attributes", "?versioning")) {
+            assertThat(send("PUT", object + query, "replaced").statusCode())
+                    .as(query).isEqualTo(501);
+        }
+        // and a put naming tags answers to the same permission
+        assertThat(httpClient.send(HttpRequest.newBuilder(
+                        URI.create(baseUri + object))
+                        .header("x-amz-tagging", "k=v")
+                        .PUT(HttpRequest.BodyPublishers.ofString("replaced"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()).statusCode())
+                .isEqualTo(403);
+        assertThat(get(object).body()).isEqualTo(CONTENT);
+    }
+
+    /**
+     * Bucket WRITE lets a caller delete an object, not remove one of its
+     * versions for good.
+     */
+    @Test
+    public void testVersionDeleteIsRefused() throws Exception {
+        blobStore.setContainerAccess(publicBucket,
+                BucketCannedACL.PUBLIC_READ_WRITE);
+        String object = publicBucket + "/" + KEY;
+
+        assertThat(send("DELETE", object + "?versionId=null", "")
+                .statusCode()).isEqualTo(403);
+        assertThat(get(object).body()).isEqualTo(CONTENT);
+
+        // the plain delete is still what WRITE grants
+        assertThat(send("DELETE", object, "").statusCode()).isEqualTo(204);
+        assertThat(get(object).statusCode()).isEqualTo(404);
+    }
+
+    private HttpResponse<String> send(String method, String pathAndQuery,
+            String body) throws Exception {
+        return httpClient.send(
+                HttpRequest.newBuilder(URI.create(baseUri + pathAndQuery))
+                        .method(method,
+                                HttpRequest.BodyPublishers.ofString(body))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> get(String pathAndQuery) throws Exception {

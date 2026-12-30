@@ -26,15 +26,18 @@ import java.util.Map;
 
 import com.google.common.io.ByteSource;
 
+import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.TestUtils;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryptionByDefault;
@@ -138,10 +141,39 @@ public final class ShardedBlobStoreTest {
     }
 
     @Test
+    public void testUnshardedContainerClearAndDelete() throws Exception {
+        String unsharded = TestUtils.createRandomContainerName();
+        createContainer(unsharded);
+        TestUtils.putBlob(shardedBlobStore, unsharded, "key",
+                TestUtils.randomByteSource().slice(0, 16));
+
+        shardedBlobStore.clearContainer(ListObjectsV2Request.builder()
+                .bucket(unsharded).build());
+        assertThat(blobStore.blobExists(unsharded, "key")).isFalse();
+
+        shardedBlobStore.deleteContainer(unsharded);
+        assertThat(blobStore.containerExists(unsharded)).isFalse();
+    }
+
+    @Test
+    public void testShardCountBounds() {
+        var properties = new java.util.Properties();
+        properties.setProperty(S3ProxyConstants.PROPERTY_SHARDED_BLOBSTORE +
+                ".bucket.shards", "1000");
+        assertThat(ShardedBlobStore.parseBucketShards(properties))
+                .containsEntry("bucket", 1000);
+        properties.setProperty(S3ProxyConstants.PROPERTY_SHARDED_BLOBSTORE +
+                ".bucket.shards", "1001");
+        assertThatThrownBy(() -> ShardedBlobStore.parseBucketShards(
+                properties)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     public void testDeleteContainer() {
         this.createContainer(containerName);
         assertThat(this.countShards()).isEqualTo(this.shards);
-        shardedBlobStore.deleteBucket(containerName);
+        shardedBlobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(containerName));
         assertThat(this.countShards()).isZero();
     }
 
@@ -156,7 +188,8 @@ public final class ShardedBlobStoreTest {
         TestUtils.putBlob(blobStore, nonZeroShard, "object", content);
 
         assertThatThrownBy(() ->
-                shardedBlobStore.deleteBucket(containerName))
+                shardedBlobStore.deleteBucket(
+                        SdkRequests.deleteBucketRequest(containerName)))
                 .isInstanceOf(S3Exception.class)
                 .satisfies(thrown -> assertThat(
                         S3Exceptions.errorCode((S3Exception) thrown))
@@ -177,7 +210,8 @@ public final class ShardedBlobStoreTest {
         blobStore.removeBlob("%s-0".formatted(prefix),
                 ".s3proxy-sharded-superblock");
 
-        shardedBlobStore.deleteBucket(containerName);
+        shardedBlobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(containerName));
         assertThat(this.countShards()).isZero();
     }
 

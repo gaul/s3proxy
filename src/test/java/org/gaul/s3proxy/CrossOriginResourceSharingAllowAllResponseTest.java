@@ -109,6 +109,7 @@ public final class CrossOriginResourceSharingAllowAllResponseTest {
 
         containerName = createRandomContainerName();
         info.getBlobStore().createContainer(containerName);
+        TestUtils.allowAcls(info.getBlobStore(), containerName);
 
         s3Client.putBucketAcl(b -> b.bucket(containerName)
                 .acl(BucketCannedACL.PUBLIC_READ));
@@ -181,6 +182,30 @@ public final class CrossOriginResourceSharingAllowAllResponseTest {
         assertThat(response.getFirstHeader(
                 HttpHeaders.ACCESS_CONTROL_EXPOSE_HEADERS).getValue())
                 .isEqualTo("*");
+    }
+
+    /**
+     * A browser sends its preflight without credentials to the very URL it
+     * means to use, and S3 answers it whatever subresource that names.
+     */
+    @Test
+    public void testCorsPreflightOfASubresource() throws Exception {
+        for (String path : new String[] {"/test?tagging", "/test?retention",
+            "/test?legal-hold", "?object-lock", "?ownershipControls",
+            "?publicAccessBlock", "?tagging"}) {
+            var request = new HttpOptions(s3EndpointUri + "/" +
+                    containerName + path);
+            request.setHeader(HttpHeaders.ORIGIN, "https://example.com");
+            request.setHeader(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD,
+                    "PUT");
+            try (var response = httpClient.execute(request)) {
+                assertThat(response.getStatusLine().getStatusCode())
+                        .as(path).isEqualTo(HttpStatus.SC_OK);
+                assertThat(response.containsHeader(
+                        HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN))
+                        .as(path).isTrue();
+            }
+        }
     }
 
     @Test

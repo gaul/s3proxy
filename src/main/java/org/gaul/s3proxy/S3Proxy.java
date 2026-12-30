@@ -17,34 +17,50 @@
 package org.gaul.s3proxy;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.UnknownHostException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLContext;
 
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
+import com.google.common.net.HostAndPort;
 
 import org.eclipse.jetty.ee10.servlet.ServletContextHandler;
 import org.eclipse.jetty.ee10.servlet.ServletHolder;
 import org.eclipse.jetty.http.HttpCompliance;
 import org.eclipse.jetty.http.UriCompliance;
+import org.eclipse.jetty.server.CustomRequestLog;
+import org.eclipse.jetty.server.Handler;
 import org.eclipse.jetty.server.HttpConfiguration;
 import org.eclipse.jetty.server.HttpConnectionFactory;
+import org.eclipse.jetty.server.LocalConnector;
+import org.eclipse.jetty.server.RequestLog;
 import org.eclipse.jetty.server.SecureRequestCustomizer;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
+import org.eclipse.jetty.server.Slf4jRequestLogWriter;
 import org.eclipse.jetty.server.handler.GracefulHandler;
+import org.eclipse.jetty.util.VirtualThreads;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.util.thread.QueuedThreadPool;
 import org.gaul.s3proxy.auth.AuthenticationType;
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.sts.StsHandler;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -58,6 +74,18 @@ public final class S3Proxy {
     // requests; SIGKILL usually arrives sooner (docker stop defaults to
     // 10 seconds, Kubernetes to 30).
     private static final long STOP_TIMEOUT_MS = 30_000;
+    /** The logger the access log writes to, at INFO. */
+    private static final String ACCESS_LOG_NAME = "org.gaul.s3proxy.access";
+    /**
+     * Client address, request line, status, request and response body
+     * bytes, milliseconds taken, and user agent.  %U is the path without
+     * its query string, which in a presigned URL carries the access key and
+     * the signature.  There is no timestamp, the logger adding its own.
+     */
+    private static final String ACCESS_LOG_FORMAT =
+            "%{client}a \"%m %U %H\" %s %I %O %{ms}T \"%{User-Agent}i\"";
+    // An entry of Builder.allowedHosts that allows every Host.
+    private static final String ANY_HOST = "*";
 
     private final Server server;
     // Non-null only when metrics are served on a dedicated port instead of
@@ -67,24 +95,29 @@ public final class S3Proxy {
     @Nullable private final S3ProxyMetrics metrics;
     private final boolean listenHTTP;
     private final boolean listenHTTPS;
+    private final HttpConnectionFactory httpConnectionFactory;
 
     S3Proxy(Builder builder) {
         checkArgument(builder.endpoint != null ||
                         builder.secureEndpoint != null,
                 "Must provide endpoint or secure-endpoint");
         if (builder.endpoint != null) {
-            checkArgument(builder.endpoint.getPath().isEmpty(),
-                    "endpoint path must be empty, was: %s",
-                    builder.endpoint.getPath());
+            // an opaque URI, such as host:port lacking a scheme, has none
+            String path = builder.endpoint.getPath();
+            checkArgument(path != null && path.isEmpty(),
+                    "endpoint path must be empty, was: %s", path);
         }
         if (builder.secureEndpoint != null) {
-            checkArgument(builder.secureEndpoint.getPath().isEmpty(),
-                    "secure-endpoint path must be empty, was: %s",
-                    builder.secureEndpoint.getPath());
+            String path = builder.secureEndpoint.getPath();
+            checkArgument(path != null && path.isEmpty(),
+                    "secure-endpoint path must be empty, was: %s", path);
             if (builder.sslContext == null) {
-                requireNonNull(builder.keyStorePath,
+                // an argument check, not a null check: a configuration
+                // error is reported as one, where a NullPointerException
+                // reads as a fault in S3Proxy
+                checkArgument(builder.keyStorePath != null,
                         "Must provide keyStorePath with HTTPS endpoint");
-                requireNonNull(builder.keyStorePassword,
+                checkArgument(builder.keyStorePassword != null,
                         "Must provide keyStorePassword with HTTPS endpoint");
             }
         }
@@ -96,10 +129,34 @@ public final class S3Proxy {
 
         var pool = new QueuedThreadPool(builder.jettyMaxThreads);
         pool.setName("S3Proxy-Jetty");
+        // A request whose body trickles in holds its thread for as long as
+        // its sender likes, and some bodies are read before anything has
+        // authenticated them: a few hundred slow connections held every
+        // pooled thread, and the proxy stopped answering.  A virtual thread
+        // waiting on a read costs a few kilobytes and no pooled thread, so
+        // requests run on them where the runtime has them; Jetty keeps its
+        // own selector and acceptor threads in the pool.  What the waiting
+        // bodies hold is bounded by the pre-auth body budget instead.
+        if (builder.jettyVirtualThreads && VirtualThreads.areSupported()) {
+            pool.setVirtualThreadsExecutor(
+                    VirtualThreads.getNamedVirtualThreadsExecutor(
+                            "S3Proxy-Jetty-virtual-"));
+        }
         server = new Server(pool);
 
         var httpConfiguration = new HttpConfiguration();
-        httpConfiguration.setHttpCompliance(HttpCompliance.LEGACY);
+        // Legacy compliance keeps header values as the client spelled them,
+        // which signatures cover, but it also accepts a request that frames
+        // its body twice.  The chunks of Transfer-Encoding then delimit the
+        // body while Content-Length stays in the headers, where signing and
+        // the upload handlers read it as the length of a body that can have
+        // any other: a presigned URL that signed Content-Length would store
+        // an object of any size.  No S3 client sends both and RFC 9112 6.3
+        // has such a message handled as an error, so refuse it with 400 as
+        // Jetty's stricter modes do.
+        httpConfiguration.setHttpCompliance(HttpCompliance.LEGACY.without(
+                "S3PROXY", HttpCompliance.Violation
+                        .TRANSFER_ENCODING_WITH_CONTENT_LENGTH));
         httpConfiguration.setUriCompliance(UriCompliance.LEGACY);
         httpConfiguration.setHeaderCacheCaseSensitive(true);
         // Do not name the embedded server or its version, in the Server header
@@ -119,13 +176,14 @@ public final class S3Proxy {
         var src = new SecureRequestCustomizer();
         src.setSniHostCheck(false);
         httpConfiguration.addCustomizer(src);
-        HttpConnectionFactory httpConnectionFactory =
-                new HttpConnectionFactory(httpConfiguration);
+        httpConnectionFactory = new HttpConnectionFactory(httpConfiguration);
         ServerConnector connector;
         if (builder.endpoint != null) {
-            connector = new ServerConnector(server, httpConnectionFactory);
+            connector = new StoppableServerConnector(server,
+                    httpConnectionFactory);
             connector.setHost(builder.endpoint.getHost());
             connector.setPort(builder.endpoint.getPort());
+            connector.setIdleTimeout(builder.jettyIdleTimeout);
             server.addConnector(connector);
             listenHTTP = true;
         } else {
@@ -141,10 +199,11 @@ public final class S3Proxy {
                 sslContextFactory.setKeyStorePath(builder.keyStorePath);
                 sslContextFactory.setKeyStorePassword(builder.keyStorePassword);
             }
-            connector = new ServerConnector(server, sslContextFactory,
+            connector = new StoppableServerConnector(server, sslContextFactory,
                     httpConnectionFactory);
             connector.setHost(builder.secureEndpoint.getHost());
             connector.setPort(builder.secureEndpoint.getPort());
+            connector.setIdleTimeout(builder.jettyIdleTimeout);
             server.addConnector(connector);
             listenHTTPS = true;
         } else {
@@ -163,7 +222,13 @@ public final class S3Proxy {
                 builder.v4MaxNonChunkedRequestSize,
                 builder.v4MaxChunkSize,
                 builder.ignoreUnknownHeaders, builder.corsRules,
-                builder.servicePath, builder.maximumTimeSkew, metrics);
+                builder.servicePath, builder.maximumTimeSkew, metrics,
+                builder.stsEnabled ?
+                        new StsHandler(builder.stsMaxDuration) : null);
+        handler.getHandler().setPreAuthBodyBudget(new PreAuthBodyBudget(
+                builder.preAuthBodyBudget >= 0 ? builder.preAuthBodyBudget :
+                        Math.max(Runtime.getRuntime().maxMemory() / 4,
+                                builder.v4MaxNonChunkedRequestSize)));
 
         var context = new ServletContextHandler();
         if (builder.servicePath != null && !builder.servicePath.isEmpty()) {
@@ -176,8 +241,8 @@ public final class S3Proxy {
             var metricsPool = new QueuedThreadPool();
             metricsPool.setName("S3Proxy-Metrics");
             metricsServer = new Server(metricsPool);
-            var metricsConnector = new ServerConnector(metricsServer,
-                    /*acceptors=*/ 1, /*selectors=*/ 1,
+            var metricsConnector = new StoppableServerConnector(
+                    metricsServer, /*acceptors=*/ 1, /*selectors=*/ 1,
                     new HttpConnectionFactory());
             String metricsHost = builder.metricsHost;
             if (metricsHost == null) {
@@ -196,22 +261,86 @@ public final class S3Proxy {
         } else {
             metricsServer = null;
             if (metrics != null) {
-                context.addServlet(new ServletHolder(
-                        new MetricsHandler(metrics)), "/metrics");
+                context.addServlet(new ServletHolder(new MetricsHandler(
+                        metrics, handler, builder.virtualHost)), "/metrics");
             }
         }
         context.addServlet(new ServletHolder(handler), "/*");
+        Handler handlers = context;
+        // A proxy that asks for no credentials and listens only on loopback
+        // relies on the browser's same-origin policy to keep web pages out.
+        // A page that points its own DNS name at the proxy (DNS rebinding)
+        // gets past that, and only its Host tells it from the owner, so
+        // such a proxy checks Host unasked.  Elsewhere other names are
+        // legitimate, e.g., the one a load balancer goes by, and only the
+        // operator knows them.
+        List<String> allowedHosts = builder.allowedHosts;
+        if (allowedHosts == null &&
+                builder.authenticationType == AuthenticationType.NONE &&
+                isLoopback(builder.endpoint) &&
+                isLoopback(builder.secureEndpoint)) {
+            allowedHosts = List.of();
+        }
+        if (allowedHosts != null && !allowedHosts.contains(ANY_HOST)) {
+            var hosts = new ArrayList<String>(allowedHosts);
+            addHost(hosts, builder.endpoint);
+            addHost(hosts, builder.secureEndpoint);
+            handlers = new AllowedHostsHandler(handlers, hosts,
+                    builder.virtualHost);
+        }
         // Reject new requests during stop and let server.stop() wait for
         // in-flight ones, so SIGTERM drains rather than dropping transfers.
-        server.setHandler(new GracefulHandler(context));
+        server.setHandler(new GracefulHandler(handlers));
         // Answer the requests Jetty rejects on its own -- a URI or header the
         // parser refuses never reaches S3ProxyHandler -- with an S3 error
         // document instead of Jetty's HTML page.
         server.setErrorHandler(new S3ErrorHandler());
+        if (builder.accessLog) {
+            // Logged by Jetty rather than by S3ProxyHandler so that the
+            // requests Jetty rejects on its own are logged as well.
+            RequestLog.Writer writer = builder.accessLogWriter;
+            if (writer == null) {
+                var slf4jWriter = new Slf4jRequestLogWriter();
+                slf4jWriter.setLoggerName(ACCESS_LOG_NAME);
+                writer = slf4jWriter;
+            }
+            server.setRequestLog(new CustomRequestLog(writer,
+                    ACCESS_LOG_FORMAT));
+        }
         server.setStopTimeout(builder.stopTimeout);
     }
 
+    /** Adds the name a listener is configured with, when it has one. */
+    private static void addHost(Collection<String> hosts,
+            @Nullable URI endpoint) {
+        if (endpoint != null && endpoint.getHost() != null) {
+            hosts.add(endpoint.getHost());
+        }
+    }
+
+    /** Whether a listener is absent or bound to a loopback address. */
+    private static boolean isLoopback(@Nullable URI endpoint) {
+        if (endpoint == null) {
+            return true;
+        } else if (endpoint.getHost() == null) {
+            // binds every address
+            return false;
+        }
+        try {
+            return InetAddress.getByName(endpoint.getHost())
+                    .isLoopbackAddress();
+        } catch (UnknownHostException uhe) {
+            return false;
+        }
+    }
+
     public static final class Builder {
+        // A dot that no quantifier follows.  The first two alternatives
+        // consume \Q...\E quotations and escaped characters, whose dots are
+        // not bare.
+        private static final Pattern CORS_ORIGIN_BARE_DOT = Pattern.compile(
+                "\\\\Q.*?(?:\\\\E|$)|\\\\.|\\.(?![*+?{])", Pattern.DOTALL);
+
         @Nullable private BlobStore blobStore;
         @Nullable private URI endpoint;
         @Nullable private URI secureEndpoint;
@@ -224,23 +353,47 @@ public final class S3Proxy {
         @Nullable private String keyStorePath;
         @Nullable private String keyStorePassword;
         @Nullable private String virtualHost;
+        @Nullable private List<String> allowedHosts;
         private long maxSinglePartObjectSize = 5L * 1024 * 1024 * 1024;
         private long v4MaxNonChunkedRequestSize = 128 * 1024 * 1024;
         private int v4MaxChunkSize = 16 * 1024 * 1024;
         private boolean ignoreUnknownHeaders;
         @Nullable private CrossOriginResourceSharing corsRules;
         private int jettyMaxThreads = 200;  // sourced from QueuedThreadPool()
+        private boolean jettyVirtualThreads = true;
+        // sourced from AbstractConnector
+        private long jettyIdleTimeout = 30_000;
+        // negative: a quarter of the heap, at least one largest body
+        private long preAuthBodyBudget = -1;
         private int maximumTimeSkew = 15 * 60;
+        private boolean accessLog;
+        private RequestLog.@Nullable Writer accessLogWriter;
         private boolean metricsEnabled;
         private int metricsPort = -1;
         @Nullable private String metricsHost;
         private long stopTimeout = STOP_TIMEOUT_MS;
+        private boolean stsEnabled;
+        private Duration stsMaxDuration = StsHandler.MAX_DURATION;
 
         Builder() {
         }
 
         public S3Proxy build() {
             return new S3Proxy(this);
+        }
+
+        /**
+         * Make the dots of a configured host name match only a dot.  CORS
+         * origins are regular expressions, but Properties.load drops the
+         * backslash of "\." before they arrive, and https://.+.example.com
+         * would allow https://attackerexample.com.  No origin needs one
+         * arbitrary character, so only a quantified dot such as ".+" or ".*"
+         * remains a wildcard.
+         */
+        private static String escapeBareDots(String origin) {
+            return CORS_ORIGIN_BARE_DOT.matcher(origin).replaceAll(match ->
+                    Matcher.quoteReplacement(match.group().equals(".") ?
+                            "\\." : match.group()));
         }
 
         public static Builder fromProperties(Properties properties)
@@ -259,10 +412,10 @@ public final class S3Proxy {
                         S3ProxyConstants.PROPERTY_ENDPOINT + " or " +
                         S3ProxyConstants.PROPERTY_SECURE_ENDPOINT);
             }
-            if (hasEndpoint) {
+            if (!Strings.isNullOrEmpty(endpoint)) {
                 builder.endpoint(new URI(endpoint));
             }
-            if (hasSecureEndpoint) {
+            if (!Strings.isNullOrEmpty(secureEndpoint)) {
                 builder.secureEndpoint(new URI(secureEndpoint));
             }
 
@@ -284,7 +437,12 @@ public final class S3Proxy {
                         S3ProxyConstants.PROPERTY_IDENTITY);
                 localCredential = properties.getProperty(
                         S3ProxyConstants.PROPERTY_CREDENTIAL);
-                if (localIdentity == null || localCredential == null) {
+                // An empty value is a missing one: a secret file or an
+                // environment variable that resolved to nothing would
+                // otherwise leave a proxy that accepts requests signed with
+                // the empty key.
+                if (Strings.isNullOrEmpty(localIdentity) ||
+                        Strings.isNullOrEmpty(localCredential)) {
                     throw new IllegalArgumentException("Must specify both " +
                             S3ProxyConstants.PROPERTY_IDENTITY + " and " +
                             S3ProxyConstants.PROPERTY_CREDENTIAL +
@@ -292,9 +450,10 @@ public final class S3Proxy {
                 }
             }
             case NONE -> { }
-            default -> throw new IllegalArgumentException(
-                    S3ProxyConstants.PROPERTY_AUTHORIZATION +
-                    " invalid value, was: " + authorization);
+            // fromString has already refused any value this does not name
+            default -> throw new AssertionError("Unhandled " +
+                    S3ProxyConstants.PROPERTY_AUTHORIZATION + ": " +
+                    authorization);
             }
 
             if (localIdentity != null || localCredential != null) {
@@ -304,9 +463,7 @@ public final class S3Proxy {
 
             String servicePath = Strings.nullToEmpty(properties.getProperty(
                     S3ProxyConstants.PROPERTY_SERVICE_PATH));
-            if (servicePath != null) {
-                builder.servicePath(servicePath);
-            }
+            builder.servicePath(servicePath);
 
             String keyStorePath = properties.getProperty(
                     S3ProxyConstants.PROPERTY_KEYSTORE_PATH);
@@ -325,6 +482,13 @@ public final class S3Proxy {
                     S3ProxyConstants.PROPERTY_VIRTUAL_HOST);
             if (!Strings.isNullOrEmpty(virtualHost)) {
                 builder.virtualHost(virtualHost);
+            }
+
+            String allowedHosts = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_ALLOWED_HOSTS);
+            if (!Strings.isNullOrEmpty(allowedHosts)) {
+                builder.allowedHosts(Splitter.on(" ").trimResults()
+                        .omitEmptyStrings().splitToList(allowedHosts));
             }
 
             String maxSinglePartObjectSize = properties.getProperty(
@@ -360,16 +524,21 @@ public final class S3Proxy {
                          corsAllowAll)) {
                 builder.corsRules(new CrossOriginResourceSharing());
             } else {
-                String corsAllowOrigins = properties.getProperty(
-                        S3ProxyConstants.PROPERTY_CORS_ALLOW_ORIGINS, "");
-                String corsAllowMethods = properties.getProperty(
-                        S3ProxyConstants.PROPERTY_CORS_ALLOW_METHODS, "");
-                String corsAllowHeaders = properties.getProperty(
-                        S3ProxyConstants.PROPERTY_CORS_ALLOW_HEADERS, "");
-                String corsExposedHeaders = properties.getProperty(
-                        S3ProxyConstants.PROPERTY_CORS_EXPOSED_HEADERS, "");
-                String allowCredentials = properties.getProperty(
-                        S3ProxyConstants.PROPERTY_CORS_ALLOW_CREDENTIAL, "");
+                String corsAllowOrigins = Strings.nullToEmpty(
+                        properties.getProperty(
+                                S3ProxyConstants.PROPERTY_CORS_ALLOW_ORIGINS));
+                String corsAllowMethods = Strings.nullToEmpty(
+                        properties.getProperty(
+                                S3ProxyConstants.PROPERTY_CORS_ALLOW_METHODS));
+                String corsAllowHeaders = Strings.nullToEmpty(
+                        properties.getProperty(
+                                S3ProxyConstants.PROPERTY_CORS_ALLOW_HEADERS));
+                String corsExposedHeaders = Strings.nullToEmpty(
+                        properties.getProperty(
+                                S3ProxyConstants.PROPERTY_CORS_EXPOSED_HEADERS));
+                String allowCredentials = Strings.nullToEmpty(
+                        properties.getProperty(
+                                S3ProxyConstants.PROPERTY_CORS_ALLOW_CREDENTIAL));
 
                 Splitter splitter = Splitter.on(" ").trimResults()
                         .omitEmptyStrings();
@@ -387,7 +556,8 @@ public final class S3Proxy {
                 }
 
                 builder.corsRules(new CrossOriginResourceSharing(
-                        splitter.splitToList(corsAllowOrigins),
+                        splitter.splitToStream(corsAllowOrigins)
+                                .map(Builder::escapeBareDots).toList(),
                         splitter.splitToList(corsAllowMethods),
                         splitter.splitToList(corsAllowHeaders),
                         splitter.splitToList(corsExposedHeaders),
@@ -400,10 +570,35 @@ public final class S3Proxy {
                 builder.jettyMaxThreads(Integer.parseInt(jettyMaxThreads));
             }
 
+            String jettyVirtualThreads = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_JETTY_VIRTUAL_THREADS);
+            if (jettyVirtualThreads != null) {
+                builder.jettyVirtualThreads(
+                        Boolean.parseBoolean(jettyVirtualThreads));
+            }
+
+            String jettyIdleTimeout = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_JETTY_IDLE_TIMEOUT);
+            if (jettyIdleTimeout != null && !jettyIdleTimeout.isBlank()) {
+                builder.jettyIdleTimeout(Long.parseLong(jettyIdleTimeout));
+            }
+
+            String preAuthBodyBudget = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_PRE_AUTH_BODY_BUDGET);
+            if (preAuthBodyBudget != null && !preAuthBodyBudget.isBlank()) {
+                builder.preAuthBodyBudget(Long.parseLong(preAuthBodyBudget));
+            }
+
             String maximumTimeSkew = properties.getProperty(
                     S3ProxyConstants.PROPERTY_MAXIMUM_TIME_SKEW);
             if (maximumTimeSkew != null && !maximumTimeSkew.isBlank()) {
                 builder.maximumTimeSkew(Integer.parseInt(maximumTimeSkew));
+            }
+
+            String accessLog = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_ACCESS_LOG);
+            if (!Strings.isNullOrEmpty(accessLog)) {
+                builder.accessLog(Boolean.parseBoolean(accessLog));
             }
 
             String metricsEnabled = properties.getProperty(
@@ -422,6 +617,19 @@ public final class S3Proxy {
                     S3ProxyConstants.PROPERTY_METRICS_HOST);
             if (!Strings.isNullOrEmpty(metricsHost)) {
                 builder.metricsHost(metricsHost);
+            }
+
+            String stsEnabled = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_STS_ENABLED);
+            if (!Strings.isNullOrEmpty(stsEnabled)) {
+                builder.stsEnabled(Boolean.parseBoolean(stsEnabled));
+            }
+
+            String stsMaxDuration = properties.getProperty(
+                    S3ProxyConstants.PROPERTY_STS_MAX_DURATION);
+            if (!Strings.isNullOrEmpty(stsMaxDuration)) {
+                builder.stsMaxDuration(Duration.ofSeconds(
+                        Long.parseLong(stsMaxDuration)));
             }
 
             return builder;
@@ -446,8 +654,13 @@ public final class S3Proxy {
                 @Nullable String identity, @Nullable String credential) {
             this.authenticationType = authenticationType;
             if (!AuthenticationType.NONE.equals(authenticationType)) {
-                this.identity = requireNonNull(identity);
-                this.credential = requireNonNull(credential);
+                // an empty secret is one that anybody can sign with
+                checkArgument(!Strings.isNullOrEmpty(identity),
+                        "Must provide a non-empty identity");
+                checkArgument(!Strings.isNullOrEmpty(credential),
+                        "Must provide a non-empty credential");
+                this.identity = identity;
+                this.credential = credential;
             }
             return this;
         }
@@ -466,8 +679,29 @@ public final class S3Proxy {
             return this;
         }
 
+        /**
+         * The host name under which buckets are subdomains.  It is kept
+         * without a port and in lower case, which is how the Host of a
+         * request is compared with it: given as localhost:8080, the form
+         * the property is documented with, it matched no request, since
+         * the port was taken from the request's side only.
+         */
         public Builder virtualHost(String virtualHost) {
-            this.virtualHost = requireNonNull(virtualHost);
+            this.virtualHost = HostAndPort.fromString(
+                    requireNonNull(virtualHost)).getHost()
+                    .toLowerCase(Locale.ROOT);
+            return this;
+        }
+
+        /**
+         * The names, besides those of the endpoints and the virtual host,
+         * that a request's Host may give; any other is refused.  IP
+         * addresses and localhost are always allowed and {@code *} allows
+         * every name.  A proxy without authentication that listens only on
+         * loopback checks Host even when this is not called.
+         */
+        public Builder allowedHosts(Collection<String> allowedHosts) {
+            this.allowedHosts = List.copyOf(allowedHosts);
             return this;
         }
 
@@ -518,6 +752,38 @@ public final class S3Proxy {
         }
 
         /**
+         * Whether requests run on virtual threads where the runtime has
+         * them; see {@link S3ProxyConstants#PROPERTY_JETTY_VIRTUAL_THREADS}.
+         */
+        public Builder jettyVirtualThreads(boolean jettyVirtualThreads) {
+            this.jettyVirtualThreads = jettyVirtualThreads;
+            return this;
+        }
+
+        /**
+         * How many milliseconds a connection may be idle before it is
+         * closed; see {@link S3ProxyConstants#PROPERTY_JETTY_IDLE_TIMEOUT}.
+         */
+        public Builder jettyIdleTimeout(long jettyIdleTimeout) {
+            checkArgument(jettyIdleTimeout >= 0,
+                    "Jetty idle timeout must not be negative");
+            this.jettyIdleTimeout = jettyIdleTimeout;
+            return this;
+        }
+
+        /**
+         * The most bytes of bodies held before their requests are
+         * authenticated; see
+         * {@link S3ProxyConstants#PROPERTY_PRE_AUTH_BODY_BUDGET}.
+         */
+        public Builder preAuthBodyBudget(long preAuthBodyBudget) {
+            checkArgument(preAuthBodyBudget >= 0,
+                    "Pre-auth body budget must not be negative");
+            this.preAuthBodyBudget = preAuthBodyBudget;
+            return this;
+        }
+
+        /**
          * How many milliseconds {@link S3Proxy#stop} waits for in-flight
          * requests to drain.  Zero stops immediately, aborting them and
          * closing keep-alive connections without the grace Jetty otherwise
@@ -539,6 +805,22 @@ public final class S3Proxy {
             return this;
         }
 
+        /**
+         * Log one line for each completed request to the logger named
+         * org.gaul.s3proxy.access.  The path is logged without its query
+         * string.
+         */
+        public Builder accessLog(boolean accessLog) {
+            this.accessLog = accessLog;
+            return this;
+        }
+
+        /** Where the access log is written instead of its logger: for tests. */
+        Builder accessLogWriter(RequestLog.Writer accessLogWriter) {
+            this.accessLogWriter = requireNonNull(accessLogWriter);
+            return this;
+        }
+
         public Builder metricsEnabled(boolean metricsEnabled) {
             this.metricsEnabled = metricsEnabled;
             return this;
@@ -551,6 +833,16 @@ public final class S3Proxy {
 
         public Builder metricsHost(String metricsHost) {
             this.metricsHost = metricsHost;
+            return this;
+        }
+
+        public Builder stsEnabled(boolean stsEnabled) {
+            this.stsEnabled = stsEnabled;
+            return this;
+        }
+
+        public Builder stsMaxDuration(Duration stsMaxDuration) {
+            this.stsMaxDuration = requireNonNull(stsMaxDuration);
             return this;
         }
 
@@ -588,8 +880,97 @@ public final class S3Proxy {
             return credential;
         }
 
+        List<String> differingProperties(Builder that) {
+            var differences = new ArrayList<String>();
+            if (!Objects.equals(this.endpoint, that.endpoint)) {
+                differences.add(S3ProxyConstants.PROPERTY_ENDPOINT);
+            }
+            if (!Objects.equals(this.secureEndpoint, that.secureEndpoint)) {
+                differences.add(S3ProxyConstants.PROPERTY_SECURE_ENDPOINT);
+            }
+            if (!Objects.equals(this.sslContext, that.sslContext)) {
+                differences.add("programmatic SSL context");
+            }
+            if (!Objects.equals(this.keyStorePath, that.keyStorePath)) {
+                differences.add(S3ProxyConstants.PROPERTY_KEYSTORE_PATH);
+            }
+            if (!Objects.equals(this.keyStorePassword,
+                    that.keyStorePassword)) {
+                differences.add(S3ProxyConstants.PROPERTY_KEYSTORE_PASSWORD);
+            }
+            if (!Objects.equals(this.virtualHost, that.virtualHost)) {
+                differences.add(S3ProxyConstants.PROPERTY_VIRTUAL_HOST);
+            }
+            if (!Objects.equals(this.servicePath, that.servicePath)) {
+                differences.add(S3ProxyConstants.PROPERTY_SERVICE_PATH);
+            }
+            if (this.maxSinglePartObjectSize !=
+                    that.maxSinglePartObjectSize) {
+                differences.add(
+                        S3ProxyConstants.PROPERTY_MAX_SINGLE_PART_OBJECT_SIZE);
+            }
+            if (this.v4MaxNonChunkedRequestSize !=
+                    that.v4MaxNonChunkedRequestSize) {
+                differences.add(S3ProxyConstants
+                        .PROPERTY_V4_MAX_NON_CHUNKED_REQUEST_SIZE);
+            }
+            if (this.v4MaxChunkSize != that.v4MaxChunkSize) {
+                differences.add(S3ProxyConstants.PROPERTY_V4_MAX_CHUNK_SIZE);
+            }
+            if (this.ignoreUnknownHeaders != that.ignoreUnknownHeaders) {
+                differences.add(
+                        S3ProxyConstants.PROPERTY_IGNORE_UNKNOWN_HEADERS);
+            }
+            if (!Objects.equals(this.corsRules, that.corsRules)) {
+                differences.add("s3proxy.cors-*");
+            }
+            if (!Objects.equals(this.authenticationType,
+                    that.authenticationType)) {
+                differences.add(S3ProxyConstants.PROPERTY_AUTHORIZATION);
+            }
+            if (this.jettyMaxThreads != that.jettyMaxThreads) {
+                differences.add(S3ProxyConstants.PROPERTY_JETTY_MAX_THREADS);
+            }
+            if (this.jettyVirtualThreads != that.jettyVirtualThreads) {
+                differences.add(
+                        S3ProxyConstants.PROPERTY_JETTY_VIRTUAL_THREADS);
+            }
+            if (this.jettyIdleTimeout != that.jettyIdleTimeout) {
+                differences.add(S3ProxyConstants.PROPERTY_JETTY_IDLE_TIMEOUT);
+            }
+            if (this.preAuthBodyBudget != that.preAuthBodyBudget) {
+                differences.add(
+                        S3ProxyConstants.PROPERTY_PRE_AUTH_BODY_BUDGET);
+            }
+            if (!Objects.equals(this.allowedHosts, that.allowedHosts)) {
+                differences.add(S3ProxyConstants.PROPERTY_ALLOWED_HOSTS);
+            }
+            if (this.maximumTimeSkew != that.maximumTimeSkew) {
+                differences.add(S3ProxyConstants.PROPERTY_MAXIMUM_TIME_SKEW);
+            }
+            if (this.accessLog != that.accessLog) {
+                differences.add(S3ProxyConstants.PROPERTY_ACCESS_LOG);
+            }
+            if (this.metricsEnabled != that.metricsEnabled) {
+                differences.add(S3ProxyConstants.PROPERTY_METRICS_ENABLED);
+            }
+            if (this.metricsPort != that.metricsPort) {
+                differences.add(S3ProxyConstants.PROPERTY_METRICS_PORT);
+            }
+            if (!Objects.equals(this.metricsHost, that.metricsHost)) {
+                differences.add(S3ProxyConstants.PROPERTY_METRICS_HOST);
+            }
+            if (this.stsEnabled != that.stsEnabled) {
+                differences.add(S3ProxyConstants.PROPERTY_STS_ENABLED);
+            }
+            if (!Objects.equals(this.stsMaxDuration, that.stsMaxDuration)) {
+                differences.add(S3ProxyConstants.PROPERTY_STS_MAX_DURATION);
+            }
+            return List.copyOf(differences);
+        }
+
         @Override
-        public boolean equals(Object object) {
+        public boolean equals(@Nullable Object object) {
             if (this == object) {
                 return true;
             } else if (!(object instanceof S3Proxy.Builder)) {
@@ -597,29 +978,21 @@ public final class S3Proxy {
             }
             S3Proxy.Builder that = (S3Proxy.Builder) object;
             // do not check credentials or storage backend fields
-            return Objects.equals(this.endpoint, that.endpoint) &&
-                    Objects.equals(this.secureEndpoint, that.secureEndpoint) &&
-                    Objects.equals(this.sslContext, that.sslContext) &&
-                    Objects.equals(this.keyStorePath, that.keyStorePath) &&
-                    Objects.equals(this.keyStorePassword,
-                            that.keyStorePassword) &&
-                    Objects.equals(this.virtualHost, that.virtualHost) &&
-                    Objects.equals(this.servicePath, that.servicePath) &&
-                    this.maxSinglePartObjectSize ==
-                            that.maxSinglePartObjectSize &&
-                    this.v4MaxNonChunkedRequestSize ==
-                            that.v4MaxNonChunkedRequestSize &&
-                    this.v4MaxChunkSize == that.v4MaxChunkSize &&
-                    this.ignoreUnknownHeaders == that.ignoreUnknownHeaders &&
-                    Objects.equals(this.corsRules, that.corsRules);
+            return differingProperties(that).isEmpty();
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(endpoint, secureEndpoint, sslContext,
-                    keyStorePath, keyStorePassword, virtualHost, servicePath,
+            return Objects.hash(authenticationType, jettyMaxThreads,
+                    jettyVirtualThreads, jettyIdleTimeout, preAuthBodyBudget,
+                    maximumTimeSkew, accessLog, metricsEnabled, metricsPort,
+                    metricsHost,
+                    endpoint, secureEndpoint, sslContext,
+                    keyStorePath, keyStorePassword, virtualHost, allowedHosts,
+                    servicePath,
                     maxSinglePartObjectSize, v4MaxNonChunkedRequestSize,
-                    v4MaxChunkSize, ignoreUnknownHeaders, corsRules);
+                    v4MaxChunkSize, ignoreUnknownHeaders, corsRules,
+                    stsEnabled, stsMaxDuration);
         }
     }
 
@@ -677,6 +1050,22 @@ public final class S3Proxy {
         }
 
         return -1;
+    }
+
+    /**
+     * Adds a connector that serves requests handed to it in memory, for a
+     * harness that sends many: no socket, port or TCP handshake for each.
+     * It reads them through the network connectors' own HTTP configuration,
+     * so a request is parsed and refused as one from the network would be.
+     * Call before start; it goes after the network connectors, whose indexes
+     * getPort and getSecurePort read.
+     */
+    LocalConnector addLocalConnector() {
+        checkState(!server.isStarted() && !server.isStarting(),
+                "add the local connector before start");
+        var connector = new LocalConnector(server, httpConnectionFactory);
+        server.addConnector(connector);
+        return connector;
     }
 
     public String getState() {

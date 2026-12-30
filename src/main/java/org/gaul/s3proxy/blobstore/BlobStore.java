@@ -17,7 +17,9 @@
 
 package org.gaul.s3proxy.blobstore;
 
+import java.io.Closeable;
 import java.io.InputStream;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -27,14 +29,20 @@ import java.util.concurrent.Future;
 
 import com.google.common.collect.ImmutableList;
 
+import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.LoggerFactory;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
@@ -44,11 +52,21 @@ import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.DeletedObject;
 import software.amazon.awssdk.services.s3.model.GetBucketAclRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketAclResponse;
@@ -56,24 +74,42 @@ import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketLocationRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketLocationResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectLegalHoldRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectLegalHoldResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectLockConfigurationRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectLockConfigurationResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectRetentionRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsRequest;
 import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -82,10 +118,24 @@ import software.amazon.awssdk.services.s3.model.ObjectVersion;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectLockConfigurationRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectLockConfigurationResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRetentionRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectRetentionResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -182,6 +232,14 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * The order this store lists keys in: S3's, by their UTF-8 bytes,
+     * unless its backend has one of its own.
+     */
+    default Comparator<String> keyOrder() {
+        return KeyOrder.UTF_8;
+    }
+
+    /**
      * Lists one page with V1 marker semantics: the marker and NextMarker
      * are keys, not tokens.  The default bridges over the V2 listing --
      * marker rides as startAfter, which every store reads as a key --
@@ -202,9 +260,17 @@ public interface BlobStore extends AutoCloseable {
             String lastPrefix = page.commonPrefixes().isEmpty() ? null :
                     page.commonPrefixes()
                             .get(page.commonPrefixes().size() - 1).prefix();
-            nextMarker = lastPrefix == null ? lastKey :
-                    lastKey == null || lastKey.compareTo(lastPrefix) < 0 ?
-                    lastPrefix : lastKey;
+            // The later of the two in the order the store lists in, which
+            // is not every store's.  A token that is one of them names it.
+            String token = page.nextContinuationToken();
+            if (lastKey == null || lastPrefix == null) {
+                nextMarker = lastKey == null ? lastPrefix : lastKey;
+            } else if (lastKey.equals(token) || lastPrefix.equals(token)) {
+                nextMarker = token;
+            } else {
+                nextMarker = keyOrder().compare(lastKey, lastPrefix) < 0 ?
+                        lastPrefix : lastKey;
+            }
         }
         return ListObjectsResponse.builder()
                 .contents(page.contents())
@@ -244,7 +310,8 @@ public interface BlobStore extends AutoCloseable {
      * CreateBucket: creates the bucket, throwing the wire's
      * BucketAlreadyOwnedByYou when the caller already has it -- a store
      * with one namespace answers for all of it, since every bucket it
-     * sees is the caller's own.
+     * sees is the caller's own -- and BucketAlreadyExists when the name is
+     * taken by another account of a backend that shares names among them.
      */
     CreateBucketResponse createContainer(CreateBucketRequest request);
 
@@ -311,11 +378,13 @@ public interface BlobStore extends AutoCloseable {
     default void deleteContainer(String container) {
         try {
             for (var upload : listMultipartUploads(container)) {
-                abortMultipartUpload(new MultipartUpload(upload.uploadId(),
+                var mpu = new MultipartUpload(upload.uploadId(),
                         CreateMultipartUploadRequest.builder()
                                 .bucket(container)
                                 .key(upload.key())
-                                .build()));
+                                .build());
+                var unused = abortMultipartUpload(mpu,
+                        SdkRequests.abortRequest(mpu));
             }
             if (supportsVersioning() &&
                     getBucketVersioning(container) != null) {
@@ -333,7 +402,7 @@ public interface BlobStore extends AutoCloseable {
             }
             throw se;
         }
-        deleteBucket(container);
+        var unused = deleteBucket(SdkRequests.deleteBucketRequest(container));
     }
 
     /**
@@ -370,7 +439,7 @@ public interface BlobStore extends AutoCloseable {
      * absent succeeds quietly; the frontend asks containerExists
      * separately to tell NoSuchBucket apart.
      */
-    void deleteBucket(String container);
+    DeleteBucketResponse deleteBucket(DeleteBucketRequest request);
 
     /**
      * Whether the object exists.  A key whose current version is a delete
@@ -458,7 +527,10 @@ public interface BlobStore extends AutoCloseable {
      * throws by {@link #blobMetadata}'s rules.  The request's range rides
      * verbatim as the Range header form, e.g. bytes=0-9; a non-null
      * versionId is only meaningful on a store that {@link
-     * #supportsVersioning}.
+     * #supportsVersioning}.  A request carrying {@link
+     * SdkRequests#ONLY_IF_PUBLIC_READ}, here or to {@link #blobMetadata}, is
+     * refused with a 403 by a store able to tell that the object it reads
+     * is not public-read.
      */
     ResponseInputStream<GetObjectResponse> getBlob(GetObjectRequest request);
 
@@ -477,11 +549,9 @@ public interface BlobStore extends AutoCloseable {
      * {@link #supportsVersioning} -- while a versionless delete removes
      * the current object, or lays a delete marker over the key on a
      * versioning-enabled container.  The request's conditions -- ifMatch
-     * and the size and last-modified-time forms -- must hold atomically,
-     * which only the backing service can judge; a store refuses what it
-     * cannot honor with UnsupportedOperationException, and the frontend
-     * emulates conditions it can against the store's own metadata
-     * instead.
+     * and the size and last-modified-time forms -- are judged as the
+     * object is deleted, every one that {@link #checkDeleteConditions}
+     * lets through.
      */
     DeleteObjectResponse removeBlob(DeleteObjectRequest request);
 
@@ -504,6 +574,46 @@ public interface BlobStore extends AutoCloseable {
                 .key(name)
                 .versionId(versionId)
                 .build());
+    }
+
+    /**
+     * Refuses, as NotImplemented, a conditional write of the kind named
+     * whose conditions this store cannot judge as it writes; null names no
+     * condition.  If-Match: * asks only whether the key exists, which the
+     * frontend answers before the write, so a store that accepts it here is
+     * handed the write without it.  Every other condition it accepts it is
+     * handed on the write's request -- the PutObjectRequest, the
+     * CopyObjectRequest, the CompleteMultipartUploadRequest -- and holds
+     * the write to: a named If-Match to the key's ETag, with 404 NoSuchKey
+     * where the key has none; If-None-Match: * to no object being there; a
+     * named If-None-Match to the key having another ETag.  A condition
+     * judged by reading the key and then writing it holds only while
+     * nothing else writes the key, which is what the caller is guarding
+     * against, so a store judges only what it can hold to.  The frontend
+     * asks before it reads a body or writes anything.
+     */
+    default void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+        if (ifMatch != null || ifNoneMatch != null) {
+            throw S3Exceptions.notImplemented(write.refusal());
+        }
+    }
+
+    /**
+     * Refuses, as NotImplemented, a conditional delete whose conditions
+     * this store cannot judge as it deletes; null names no condition.  A
+     * condition judged by reading the object and then deleting it holds
+     * only while nothing else writes the key, which is what the caller is
+     * guarding against, so a store judges only what it can hold to.  The
+     * frontend asks before it deletes anything, so a DeleteObjects naming
+     * a condition one of its keys cannot meet is refused whole.
+     */
+    default void checkDeleteConditions(@Nullable String ifMatch,
+            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
+        if (DeleteConditions.any(ifMatch, ifMatchSize, ifMatchTime)) {
+            throw S3Exceptions.notImplemented(
+                    "Conditional deletes are not supported by this backend.");
+        }
     }
 
     /**
@@ -534,6 +644,41 @@ public interface BlobStore extends AutoCloseable {
     }
 
     /**
+     * GetBucketTagging.  The default is S3's answer for a bucket that has
+     * never been tagged, NoSuchTagSet, for a store that keeps no tags;
+     * absence of the bucket is NoSuchBucket, as HeadBucket gives it.
+     */
+    default GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        var unused = headBucket(HeadBucketRequest.builder()
+                .bucket(request.bucket())
+                .build());
+        throw S3Exceptions.noSuchTagSet(request.bucket());
+    }
+
+    /**
+     * Whether this store keeps tags.  Only a store that reports true is
+     * handed a tag set to write, in the operations below or in the tagging
+     * of a put, a copy or a multipart upload; the frontend refuses the rest
+     * with 501, rather than drop tags the caller asked for.
+     */
+    default boolean supportsTagging() {
+        return false;
+    }
+
+    /** PutBucketTagging; only on a store that {@link #supportsTagging}. */
+    default PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
+    }
+
+    /** DeleteBucketTagging; only on a store that {@link #supportsTagging}. */
+    default DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
+    }
+
+    /**
      * Whether this store supports object versioning.  Only a store that
      * reports true honors the read and copy requests' versionIds, the
      * versioned removeBlob overload, and the operations below; the default
@@ -541,6 +686,18 @@ public interface BlobStore extends AutoCloseable {
      */
     default boolean supportsVersioning() {
         return false;
+    }
+
+    /**
+     * Whether a bucket of this store may hold a version of an object other
+     * than its current one.  A store that {@link #supportsVersioning} does,
+     * and so does a wrapper that reports no versioning, for want of a way
+     * to carry the versioned operations, over a store that goes on keeping
+     * versions.  Only where this is false is the version ID "null" sure to
+     * name the current object.
+     */
+    default boolean keepsVersions() {
+        return supportsVersioning();
     }
 
     /**
@@ -592,6 +749,128 @@ public interface BlobStore extends AutoCloseable {
     default ListObjectVersionsResponse listVersions(
             ListObjectVersionsRequest request) {
         throw new UnsupportedOperationException("versioning not supported");
+    }
+
+    /**
+     * Whether this store keeps the two bucket settings S3 gates ACLs
+     * behind: the object ownership controls, which say whether a bucket
+     * takes ACLs at all, and the public access block, which says whether
+     * it takes public ones.  Only a store that reports true is handed the
+     * x-amz-object-ownership a CreateBucket carries and the six operations
+     * below; the default implementations throw
+     * UnsupportedOperationException, which the frontend answers
+     * NotImplemented before consulting them.
+     */
+    default boolean supportsBucketAccessControls() {
+        return false;
+    }
+
+    /**
+     * Whether this store keeps an ACL for each object, which {@link
+     * #getBlobAccess} reads and {@link #setBlobAccess} writes.  A store
+     * that grants access only to a whole container -- Azure's public access
+     * level, Swift's container read ACL -- reports false, and an anonymous
+     * caller may then read an object exactly when {@link
+     * #getContainerAccess} says its container is public-read.
+     */
+    default boolean supportsBlobAccessControls() {
+        return true;
+    }
+
+    /** GetBucketOwnershipControls: the bucket's setting, or the 404 S3 has for a bucket without one. */
+    default GetBucketOwnershipControlsResponse getBucketOwnershipControls(
+            GetBucketOwnershipControlsRequest request) {
+        throw new UnsupportedOperationException(
+                "bucket access controls not supported");
+    }
+
+    /** PutBucketOwnershipControls: the frontend vets the body first. */
+    default PutBucketOwnershipControlsResponse putBucketOwnershipControls(
+            PutBucketOwnershipControlsRequest request) {
+        throw new UnsupportedOperationException(
+                "bucket access controls not supported");
+    }
+
+    /** DeleteBucketOwnershipControls: removes the setting, leaving the service's default. */
+    default DeleteBucketOwnershipControlsResponse deleteBucketOwnershipControls(
+            DeleteBucketOwnershipControlsRequest request) {
+        throw new UnsupportedOperationException(
+                "bucket access controls not supported");
+    }
+
+    /** GetPublicAccessBlock: the bucket's setting, or the 404 S3 has for a bucket without one. */
+    default GetPublicAccessBlockResponse getPublicAccessBlock(
+            GetPublicAccessBlockRequest request) {
+        throw new UnsupportedOperationException(
+                "bucket access controls not supported");
+    }
+
+    /** PutPublicAccessBlock: the frontend vets the body first. */
+    default PutPublicAccessBlockResponse putPublicAccessBlock(
+            PutPublicAccessBlockRequest request) {
+        throw new UnsupportedOperationException(
+                "bucket access controls not supported");
+    }
+
+    /** DeletePublicAccessBlock: removes the setting, leaving the service's default. */
+    default DeletePublicAccessBlockResponse deletePublicAccessBlock(
+            DeletePublicAccessBlockRequest request) {
+        throw new UnsupportedOperationException(
+                "bucket access controls not supported");
+    }
+
+    /**
+     * Whether this store keeps S3 Object Lock: retention and legal holds
+     * on object versions, and the bucket configuration that defaults them.
+     * Only a store that reports true is handed the x-amz-object-lock-*
+     * fields of a write, the bypass a delete may carry, and the six
+     * operations below; the default implementations throw
+     * UnsupportedOperationException, which the frontend answers
+     * NotImplemented before consulting them.  A lock protects versions, so
+     * a store that reports true also {@link #supportsVersioning}.
+     */
+    default boolean supportsObjectLock() {
+        return false;
+    }
+
+    /** GetObjectLockConfiguration: the bucket's ?object-lock subresource. */
+    default GetObjectLockConfigurationResponse getObjectLockConfiguration(
+            GetObjectLockConfigurationRequest request) {
+        throw new UnsupportedOperationException("object lock not supported");
+    }
+
+    /** PutObjectLockConfiguration: the frontend vets the body first. */
+    default PutObjectLockConfigurationResponse putObjectLockConfiguration(
+            PutObjectLockConfigurationRequest request) {
+        throw new UnsupportedOperationException("object lock not supported");
+    }
+
+    /** GetObjectRetention: the ?retention of the version the request names. */
+    default GetObjectRetentionResponse getObjectRetention(
+            GetObjectRetentionRequest request) {
+        throw new UnsupportedOperationException("object lock not supported");
+    }
+
+    /**
+     * PutObjectRetention.  The request's bypassGovernanceRetention is the
+     * x-amz-bypass-governance-retention header, which lets a caller the
+     * store permits shorten or remove a GOVERNANCE retention.
+     */
+    default PutObjectRetentionResponse putObjectRetention(
+            PutObjectRetentionRequest request) {
+        throw new UnsupportedOperationException("object lock not supported");
+    }
+
+    /** GetObjectLegalHold: the ?legal-hold of the version named. */
+    default GetObjectLegalHoldResponse getObjectLegalHold(
+            GetObjectLegalHoldRequest request) {
+        throw new UnsupportedOperationException("object lock not supported");
+    }
+
+    /** PutObjectLegalHold. */
+    default PutObjectLegalHoldResponse putObjectLegalHold(
+            PutObjectLegalHoldRequest request) {
+        throw new UnsupportedOperationException("object lock not supported");
     }
 
     /**
@@ -687,10 +966,11 @@ public interface BlobStore extends AutoCloseable {
      * returns.
      *
      * <p>Every object is attempted even after one fails, since this answers
-     * for each of them separately.  A failure that is the request's rather
-     * than an object's -- NotImplemented, which every other object would
-     * meet the same way -- is thrown instead of being reported a thousand
-     * times.
+     * for each of them separately, whatever an object's failure is.  A
+     * failure that is the request's rather than an object's --
+     * NotImplemented or an UnsupportedOperationException, which every other
+     * object would meet the same way -- is thrown instead of being reported
+     * a thousand times.
      */
     default DeleteObjectsResponse removeBlobs(DeleteObjectsRequest request) {
         String container = request.bucket();
@@ -715,7 +995,7 @@ public interface BlobStore extends AutoCloseable {
         // Collected only once every delete has finished: answering while some
         // are still in flight would describe a container the store is still
         // changing.
-        AwsServiceException requestFailure = null;
+        RuntimeException requestFailure = null;
         var futures = futuresBuilder.build();
         for (int i = 0; i < futures.size(); ++i) {
             ObjectIdentifier object = objects.get(i);
@@ -726,21 +1006,24 @@ public interface BlobStore extends AutoCloseable {
                 throw new RuntimeException(ie);
             } catch (ExecutionException ee) {
                 Throwable cause = ee.getCause();
-                if (!(cause instanceof AwsServiceException ase)) {
-                    if (cause instanceof RuntimeException re) {
-                        throw re;
-                    } else if (cause instanceof Error error) {
-                        throw error;
-                    }
-                    throw new RuntimeException(cause);
+                if (cause == null) {
+                    cause = ee;
                 }
-                if ("NotImplemented".equals(S3Exceptions.errorCode(ase))) {
+                if (cause instanceof Error error) {
+                    throw error;
+                }
+                // A missing bucket is the request's failure too, which S3
+                // answers 404 rather than once for each object.
+                if ((cause instanceof AwsServiceException ase &&
+                        "NotImplemented".equals(S3Exceptions.errorCode(ase))) ||
+                        cause instanceof NoSuchBucketException ||
+                        cause instanceof UnsupportedOperationException) {
                     if (requestFailure == null) {
-                        requestFailure = ase;
+                        requestFailure = (RuntimeException) cause;
                     }
                     continue;
                 }
-                errors.add(toError(object, ase));
+                errors.add(toError(object, cause, container));
             }
         }
         if (requestFailure != null) {
@@ -777,9 +1060,22 @@ public interface BlobStore extends AutoCloseable {
      * refuses a version it does not have with InvalidArgument where S3 says
      * NoSuchVersion.
      */
-    private static S3Error toError(ObjectIdentifier object,
-            AwsServiceException exception) {
-        String code = S3Exceptions.errorCode(exception);
+    private static S3Error toError(ObjectIdentifier object, Throwable cause,
+            String container) {
+        AwsServiceException exception;
+        if (cause instanceof AwsServiceException ase) {
+            exception = ase;
+        } else {
+            // A failure that is not S3's, an I/O error on one file, say, is
+            // that object's InternalError.  Thrown instead, it failed the
+            // whole request with a 500 while the other objects had been
+            // deleted, and a client told that nothing was.
+            LoggerFactory.getLogger(BlobStore.class).warn(
+                    "DeleteObjects failed to delete {} from {}",
+                    object.key(), container, cause);
+            exception = S3Exceptions.internalError(cause);
+        }
+        String code = S3Exceptions.errorCodeOrStatus(exception);
         var details = exception.awsErrorDetails();
         return S3Error.builder()
                 .key(object.key())
@@ -813,6 +1109,44 @@ public interface BlobStore extends AutoCloseable {
                 getBlobAccess(request.bucket(), request.key()) :
                 getBlobAccess(request.bucket(), request.key(),
                         request.versionId()));
+    }
+
+    /**
+     * GetObjectTagging: the tag set of the version named, or of the current
+     * version when the versionId is null.  The default is the empty set S3
+     * answers for an object that has never been tagged, for a store that
+     * keeps no tags, and the object's absence is the 404 {@link
+     * #blobMetadata} throws for it.  The AWS CLI reads the tags of every
+     * object it copies in parts, to carry them to the copy.  See issue
+     * #1279.
+     */
+    default GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        var head = blobMetadata(HeadObjectRequest.builder()
+                .bucket(request.bucket())
+                .key(request.key())
+                .versionId(request.versionId())
+                .build());
+        return GetObjectTaggingResponse.builder()
+                .versionId(head.versionId())
+                .tagSet(List.of())
+                .build();
+    }
+
+    /**
+     * PutObjectTagging: replaces the tag set of the version named, or of
+     * the current version when the versionId is null.  Only on a store that
+     * {@link #supportsTagging}.
+     */
+    default PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
+    }
+
+    /** DeleteObjectTagging; only on a store that {@link #supportsTagging}. */
+    default DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        throw new UnsupportedOperationException("tagging not supported");
     }
 
     void setBlobAccess(String container, String name, ObjectCannedACL access);
@@ -854,7 +1188,15 @@ public interface BlobStore extends AutoCloseable {
     MultipartUpload initiateMultipartUpload(
             CreateMultipartUploadRequest request);
 
-    void abortMultipartUpload(MultipartUpload mpu);
+    /**
+     * Aborts a multipart upload, removing the parts uploaded so far.
+     * {@code mpu} names the upload, and wrappers that rename do so through
+     * it, so the request's own bucket, key and upload ID are not consulted;
+     * the request carries what else the client asked, for a store whose
+     * backend takes it.  An upload that is not open throws NoSuchUpload.
+     */
+    AbortMultipartUploadResponse abortMultipartUpload(MultipartUpload mpu,
+            AbortMultipartUploadRequest request);
 
     /**
      * Publishes a multipart upload's assembled object.  The request names
@@ -864,6 +1206,30 @@ public interface BlobStore extends AutoCloseable {
      */
     CompleteMultipartUploadResponse completeMultipartUpload(
             MultipartUpload mpu, CompleteMultipartUploadRequest request);
+
+    /**
+     * The checksum algorithm an upload was created with, where the store
+     * keeps a record of it and can hold a completion to it: S3 gives the
+     * finished object a checksum of this algorithm though the completion
+     * request names none.  Null where the store keeps none, or the upload
+     * named none.  As {@link #multipartChecksumType} otherwise.
+     */
+    default @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return null;
+    }
+
+    /**
+     * The checksum type an upload was created with, where the store keeps a
+     * record of it: S3 holds a completion to it, and the completion request
+     * need not restate it.  Null where the store keeps none, or the upload
+     * named no type.  {@code mpu} names the upload, so a wrapper that
+     * renames it does so here too.  A store keeps the rest of what the
+     * upload was created with for {@link #completeMultipartUpload} itself.
+     */
+    default @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        return null;
+    }
 
     /**
      * Uploads a part of a multipart upload, consuming and closing
@@ -876,6 +1242,83 @@ public interface BlobStore extends AutoCloseable {
      */
     UploadPartResponse uploadMultipartPart(MultipartUpload mpu,
             UploadPartRequest request, InputStream is);
+
+    /**
+     * Whether a part stored by {@link #uploadMultipartPart} reads back as
+     * the bytes the client sent, so that a checksum the client names for
+     * the part can be held to them.  A wrapper that discards its payloads
+     * and reads back stand-in content must report false.
+     */
+    default boolean keepsMultipartPartContent() {
+        return true;
+    }
+
+    /**
+     * Whether {@link #getMultipartPart} reads back the parts of an upload in
+     * progress, because the store keeps each as an object of its own until
+     * completion.  The frontend then holds a completion's checksums to what
+     * the parts hold rather than to the values the request asserts, and
+     * hands the store the composite it made of them to record on the object.
+     */
+    default boolean readsMultipartParts() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #completeMultipartUpload} holds the finished object to
+     * the checksum the request carries, from part checksums it recorded
+     * itself.  S3Proxy cannot vouch for that checksum on a store that keeps
+     * none and cannot show it its parts, so a completion stating one is
+     * refused there rather than accepted unverified.  A store that records
+     * them for only some uploads refuses the rest itself, and answers the
+     * checksum it made in its response, which the frontend prefers to the
+     * one it made from the part checksums the request names.
+     */
+    default boolean judgesCompletionChecksum() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #completeMultipartUpload} judges the parts a completion
+     * names as S3 does -- each one there with that ETag, each but the last
+     * large enough, x-amz-mp-object-size their total, the part checksums
+     * the ones recorded -- and answers the finished object's checksum, an
+     * upload it does not know and the retry of one it already completed.
+     * The frontend then hands the completion on as the client wrote it,
+     * rather than first listing the parts to judge it by.  A wrapper that
+     * changes what a part's ETag, size or checksum is must report false.
+     */
+    default boolean judgesCompletionParts() {
+        return false;
+    }
+
+    /**
+     * Whether {@link #getBlob} and {@link #blobMetadata}, given a request
+     * marked {@link SdkRequests#ONLY_IF_PUBLIC_READ}, refuse with a 403
+     * every object whose own ACL is not public-read -- the one they open,
+     * not merely the one the key held a moment before -- and fail on a
+     * missing key, bucket or version as they otherwise would.  The frontend
+     * then asks for no ACL of its own before an anonymous read.  A store
+     * that ignores the mark, or a wrapper that might not hand it on, must
+     * report false, or an anonymous caller is served private objects.
+     */
+    default boolean judgesPublicRead() {
+        return false;
+    }
+
+    /**
+     * Keeps the parts of an upload as they are until the returned hold is
+     * closed, by the thread that took it: an {@link #uploadMultipartPart}
+     * that would replace one waits.  A completion judges the parts before
+     * {@link #completeMultipartUpload} assembles them -- their ETags and,
+     * where it asserts a checksum, their content -- and a part replaced in
+     * between is published under a verdict reached on another.  The upload
+     * is named by its ID alone, which no wrapper rewrites.  A store that
+     * cannot hold its parts returns a hold that does nothing.
+     */
+    default Closeable holdMultipartParts(String uploadId) {
+        return () -> { };
+    }
 
     /**
      * Whether {@link #copyMultipartPart} copies server-side on the backend.
@@ -913,8 +1356,104 @@ public interface BlobStore extends AutoCloseable {
      */
     List<Part> listMultipartUpload(MultipartUpload mpu);
 
+    /**
+     * One page of an upload's parts, as S3's ListParts answers it: those
+     * numbered after the request's part-number marker, at most its
+     * max-parts of them, with the marker to resume from and whether more
+     * follow.  {@code mpu} names the upload, as for {@link
+     * #listMultipartUpload}, and the request's own bucket, key and upload ID
+     * are not consulted.  The default cuts the page from {@link
+     * #listMultipartUpload}; a store whose backend pages its parts asks it
+     * for the page.
+     *
+     * <p>Not forwarded by {@link ForwardingBlobStore}: a wrapper that
+     * renames the upload or changes what its parts are lists them through
+     * its own {@link #listMultipartUpload}, which a page asked of the store
+     * beneath would bypass.
+     */
+    default ListPartsResponse listParts(MultipartUpload mpu,
+            ListPartsRequest request) {
+        return UploadListings.partsPage(listMultipartUpload(mpu), request);
+    }
+
+    /**
+     * Lists the parts of an upload about to be completed, as {@link
+     * #listMultipartUpload} does.  A store whose completion reads more of the
+     * upload than its parts may read that here as well, in the requests that
+     * list the parts, and answer it in a listing of its own for {@link
+     * #completeListedMultipartUpload} to complete from.
+     *
+     * <p>Not forwarded by {@link ForwardingBlobStore}: a wrapper's listing is
+     * in its own terms -- the names it gave the upload, the part sizes its
+     * client sees -- and the store beneath would complete from it as from one
+     * of its own.  A wrapper lists through its own {@link
+     * #listMultipartUpload}.
+     */
+    default MultipartListing listMultipartUploadForCompletion(
+            MultipartUpload mpu) {
+        return MultipartListing.of(listMultipartUpload(mpu));
+    }
+
+    /**
+     * Completes an upload as {@link #completeMultipartUpload} does, given
+     * the listing {@link #listMultipartUploadForCompletion} answered for it
+     * a moment before.  A store that recognizes the listing as one of its own
+     * for this upload may complete from what it holds rather than read the
+     * upload again; a part uploaded again in between is then judged by what
+     * the listing saw, as it already was by the caller, who listed it to
+     * judge the completion.  Not forwarded by {@link ForwardingBlobStore},
+     * for the reason the listing is not.
+     */
+    default CompleteMultipartUploadResponse completeListedMultipartUpload(
+            MultipartUpload mpu, CompleteMultipartUploadRequest request,
+            MultipartListing listing) {
+        return completeMultipartUpload(mpu, request);
+    }
+
+    /**
+     * Reads back one uploaded part of an upload still in progress, as the
+     * client sent it.  Only a store that keeps each part as an object of
+     * its own until completion can answer.  The upload names the part the
+     * way it does for {@link #uploadMultipartPart}, so a wrapper that
+     * renames the upload's bucket or key, or transforms what is stored,
+     * reverses for the part exactly what it applied to it -- which a read
+     * of the part's stored name through {@link #getBlob} cannot promise.  A
+     * part that is not there throws by {@link #getBlob}'s rules.
+     */
+    default ResponseInputStream<GetObjectResponse> getMultipartPart(
+            MultipartUpload mpu, int partNumber) {
+        throw new UnsupportedOperationException(
+                "backend does not keep the parts of an upload readable");
+    }
+
+    /**
+     * Every upload in progress in the container, in no particular order:
+     * what {@link #listMultipartUploads(ListMultipartUploadsRequest)} pages
+     * through by default, and what deleting a container aborts.
+     */
     List<software.amazon.awssdk.services.s3.model.MultipartUpload>
             listMultipartUploads(String container);
+
+    /**
+     * One page of ListMultipartUploads: the uploads the request's prefix,
+     * markers and delimiter select, a key the delimiter folds reported
+     * once as a common prefix, no more than max-uploads entries in all.
+     * The default cuts the page from {@link #listMultipartUploads(String)},
+     * which a store that can only enumerate its uploads has to read whole
+     * for every page; a store whose backend pages them itself answers
+     * natively.
+     *
+     * <p>{@link ForwardingBlobStore} does not forward this, so that a
+     * wrapper that renames keys or buckets -- and translates them in
+     * {@link #listMultipartUploads(String)} -- cannot hand back the
+     * backend's names by inheriting a forward it never translated.  A
+     * wrapper that leaves names alone forwards it itself.
+     */
+    default ListMultipartUploadsResponse listMultipartUploads(
+            ListMultipartUploadsRequest request) {
+        return UploadListings.page(listMultipartUploads(request.bucket()),
+                request);
+    }
 
     long getMinimumMultipartPartSize();
 }

@@ -16,6 +16,7 @@
 
 package org.gaul.s3proxy.blobstore;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -26,6 +27,7 @@ import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.http.AbortableInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
@@ -33,6 +35,7 @@ import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectResult;
 import software.amazon.awssdk.services.s3.model.CopyPartResult;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -91,18 +94,25 @@ public final class SdkResponses {
                 .expires(contentMetadata.expires())
                 .eTag(metadata.eTag())
                 .lastModified(metadata.lastModified())
-                .storageClass(metadata.storageClass() == null ? null :
-                        metadata.storageClass().toString())
+                .storageClass(metadata.storageClass().toString())
                 .versionId(metadata.versionId())
                 .contentRange(contentRange)
                 .build();
     }
 
-    /** A GET result: the response riding on its payload stream. */
+    /**
+     * A GET result: the response riding on its payload stream.  The stream
+     * is built without the SDK's timeout, which by default aborts one that
+     * nobody read within 60 seconds: the SDK's scheduler holds the stream
+     * and its response until then, and while a read cancels that, close
+     * does not.  A read that is refused and closed unread would stay on the
+     * heap for the minute, and there is no SDK connection here for the
+     * timeout to guard.
+     */
     public static ResponseInputStream<GetObjectResponse> getResponse(
             GetObjectResponse response, java.io.InputStream stream) {
         return new ResponseInputStream<>(response,
-                AbortableInputStream.create(stream));
+                AbortableInputStream.create(stream), Duration.ZERO);
     }
 
     /**
@@ -121,6 +131,8 @@ public final class SdkResponses {
                 .checksumCRC64NVME(response.checksumCRC64NVME())
                 .checksumSHA1(response.checksumSHA1())
                 .checksumSHA256(response.checksumSHA256())
+                .checksumSHA512(response.checksumSHA512())
+                .checksumMD5(response.checksumMD5())
                 .checksumType(response.checksumTypeAsString())
                 .contentDisposition(response.contentDisposition())
                 .contentEncoding(response.contentEncoding())
@@ -129,6 +141,11 @@ public final class SdkResponses {
                 .contentType(response.contentType())
                 .eTag(response.eTag())
                 .expires(response.expires())
+                .objectLockLegalHoldStatus(
+                        response.objectLockLegalHoldStatusAsString())
+                .objectLockMode(response.objectLockModeAsString())
+                .objectLockRetainUntilDate(
+                        response.objectLockRetainUntilDate())
                 .lastModified(response.lastModified())
                 .metadata(response.metadata())
                 .serverSideEncryption(response.serverSideEncryptionAsString())
@@ -236,6 +253,16 @@ public final class SdkResponses {
                 .eTag(eTag)
                 .versionId(versionId)
                 .build();
+    }
+
+    /** The answer to a bucket delete, which says nothing beyond its status. */
+    public static DeleteBucketResponse deletedBucket() {
+        return DeleteBucketResponse.builder().build();
+    }
+
+    /** The answer to an abort, which says nothing beyond its status. */
+    public static AbortMultipartUploadResponse aborted() {
+        return AbortMultipartUploadResponse.builder().build();
     }
 
     /** A response carrying only the completed object's ETag. */

@@ -46,51 +46,61 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.google.common.base.CharMatcher;
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
 import com.google.common.base.Supplier;
+import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.HashCode;
 import com.google.common.net.HttpHeaders;
 
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Credentials;
+import org.gaul.s3proxy.blobstore.KeyOrder;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
+import org.gaul.s3proxy.blobstore.UploadListings;
+import org.gaul.s3proxy.blobstore.UploadNames;
 import org.gaul.s3proxy.blobstore.domain.Blob;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.jspecify.annotations.Nullable;
 import org.openstack4j.api.OSClient.OSClientV3;
 import org.openstack4j.api.exceptions.AuthenticationException;
-import org.openstack4j.api.exceptions.ResponseException;
-import org.openstack4j.api.storage.ObjectStorageService;
 import org.openstack4j.api.types.Facing;
 import org.openstack4j.api.types.ServiceType;
+import org.openstack4j.core.transport.ClientConstants;
+import org.openstack4j.core.transport.HttpMethod;
 import org.openstack4j.core.transport.ObjectMapperSingleton;
-import org.openstack4j.model.common.ActionResponse;
-import org.openstack4j.model.common.DLPayload;
 import org.openstack4j.model.common.Identifier;
-import org.openstack4j.model.common.Payloads;
 import org.openstack4j.model.identity.v3.Token;
-import org.openstack4j.model.storage.block.options.DownloadOptions;
+import org.openstack4j.model.storage.object.SwiftContainer;
 import org.openstack4j.model.storage.object.SwiftHeaders;
 import org.openstack4j.model.storage.object.SwiftObject;
 import org.openstack4j.model.storage.object.options.ContainerListOptions;
 import org.openstack4j.model.storage.object.options.CreateUpdateContainerOptions;
-import org.openstack4j.model.storage.object.options.ObjectDeleteOptions;
 import org.openstack4j.model.storage.object.options.ObjectListOptions;
-import org.openstack4j.model.storage.object.options.ObjectLocation;
 import org.openstack4j.model.storage.object.options.ObjectPutOptions;
 import org.openstack4j.openstack.OSFactory;
 import org.openstack4j.openstack.identity.v3.domain.KeystoneToken;
+import org.openstack4j.openstack.internal.OSClientSession.OSClientSessionV3;
+import org.openstack4j.openstack.storage.object.domain.SwiftContainerImpl;
+import org.openstack4j.openstack.storage.object.domain.SwiftObjectImpl.SwiftObjects;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
@@ -102,6 +112,8 @@ import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
@@ -112,9 +124,12 @@ import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsRequest;
 import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
+import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
@@ -165,6 +180,11 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      */
     public static final String PROPERTY_REGION = "openstack-swift-sdk.region";
 
+    // Names asked of Swift at a time by the listings of the multipart
+    // namespace.  Swift's own page is 10,000 names, more than a listing
+    // that keeps few of them should hold for each request.
+    static final int LIST_PAGE_SIZE = 1000;
+
     private static final long EXPIRY_MARGIN_MILLIS = 60_000L;
     // How long a tempauth token is assumed good for when the response does
     // not say, short enough that a wrong guess costs one re-authentication.
@@ -179,9 +199,10 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     // (the openstack4j okhttp connector deliberately avoids JAX-RS).
     // The most containers one Swift account listing returns.
     private static final int SWIFT_LIST_LIMIT = 10_000;
+    // The most keys S3 lists in one page.
+    private static final int S3_LIST_LIMIT = 1000;
     private static final int STATUS_OK = 200;
     private static final int STATUS_CREATED = 201;
-    private static final int STATUS_BAD_REQUEST = 400;
     private static final int STATUS_UNAUTHORIZED = 401;
     private static final int STATUS_FORBIDDEN = 403;
     private static final int STATUS_NOT_FOUND = 404;
@@ -208,9 +229,27 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     // Reserved key prefix for multipart-upload internals (segment objects and a
     // metadata marker) stored alongside user objects in the same container.
     // Keys under this prefix are hidden from list() so an in-progress or
-    // completed multipart upload does not expose its segments.
+    // completed multipart upload does not expose its segments, and reserved
+    // from client keys; see isReserved.
+    /**
+     * Where the store keeps its multipart bookkeeping, reserved from client
+     * keys and hidden from listings.  An open upload's marker is named by
+     * its key and upload ID under {@link #MPU_UPLOADS_PREFIX}, so that Swift
+     * lists the uploads in S3's order and ListMultipartUploads reads one page
+     * of them -- see {@link UploadNames}; a marker whose key is too long for
+     * that name is kept under {@link #MPU_LONG_UPLOADS_PREFIX} by its upload
+     * ID alone.  The segments lie apart under {@link #MPU_PARTS_PREFIX}, and
+     * a finished object's manifest goes on naming them.  An upload begun
+     * before this layout kept its segments and its ".meta" marker under
+     * MPU_PREFIX + uploadId; finished objects still name such segments,
+     * and the markers are those of uploads no request can find any more.
+     */
     private static final String MPU_PREFIX = ".s3proxy-mpu/";
-    private static final String MPU_META_SUFFIX = "/.meta";
+    private static final String MPU_UPLOADS_PREFIX = MPU_PREFIX + "u/";
+    private static final String MPU_LONG_UPLOADS_PREFIX = MPU_PREFIX + "l/";
+    private static final String MPU_PARTS_PREFIX = MPU_PREFIX + "p/";
+    /** Swift's longest object name unless the operator raised it, in bytes. */
+    private static final int MAX_OBJECT_NAME_BYTES = 1024;
     // User-metadata key on the marker object recording the target object name.
     private static final String MPU_KEY_METADATA = "s3proxy-mpu-key";
     // A completed multipart object's S3 composite ETag.  Swift cannot compute
@@ -234,6 +273,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     // Cached Keystone token; a fresh thread-bound client is derived from it
     // per request via OSFactory.clientFromToken().
     @Nullable private volatile Token token;
+    private final ReentrantLock authenticateLock = new ReentrantLock();
 
     public OpenStackSwiftBlobStore(Supplier<Credentials> creds, String endpoint,
             String projectName, String projectDomainName,
@@ -244,37 +284,188 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         this.projectDomainName = projectDomainName;
         this.userDomainName = userDomainName;
         this.region = region;
+        // Refused here, at startup, so that the operator hears of it.  The
+        // same faults found while serving a request are a 500, not the 400
+        // an IllegalArgumentException would answer there.
+        if (isTempAuthEndpoint(endpoint)) {
+            if (!Strings.isNullOrEmpty(creds.get().sessionToken())) {
+                throw new IllegalArgumentException(
+                        tempAuthSessionTokenMessage());
+            }
+        } else if (projectName.isEmpty()) {
+            throw new IllegalArgumentException(projectRequiredMessage());
+        }
     }
 
-    private ObjectStorageService objectStorage() {
+    /**
+     * A client holding the cached token, bound to the calling thread.  Its
+     * requests are marked as openstack4j marks those that authenticate,
+     * which keeps it from answering a 401 itself.  It would send the request
+     * again with a new token, and a request whose body had been read then
+     * went out without one: a PUT stored an empty object and reported
+     * success.  It also kept the new token to itself, so each request after
+     * was refused and authenticated too, and it cannot authenticate against
+     * tempauth at all.
+     */
+    private OSClientSessionV3 session() {
         Token current = token;
         if (current == null || isExpiringSoon(current)) {
             current = authenticate();
         }
-        OSClientV3 client = OSFactory.clientFromToken(current);
+        var session = (OSClientSessionV3) OSFactory.clientFromToken(current);
         if (!region.isEmpty()) {
-            client = client.useRegion(region);
+            session.useRegion(region);
         }
-        return client.objectStorage();
+        session.headers(Map.of(ClientConstants.HEADER_OS4J_AUTH, "Tokens"));
+        return session;
     }
 
-    private synchronized Token authenticate() {
-        Token current = token;
-        if (current != null && !isExpiringSoon(current)) {
-            return current;
+    /**
+     * Gives up a token Swift refused, which it does to one revoked, or lost
+     * with the cache tempauth keeps them in, before it expires.  Another
+     * request may have replaced it already, and its token stays.
+     */
+    private void forgetToken(String tokenId) {
+        authenticateLock.lock();
+        try {
+            Token current = token;
+            if (current != null && tokenId.equals(current.getId())) {
+                token = null;
+            }
+        } finally {
+            authenticateLock.unlock();
         }
-        var cred = creds.get();
-        token = isTempAuthEndpoint(endpoint) ? authenticateTempAuth(cred) :
-                authenticateKeystone(cred);
-        return token;
+    }
+
+    private SwiftResponse send(HttpMethod method, String path) {
+        return send(method, path, Map.of());
+    }
+
+    private SwiftResponse send(HttpMethod method, String path,
+            Map<String, String> headers) {
+        return send(method, path, headers, Map.of(), /*body=*/ null);
+    }
+
+    /**
+     * Sends a request, once more with a new token when Swift refuses the
+     * cached one.  A body has been read by then and cannot be sent again, so
+     * a request with one is answered 503, which tells the client to.
+     */
+    private SwiftResponse send(HttpMethod method, String path,
+            Map<String, String> headers, Map<String, String> query,
+            @Nullable InputStream body) {
+        var session = session();
+        var response = SwiftResponse.send(session, method, path, headers,
+                query, body);
+        if (response.status() != STATUS_UNAUTHORIZED) {
+            return response;
+        }
+        try (response) {
+            forgetToken(session.getTokenId());
+            if (body != null) {
+                throw S3Exceptions.serviceUnavailable(response.fault());
+            }
+        }
+        return SwiftResponse.send(session(), method, path, headers, query,
+                /*body=*/ null);
+    }
+
+    /**
+     * Reads one page of a listing, or answers null for a 404.
+     *
+     * @param container the one listed, or empty for the account
+     */
+    private <T> @Nullable T readPage(String container,
+            Map<String, String> options, Class<T> page) {
+        var query = new HashMap<>(options);
+        query.put("format", "json");
+        try (var response = send(HttpMethod.GET, "/" + container, Map.of(),
+                query, /*body=*/ null)) {
+            if (response.status() == STATUS_NOT_FOUND) {
+                return null;
+            } else if (!response.isSuccess()) {
+                throw translate(response, container, /*key=*/ null);
+            }
+            return response.read(page);
+        }
+    }
+
+    /** One page of a container's objects, none if it does not exist. */
+    private List<? extends SwiftObject> listObjects(String container,
+            ObjectListOptions options) {
+        var objects = readPage(container, options.getOptions(),
+                SwiftObjects.class);
+        return objects == null ? List.of() : objects;
+    }
+
+    /** One page of the account's containers, none if it does not exist. */
+    private List<? extends SwiftContainer> listContainers(
+            ContainerListOptions options) {
+        var containers = readPage("", options.getOptions(),
+                SwiftContainerImpl[].class);
+        return containers == null ? List.of() : List.of(containers);
+    }
+
+    /** The headers of a container, or null when it does not exist. */
+    private @Nullable Map<String, String> headContainer(String container) {
+        try (var response = send(HttpMethod.HEAD, "/" + container)) {
+            if (response.status() == STATUS_NOT_FOUND) {
+                return null;
+            } else if (!response.isSuccess()) {
+                throw translate(response, container, /*key=*/ null);
+            }
+            return response.headers();
+        }
+    }
+
+    /** The headers of an object, or null when it does not exist. */
+    private @Nullable Map<String, String> headObject(String container,
+            String key) {
+        try (var response = send(HttpMethod.HEAD,
+                objectPath(container, key))) {
+            if (response.status() == STATUS_NOT_FOUND) {
+                return null;
+            } else if (!response.isSuccess()) {
+                throw translate(response, container, key);
+            }
+            return response.headers();
+        }
+    }
+
+    private static String objectPath(String container, String key) {
+        return "/" + container + "/" + encodeName(key);
+    }
+
+    private Token authenticate() {
+        // A lock rather than a monitor: authentication is a round trip,
+        // and before Java 24 a virtual thread holding or awaiting a monitor
+        // pins its carrier for all of it.
+        authenticateLock.lock();
+        try {
+            Token current = token;
+            if (current != null && !isExpiringSoon(current)) {
+                return current;
+            }
+            var cred = creds.get();
+            token = isTempAuthEndpoint(endpoint) ?
+                    authenticateTempAuth(cred) : authenticateKeystone(cred);
+            return token;
+        } finally {
+            authenticateLock.unlock();
+        }
+    }
+
+    private static String projectRequiredMessage() {
+        return "Property " + PROPERTY_PROJECT_NAME +
+                " is required to access OpenStack Swift";
+    }
+
+    private String tempAuthSessionTokenMessage() {
+        return "A session token names a Keystone token, which " + endpoint +
+                " does not issue";
     }
 
     private Token authenticateKeystone(Credentials cred) {
-        if (projectName.isEmpty()) {
-            throw new IllegalArgumentException("Property " +
-                    PROPERTY_PROJECT_NAME +
-                    " is required to access OpenStack Swift");
-        }
         var builder = OSFactory.builderV3().endpoint(endpoint);
         String sessionToken = cred.sessionToken();
         if (Strings.isNullOrEmpty(sessionToken)) {
@@ -322,15 +513,15 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      */
     private Token authenticateTempAuth(Credentials cred) {
         if (!Strings.isNullOrEmpty(cred.sessionToken())) {
-            throw new IllegalArgumentException("A session token names a " +
-                    "Keystone token, which " + endpoint + " does not issue");
+            // The supplier has gained one since the store was built.
+            throw S3Exceptions.misconfigured(tempAuthSessionTokenMessage());
         }
         // tempauth identifies a user as "account:user".  Accept either the
         // whole thing as the identity or the account named separately, since
         // the project is what a Keystone-configured store already calls it.
         String user = cred.identity().indexOf(':') >= 0 ? cred.identity() :
                 projectName + ":" + cred.identity();
-        HttpResponse<Void> response;
+        HttpResponse<?> response;
         try {
             var request = HttpRequest.newBuilder(URI.create(endpoint))
                     .header("X-Auth-User", user)
@@ -396,7 +587,10 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             parsed = ObjectMapperSingleton.getContext(KeystoneToken.class)
                     .treeToValue(document, KeystoneToken.class);
         } catch (JsonProcessingException jpe) {
-            throw new IllegalStateException(
+            // The document is built just above, so a binding that fails is
+            // a fault here or in openstack4j, a 500, and not the client's,
+            // the 400 an IllegalStateException answered.
+            throw new AssertionError(
                     "Could not build a token for " + storageUrl, jpe);
         }
         parsed.setId(authToken);
@@ -419,9 +613,9 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
 
     @Override
     public ListBucketsResponse list() {
-        var swift = objectStorage();
         var buckets = ImmutableList.<Bucket>builder();
-        for (var container : swift.containers().list()) {
+        for (var container : listContainers(
+                ContainerListOptions.create())) {
             buckets.add(SdkResponses.bucket(container.getName(),
                     /*creationDate=*/ null));
         }
@@ -432,7 +626,6 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
 
     @Override
     public ListBucketsResponse list(ListBucketsRequest request) {
-        var swift = objectStorage();
         var options = ContainerListOptions.create();
         String prefix = request.prefix();
         if (prefix != null) {
@@ -450,7 +643,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             options.limit(maxBuckets >= SWIFT_LIST_LIMIT ?
                     SWIFT_LIST_LIMIT : maxBuckets + 1);
         }
-        var containers = swift.containers().list(options);
+        var containers = listContainers(options);
         int count = maxBuckets == null ? containers.size() :
                 Math.min(containers.size(), maxBuckets);
         var buckets = ImmutableList.<Bucket>builder();
@@ -476,11 +669,25 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         String container = request.bucket();
         String marker0 = request.continuationToken() != null ?
                 request.continuationToken() : request.startAfter();
-        var swift = objectStorage();
         String prefix = request.prefix();
         var delimiter = request.delimiter();
-        Character delimiterChar = delimiter != null && !delimiter.isEmpty() ?
-                delimiter.charAt(0) : null;
+        // The listing call takes a delimiter of one character.  A longer
+        // one was cut to its first, which grouped keys at the wrong place
+        // and still answered 200; it is applied here instead, to a flat
+        // listing.
+        boolean groupHere = delimiter != null && delimiter.length() > 1;
+        Character delimiterChar = delimiter != null &&
+                delimiter.length() == 1 ? delimiter.charAt(0) : null;
+        String groupPrefix = Strings.nullToEmpty(prefix);
+        // The group the marker names or lies in.  Its keys may sort after the
+        // marker, but the group is behind it: S3 lists no common prefix that
+        // a start-after inside it, or equal to it, rolls up to.  That holds
+        // for a V1 marker too, which arrives as a start-after and names the
+        // group the page before ended on.
+        String skipGroup = marker0 == null || Strings.isNullOrEmpty(
+                delimiter) ? null :
+                commonPrefixOf(marker0, groupPrefix, delimiter);
+        String lastGroup = null;
         Integer maxResults = request.maxKeys();
 
         // Collect visible objects, hiding multipart-upload internals.  A whole
@@ -496,6 +703,10 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         String swiftMarker = marker0;
         boolean firstRequest = true;
         boolean more = false;
+        // Fetch one extra object so truncation can be detected precisely:
+        // Swift's listing has no "truncated" flag, so a page filled exactly
+        // to the limit is otherwise indistinguishable from the last page.
+        Integer limit = maxResults == null ? null : maxResults + 1;
 
         while (true) {
             var swiftOptions = ObjectListOptions.create();
@@ -508,20 +719,11 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             if (swiftMarker != null) {
                 swiftOptions.marker(swiftMarker);
             }
-            if (maxResults != null) {
-                // Fetch one extra object so truncation can be detected
-                // precisely: Swift's listing has no "truncated" flag, so a
-                // page filled exactly to the limit is otherwise
-                // indistinguishable from the last page.
-                swiftOptions.limit(maxResults + 1);
+            if (limit != null) {
+                swiftOptions.limit(limit);
             }
 
-            List<? extends SwiftObject> objects;
-            try {
-                objects = swift.objects().list(container, swiftOptions);
-            } catch (ResponseException re) {
-                throw translate(re, container, /*key=*/ null);
-            }
+            var objects = listObjects(container, swiftOptions);
 
             if (objects.isEmpty()) {
                 // Swift returns an empty body for both an empty and a missing
@@ -556,10 +758,30 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     continue;
                 }
 
+                String group = groupHere ? commonPrefixOf(name, groupPrefix,
+                        requireNonNull(delimiter)) : null;
+                if (group != null && (group.equals(skipGroup) ||
+                        group.equals(lastGroup))) {
+                    continue;
+                }
+                if (isDirectory && name.equals(skipGroup)) {
+                    // Swift passes over a group the marker names, but not
+                    // one that it lies in
+                    continue;
+                }
+
                 if (maxResults != null && visibleCount == maxResults) {
                     // At least one more visible object exists beyond the page.
                     more = true;
                     break;
+                }
+
+                if (group != null) {
+                    prefixes.add(SdkResponses.commonPrefix(group));
+                    lastGroup = group;
+                    visibleCount++;
+                    lastVisible = group;
+                    continue;
                 }
 
                 if (isDirectory) {
@@ -579,29 +801,39 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             }
             // A short page (fewer than requested) means Swift has no more
             // objects; an unbounded request is served in a single pass.
-            if (maxResults == null || rawCount <= maxResults) {
+            if (limit == null || rawCount < limit) {
                 break;
             }
             // Otherwise the page held only hidden keys or ran short of visible
-            // objects; fetch the next page from the advanced marker.
+            // objects; fetch the next page from the advanced marker.  Nothing
+            // tells how many more hidden keys follow, so the pages after the
+            // first are as long as the longest a client can ask for: at the
+            // length this one asked for, max-keys=1 cost a request to Swift
+            // for every two segments of an upload in progress.
+            limit = Math.max(limit, S3_LIST_LIMIT + 1);
         }
 
         String nextMarker = more ? lastVisible : null;
         return SdkResponses.objectsPage(contents, prefixes, nextMarker);
     }
 
+    /** The common prefix a key falls under, or null when it is listed. */
+    private static @Nullable String commonPrefixOf(String key, String prefix,
+            String delimiter) {
+        if (!key.startsWith(prefix)) {
+            return null;
+        }
+        int index = key.indexOf(delimiter, prefix.length());
+        return index < 0 ? null :
+                key.substring(0, index + delimiter.length());
+    }
+
     @Override
     public HeadBucketResponse headBucket(HeadBucketRequest request) {
-        var swift = objectStorage();
-        // A container HEAD returns X-Container-Object-Count only when the
-        // container exists; getMetadata() preserves x-* headers.
-        for (var key : swift.containers().getMetadata(request.bucket())
-                .keySet()) {
-            if (key.equalsIgnoreCase("X-Container-Object-Count")) {
-                return HeadBucketResponse.builder().build();
-            }
+        if (headContainer(request.bucket()) == null) {
+            throw S3Exceptions.noSuchBucket(request.bucket(), "");
         }
-        throw S3Exceptions.noSuchBucket(request.bucket(), "");
+        return HeadBucketResponse.builder().build();
     }
 
     @Override
@@ -611,35 +843,100 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     "anonymous write access unsupported in Swift");
         }
         String container = request.bucket();
-        var swift = objectStorage();
-        CreateUpdateContainerOptions swiftOptions = null;
+        // Created without its ACL, which is granted only once Swift has
+        // said the container is new.  A PUT to a container that exists
+        // updates it, so one carrying the grant made a private bucket
+        // public-read on the way to answering that the bucket was taken.
+        try (var response = send(HttpMethod.PUT, "/" + container,
+                CreateUpdateContainerOptions.create().getOptions())) {
+            if (!response.isSuccess()) {
+                throw translate(response, container, /*key=*/ null);
+            }
+            // Swift returns 201 Created for a new container and 202 Accepted
+            // when the container already existed.
+            if (response.status() != STATUS_CREATED) {
+                throw S3Exceptions.bucketAlreadyOwnedByYou(container);
+            }
+        }
         if (request.acl() == BucketCannedACL.PUBLIC_READ) {
-            swiftOptions = CreateUpdateContainerOptions.create()
-                    .accessAnybodyRead();
-        }
-        var response = swift.containers().create(container, swiftOptions);
-        if (!response.isSuccess()) {
-            throw translate(response, container, /*key=*/ null);
-        }
-        // Swift returns 201 Created for a new container and 202 Accepted
-        // when the container already existed.
-        if (response.getCode() != STATUS_CREATED) {
-            throw S3Exceptions.bucketAlreadyOwnedByYou(container);
+            setContainerAccess(container, BucketCannedACL.PUBLIC_READ);
         }
         return CreateBucketResponse.builder().build();
     }
 
-    private void purgeMultipartObjects(String container) {
-        var swift = objectStorage();
-        List<? extends SwiftObject> objects;
-        try {
-            objects = swift.objects().list(container,
-                    ObjectListOptions.create().startsWith(MPU_PREFIX));
-        } catch (ResponseException re) {
-            throw translate(re, container, /*key=*/ null);
+    /**
+     * Every object of a container whose name begins with {@code prefix}.
+     * Swift answers a listing a page at a time -- 10,000 names unless the
+     * operator set another limit -- so a single request sees only the first
+     * page: an upload of 10,000 parts lost its last behind its marker, and
+     * a bucket holding more segments than that listed no upload past them.
+     */
+    private List<SwiftObject> listAll(String container, String prefix) {
+        return listAll(container, prefix, name -> true);
+    }
+
+    /**
+     * As {@link #listAll(String, String)}, of the objects whose name
+     * {@code keep} accepts.  The others are passed over a page at a time, so
+     * a listing read for a few of its names holds those and one page.
+     */
+    private List<SwiftObject> listAll(String container, String prefix,
+            Predicate<String> keep) {
+        return allPages(marker -> {
+            var options = ObjectListOptions.create().startsWith(prefix)
+                    .limit(LIST_PAGE_SIZE);
+            if (marker != null) {
+                options.marker(marker);
+            }
+            return listObjects(container, options);
+        }, SwiftObject::getName, keep);
+    }
+
+    /**
+     * Follows a listing by marker to its end.  A page's size says nothing
+     * about whether another follows, the limit being the server's to set,
+     * so the listing ends at an empty page.  Names come back strictly after
+     * the marker; a backend that ignores markers answers the same page
+     * again, which adds nothing and moves no marker, and ends it too.
+     */
+    static <T> List<T> allPages(
+            Function<@Nullable String, List<? extends T>> fetch,
+            Function<T, @Nullable String> nameOf) {
+        return allPages(fetch, nameOf, name -> true);
+    }
+
+    /**
+     * As {@link #allPages(Function, Function)}, keeping only the entries
+     * whose name {@code keep} accepts.
+     */
+    static <T> List<T> allPages(
+            Function<@Nullable String, List<? extends T>> fetch,
+            Function<T, @Nullable String> nameOf, Predicate<String> keep) {
+        var all = new ArrayList<T>();
+        String marker = null;
+        while (true) {
+            String before = marker;
+            for (T entry : fetch.apply(marker)) {
+                String name = nameOf.apply(entry);
+                if (name == null ||
+                        (before != null && KeyOrder.UTF_8.compare(
+                                name, before) <= 0)) {
+                    continue;
+                }
+                if (keep.test(name)) {
+                    all.add(entry);
+                }
+                marker = name;
+            }
+            if (Objects.equals(marker, before)) {
+                return all;
+            }
         }
-        for (var object : objects) {
-            removeBlob(container, object.getName());
+    }
+
+    private void purgeMultipartObjects(String container) {
+        for (var object : listAll(container, MPU_PREFIX)) {
+            removeBlobInternal(container, object.getName());
         }
     }
 
@@ -652,7 +949,6 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      * these is empty from the caller's point of view.
      */
     private boolean containsOnlyOrphanSegments(String container) {
-        var swift = objectStorage();
         String marker = null;
         boolean sawSegment = false;
         while (true) {
@@ -660,12 +956,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             if (marker != null) {
                 options.marker(marker);
             }
-            List<? extends SwiftObject> objects;
-            try {
-                objects = swift.objects().list(container, options);
-            } catch (ResponseException re) {
-                throw translate(re, container, /*key=*/ null);
-            }
+            var objects = listObjects(container, options);
             if (objects.isEmpty()) {
                 return sawSegment;
             }
@@ -676,8 +967,12 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     continue;
                 }
                 if (!name.startsWith(MPU_PREFIX) ||
-                        name.endsWith(MPU_META_SUFFIX)) {
-                    // a client-visible object, or an in-progress upload marker
+                        name.startsWith(MPU_UPLOADS_PREFIX) ||
+                        name.startsWith(MPU_LONG_UPLOADS_PREFIX)) {
+                    // A client-visible object, or the marker of an upload in
+                    // progress.  The ".meta" marker of an upload begun
+                    // before the present layout is no such thing: no
+                    // request can find that upload to complete or abort it.
                     return false;
                 }
                 sawSegment = true;
@@ -728,14 +1023,11 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
-        var response = deleteContainerResponse(container);
-        int code = response.getCode();
-        if (response.isSuccess() || code == STATUS_NOT_FOUND) {
-            return;
-        }
-        if (code != STATUS_CONFLICT) {
-            throw translate(response, container, /*key=*/ null);
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
+        if (deleteIfEmpty(container)) {
+            return SdkResponses.deletedBucket();
         }
         // Swift reports the container non-empty.  Overwriting or re-completing
         // a multipart object can orphan the previous upload's segments under
@@ -749,40 +1041,33 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             throw S3Exceptions.bucketNotEmpty(container);
         }
         purgeMultipartObjects(container);
-        response = deleteContainerResponse(container);
-        code = response.getCode();
-        if (response.isSuccess() || code == STATUS_NOT_FOUND) {
-            return;
-        }
-        if (code == STATUS_CONFLICT) {
+        if (!deleteIfEmpty(container)) {
             throw S3Exceptions.bucketNotEmpty(container);
         }
-        throw translate(response, container, /*key=*/ null);
+        return SdkResponses.deletedBucket();
     }
 
     /**
-     * Delete a container, tolerating openstack4j's handling of error statuses.
-     * For non-2xx delete responses openstack4j closes the HTTP response and
-     * then reads its body, throwing a "closed" ClientResponseException instead
-     * of returning an ActionResponse -- most commonly when deleting a
-     * container that is already gone (404 Not Found).  Probe existence in that
-     * case so callers can treat a now-missing container as already deleted.
+     * Deletes a container, one already gone included, or answers false when
+     * it is not empty.
      */
-    private ActionResponse deleteContainerResponse(String container) {
-        try {
-            return objectStorage().containers().delete(container);
-        } catch (ResponseException re) {
-            if (!containerExists(container)) {
-                return ActionResponse.actionFailed("", STATUS_NOT_FOUND);
+    private boolean deleteIfEmpty(String container) {
+        try (var response = send(HttpMethod.DELETE, "/" + container)) {
+            if (response.isSuccess() ||
+                    response.status() == STATUS_NOT_FOUND) {
+                return true;
+            } else if (response.status() == STATUS_CONFLICT) {
+                return false;
             }
-            throw translate(re, container, /*key=*/ null);
+            throw translate(response, container, /*key=*/ null);
         }
     }
 
     @Override
     public ResponseInputStream<GetObjectResponse> getBlob(
             GetObjectRequest request) {
-        Blob blob = getBlobCarrier(request.bucket(), request.key(), request);
+        Blob blob = isReserved(request.key()) ? null :
+                getBlobCarrier(request.bucket(), request.key(), request);
         if (blob == null) {
             throw S3Exceptions.noSuchKey(request.bucket(), request.key(),
                     "no such object");
@@ -807,53 +1092,85 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             // literal lookup that finds nothing.
             return null;
         }
-        var swift = objectStorage();
-        var downloadOptions = DownloadOptions.create();
+        var headers = new HashMap<String, String>();
         // Disable okhttp's transparent gzip so a stored Content-Encoding header
         // survives instead of being stripped (and the body gunzipped).
-        downloadOptions.header(HttpHeaders.ACCEPT_ENCODING, "identity");
+        headers.put(HttpHeaders.ACCEPT_ENCODING, "identity");
         boolean ranged = options.range() != null;
+        // A suffix range of no bytes, bytes=-0, cannot be satisfied, and S3
+        // says so; Swift ignores it and serves the whole object.  Any other
+        // suffix of an empty object Swift answers with the whole of it, a
+        // 200 with no Content-Range, as S3 does.
+        boolean suffixRange = ranged &&
+                requireNonNull(options.range()).startsWith("bytes=-");
+        if (suffixRange && CharMatcher.is('0').matchesAllOf(
+                requireNonNull(options.range()).substring(
+                        "bytes=-".length()))) {
+            throw S3Exceptions.fromStatusCode(STATUS_RANGE_NOT_SATISFIABLE);
+        }
         if (ranged) {
-            downloadOptions.header(HttpHeaders.RANGE, options.range());
+            headers.put(HttpHeaders.RANGE, options.range());
         }
-        if (options.ifMatch() != null) {
-            downloadOptions.header(HttpHeaders.IF_MATCH, options.ifMatch());
-        }
-        if (options.ifNoneMatch() != null) {
-            downloadOptions.header(HttpHeaders.IF_NONE_MATCH,
-                    options.ifNoneMatch());
+        // Swift judges an ETag condition against its own ETag, which for
+        // an object assembled from parts is the hash of its manifest and
+        // not the composite one this store reports for it.  A client
+        // sending back the ETag it was given would be refused by If-Match
+        // and served anew by If-None-Match, so for such an object the
+        // conditions are judged here, against the ETag it knows.  Swift
+        // judges a copy of such an object by the ETag of its source, so
+        // the same goes for one.
+        boolean eTagConditions = options.ifMatch() != null ||
+                options.ifNoneMatch() != null;
+        String multipartETag = eTagConditions ?
+                reportedMultipartETag(container, key) : null;
+        if (multipartETag != null) {
+            String eTag = maybeQuoteETag(multipartETag);
+            String ifMatch = options.ifMatch();
+            if (ifMatch != null && !ifMatch.equals("*") &&
+                    !maybeQuoteETag(ifMatch).equals(eTag)) {
+                throw S3Exceptions.fromStatusCode(
+                        STATUS_PRECONDITION_FAILED);
+            }
+            String ifNoneMatch = options.ifNoneMatch();
+            if (ifNoneMatch != null && (ifNoneMatch.equals("*") ||
+                    maybeQuoteETag(ifNoneMatch).equals(eTag))) {
+                throw S3Exceptions.fromStatusCode(304, eTag, Map.of(),
+                        /*cause=*/ null);
+            }
+        } else {
+            if (options.ifMatch() != null) {
+                headers.put(HttpHeaders.IF_MATCH,
+                        options.ifMatch());
+            }
+            if (options.ifNoneMatch() != null) {
+                headers.put(HttpHeaders.IF_NONE_MATCH,
+                        options.ifNoneMatch());
+            }
         }
         if (options.ifModifiedSince() != null) {
-            downloadOptions.header(HttpHeaders.IF_MODIFIED_SINCE,
+            headers.put(HttpHeaders.IF_MODIFIED_SINCE,
                     toHttpDate(options.ifModifiedSince()));
         }
-        if (options.ifUnmodifiedSince() != null) {
-            downloadOptions.header(HttpHeaders.IF_UNMODIFIED_SINCE,
+        // Only when If-Match is absent.  S3 answers a request carrying
+        // both with 200 when the If-Match holds and the If-Unmodified-Since
+        // does not; Swift, sent both, requires both.
+        if (options.ifUnmodifiedSince() != null &&
+                options.ifMatch() == null) {
+            headers.put(HttpHeaders.IF_UNMODIFIED_SINCE,
                     toHttpDate(options.ifUnmodifiedSince()));
         }
 
-        DLPayload payload;
-        try {
-            payload = swift.objects().download(container, encodeName(key),
-                    downloadOptions);
-        } catch (ResponseException re) {
-            if (re.getStatus() == STATUS_NOT_FOUND &&
-                    !containerExists(container)) {
-                throw S3Exceptions.noSuchBucket(container, "");
-            }
-            throw translate(re, container, key);
-        }
-        var response = payload.getHttpResponse();
-        int status = response.getStatus();
+        var response = send(HttpMethod.GET, objectPath(container, key),
+                headers);
+        int status = response.status();
         if (status >= 300) {
             // A non-2xx response's body is never handed to the caller, so
-            // capture the header we need and close the okhttp response to
+            // capture what we need and close the okhttp response to
             // release its connection rather than leaking it.
             String etag = response.header(SwiftHeaders.ETAG);
-            try {
-                response.close();
-            } catch (IOException ioe) {
-                // The connection is being abandoned; ignore close failures.
+            RuntimeException fault;
+            try (response) {
+                fault = response.fault();
             }
             if (status == STATUS_NOT_FOUND) {
                 // The object is gone; distinguish a gone container so the GET
@@ -862,6 +1179,9 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     throw S3Exceptions.noSuchBucket(container, "");
                 }
                 return null;
+            } else if (status != 304 && status != STATUS_PRECONDITION_FAILED &&
+                    status != STATUS_RANGE_NOT_SATISFIABLE) {
+                throw translateStatus(status, container, key, fault);
             }
             // Carry the ETag on the exception's response so S3ProxyHandler can
             // echo it: a 304 Not Modified from a conditional GET must return the
@@ -876,13 +1196,13 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
 
         var objectMetadata = ObjectMetadata.from(response.headers());
 
-        long contentLength = resolveContentLength(swift, container, key,
+        long contentLength = resolveContentLength(container, key,
                 response.header(HttpHeaders.CONTENT_LENGTH),
                 ranged ? response.header(HttpHeaders.CONTENT_RANGE) : null);
         var builder = Blob.builder(key)
-                .payload(payload.getInputStream())
+                .payload(response.body())
                 .contentLength(contentLength)
-                .contentType(response.getContentType())
+                .contentType(response.header(HttpHeaders.CONTENT_TYPE))
                 .contentDisposition(
                         response.header(HttpHeaders.CONTENT_DISPOSITION))
                 .contentEncoding(response.header(HttpHeaders.CONTENT_ENCODING))
@@ -902,9 +1222,44 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         return builder.build();
     }
 
+    /**
+     * The ETag this store reports for an object assembled from parts, or
+     * for a copy of one, or null for any other object and for one that is
+     * not there.
+     */
+    private @Nullable String reportedMultipartETag(String container,
+            String key) {
+        var headers = headObject(container, key);
+        if (headers == null) {
+            return null;
+        }
+        var metadata = ObjectMetadata.from(headers);
+        if (metadata.recordedETag() == null || metadata.assembled()) {
+            return metadata.recordedETag();
+        }
+        // a HEAD leaves out the ETag Swift gave the copy
+        Blob copy = headBlob(container, key);
+        return copy == null ? null : copy.getMetadata().eTag();
+    }
+
+    /**
+     * Swift takes If-None-Match: * on an object PUT and no other condition,
+     * nor any on a copy or on the manifest a completion writes.
+     */
+    @Override
+    public void checkWriteConditions(ConditionalWrite write,
+            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
+        if (write == ConditionalWrite.PUT && ifMatch == null &&
+                (ifNoneMatch == null || ifNoneMatch.equals("*"))) {
+            return;
+        }
+        BlobStore.super.checkWriteConditions(write, ifMatch, ifNoneMatch);
+    }
+
     @Override
     public PutObjectResponse putBlob(PutObjectRequest request,
             InputStream payload) {
+        checkNotReserved(request.key());
         var builder = Blob.builder(request.key())
                 .payload(payload)
                 .cacheControl(request.cacheControl())
@@ -930,7 +1285,6 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
 
     private PutObjectResponse putBlobInternal(String container, Blob blob,
             @Nullable String ifNoneMatch) {
-        var swift = objectStorage();
         var metadata = blob.getMetadata();
         var contentMetadata = metadata.contentMetadata();
         var swiftOptions = ObjectPutOptions.create();
@@ -960,8 +1314,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         }
         // Swift supports conditional PUT only via If-None-Match: *, replying
         // 412 Precondition Failed when the object already exists.
-        boolean ifNoneMatchStar = "*".equals(ifNoneMatch);
-        if (ifNoneMatchStar) {
+        if ("*".equals(ifNoneMatch)) {
             swiftOptions.getOptions().put(HttpHeaders.IF_NONE_MATCH, "*");
         }
         // Forward the client's Content-MD5 as the Swift ETag so the backend
@@ -972,38 +1325,27 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     contentMD5.toString());
         }
         var userMetadata = metadata.userMetadata();
-        if (userMetadata != null && !userMetadata.isEmpty()) {
+        if (!userMetadata.isEmpty()) {
             swiftOptions.metadata(encodeMetadata(userMetadata));
         }
+        // Refused, Swift says why: 404 for a container that is not there,
+        // 412 for an object If-None-Match forbids and 422 for a body that
+        // does not hash to the ETag.
         String etag;
-        try (var is = blob.getPayload()) {
-            etag = swift.objects().put(container,
-                    encodeName(metadata.name()), Payloads.create(is),
-                    swiftOptions);
-        } catch (ResponseException re) {
-            throw translate(re, container, metadata.name());
+        try (var is = requireNonNull(blob.getPayload());
+                var response = send(HttpMethod.PUT,
+                        objectPath(container, metadata.name()),
+                        swiftOptions.getOptions(), Map.of(), is)) {
+            if (!response.isSuccess()) {
+                throw translate(response, container, /*key=*/ null);
+            }
+            etag = response.header(SwiftHeaders.ETAG);
         } catch (IOException ioe) {
             throw new RuntimeException(ioe);
         }
         if (etag == null) {
-            // openstack4j's put() ignores the response status, so a failed PUT
-            // silently returns a null ETag instead of throwing.  Disambiguate:
-            // a missing container is NoSuchBucket, an If-None-Match rejection
-            // against an existing object (Swift replies 412) is
-            // PreconditionFailed, and a rejected Content-MD5 (Swift replies
-            // 422) is BadDigest.
-            if (!containerExists(container)) {
-                throw S3Exceptions.noSuchBucket(container, "");
-            }
-            if (ifNoneMatchStar &&
-                    blobMetadata(container, metadata.name()) != null) {
-                throw S3Exceptions.fromStatusCode(STATUS_PRECONDITION_FAILED);
-            }
-            if (contentMD5 != null) {
-                throw S3Exceptions.fromStatusCode(STATUS_BAD_REQUEST);
-            }
-            throw new RuntimeException(
-                    "could not write object " + metadata.name());
+            throw new RuntimeException("Swift named no ETag for object " +
+                    metadata.name());
         }
         return SdkResponses.putResponse(etag);
     }
@@ -1021,9 +1363,9 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                 ifModifiedSince == null && ifUnmodifiedSince == null) {
             return;
         }
-        HeadObjectResponse metadata = blobMetadata(container, name);
+        HeadObjectResponse metadata = blobMetadataIfPresent(container, name);
         if (metadata == null) {
-            throw S3Exceptions.noSuchKey(container, name, "while copying");
+            throw absentFromCopy(request);
         }
         String eTag = metadata.eTag();
         if (eTag != null) {
@@ -1042,11 +1384,28 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                     lastModified.compareTo(ifModifiedSince) <= 0) {
                 throw preconditionFailed();
             }
-            if (ifUnmodifiedSince != null &&
+            // only when the if-match is absent, as on a read
+            if (ifUnmodifiedSince != null && ifMatch == null &&
                     lastModified.compareTo(ifUnmodifiedSince) > 0) {
                 throw preconditionFailed();
             }
         }
+    }
+
+    /**
+     * What a copy that Swift answered 404 did not find.  Swift says no more
+     * than that, and it may be either container as well as the source.  S3
+     * names the destination first.
+     */
+    private S3Exception absentFromCopy(CopyObjectRequest request) {
+        for (String container : List.of(request.destinationBucket(),
+                request.sourceBucket())) {
+            if (!containerExists(container)) {
+                return S3Exceptions.noSuchBucket(container, "while copying");
+            }
+        }
+        return S3Exceptions.noSuchKey(request.sourceBucket(),
+                request.sourceKey(), "while copying");
     }
 
     private static S3Exception preconditionFailed() {
@@ -1069,6 +1428,11 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         String fromName = request.sourceKey();
         String toContainer = request.destinationBucket();
         String toName = request.destinationKey();
+        checkNotReserved(toName);
+        if (isReserved(fromName)) {
+            throw S3Exceptions.noSuchKey(fromContainer, fromName,
+                    "while copying");
+        }
         enforceCopySourcePreconditions(fromContainer, fromName, request);
         if (request.metadataDirective() == MetadataDirective.REPLACE) {
             // S3 CopyObject with metadata directive REPLACE.  Swift's COPY
@@ -1085,27 +1449,31 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             }
             var builder = blob.toBuilder().name(toName);
             builder.contentType(request.contentType())
+                    .cacheControl(request.cacheControl())
                     .contentDisposition(request.contentDisposition())
-                    .contentEncoding(request.contentEncoding());
-            builder.userMetadata(request.metadata());
+                    .contentEncoding(request.contentEncoding())
+                    .expires(request.expires());
+            builder.userMetadata(FlexChecksum.withChecksumsOf(
+                    blob.getMetadata().userMetadata(), request.metadata()));
             return SdkResponses.copyResponse(putBlobInternal(toContainer,
                     builder.build(), /*ifNoneMatch=*/ null).eTag());
         }
-        var swift = objectStorage();
         String etag;
-        try {
-            etag = swift.objects().copy(
-                    ObjectLocation.create(fromContainer,
-                            encodeName(fromName)),
-                    ObjectLocation.create(toContainer, encodeName(toName)));
-        } catch (ResponseException re) {
-            throw translate(re, fromContainer, fromName);
+        try (var response = send(HttpMethod.PUT,
+                objectPath(toContainer, toName), Map.of(
+                        SwiftHeaders.X_COPY_FROM,
+                        objectPath(fromContainer, fromName),
+                        HttpHeaders.CONTENT_LENGTH, "0"))) {
+            if (response.status() == STATUS_NOT_FOUND) {
+                throw absentFromCopy(request);
+            } else if (!response.isSuccess()) {
+                throw translate(response, fromContainer, fromName);
+            }
+            etag = response.header(SwiftHeaders.ETAG);
         }
         if (etag == null) {
-            // openstack4j's copy() ignores the HTTP status and only returns the
-            // ETag header, which Swift omits when the source does not exist.
-            throw S3Exceptions.noSuchKey(fromContainer, fromName,
-                    "while copying");
+            throw new RuntimeException("Swift named no ETag for object " +
+                    toName);
         }
         return SdkResponses.copyResponse(etag);
     }
@@ -1124,25 +1492,37 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             throw new UnsupportedOperationException(
                     "conditional delete not supported");
         }
-        String container = request.bucket();
-        String key = request.key();
-        var swift = objectStorage();
-        String encoded = encodeName(key);
-        var options = ObjectDeleteOptions.create();
-        if (isStaticLargeObject(swift, container, encoded)) {
-            // Delete the SLO manifest together with its segments.  Swift
-            // returns 400 for this parameter on a regular object, so detect
-            // the SLO first and send it only then -- as Swift's own s3api
-            // does for DeleteObject.
-            options.queryParam("multipart-manifest", "delete");
-        }
-        var response = swift.objects().delete(
-                ObjectLocation.create(container, encoded), options);
-        if (!response.isSuccess() &&
-                response.getCode() != STATUS_NOT_FOUND) {
-            throw translate(response, container, key);
-        }
+        checkNotReserved(request.key());
+        removeBlobInternal(request.bucket(), request.key());
         return DeleteObjectResponse.builder().build();
+    }
+
+    /**
+     * Deletes without the reserved-name check, for the multipart bookkeeping
+     * this store both writes and cleans up.
+     */
+    private void removeBlobInternal(String container, String key) {
+        // Delete the SLO manifest together with its segments.  Swift returns
+        // 400 for this parameter on a regular object, so detect the SLO
+        // first and send it only then -- as Swift's own s3api does for
+        // DeleteObject.
+        Map<String, String> query = isStaticLargeObject(container, key) ?
+                Map.of("multipart-manifest", "delete") : Map.of();
+        int status;
+        try (var response = send(HttpMethod.DELETE,
+                objectPath(container, key), Map.of(), query,
+                /*body=*/ null)) {
+            status = response.status();
+            if (!response.isSuccess() && status != STATUS_NOT_FOUND) {
+                throw translate(response, container, key);
+            }
+        }
+        // Deleting an object that is not there succeeds, as on S3 -- but
+        // not when the container is not there either, which Swift answers
+        // with the same 404 and S3 answers NoSuchBucket for.
+        if (status == STATUS_NOT_FOUND && !containerExists(container)) {
+            throw S3Exceptions.noSuchBucket(container, "");
+        }
     }
 
     /**
@@ -1153,25 +1533,41 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      * be sent only for an SLO.  s3proxy's own multipart internals are never
      * SLOs and skip the HEAD.
      */
-    private boolean isStaticLargeObject(ObjectStorageService swift,
-            String container, String encodedKey) {
-        if (encodedKey.startsWith(MPU_PREFIX)) {
+    private boolean isStaticLargeObject(String container, String key) {
+        if (key.startsWith(MPU_PREFIX)) {
             return false;
         }
-        Map<String, String> metadata;
-        try {
-            metadata = swift.objects().getMetadata(container, encodedKey);
-        } catch (ResponseException re) {
+        var headers = headObject(container, key);
+        return headers != null && isStaticLargeObject(headers);
+    }
+
+    /** Whether an object with these headers is a static large object. */
+    private static boolean isStaticLargeObject(Map<String, String> headers) {
+        return headers.entrySet().stream().anyMatch(entry ->
+                entry.getKey().equalsIgnoreCase("X-Static-Large-Object") &&
+                (entry.getValue().equalsIgnoreCase("true") ||
+                        entry.getValue().equals("1")));
+    }
+
+    /**
+     * Whether the object is there, asked with a HEAD: existence needs none
+     * of the headers {@link #headBlob} goes to a GET for, and is asked once
+     * per part of an upload.
+     */
+    @Override
+    public boolean blobExists(String container, String key) {
+        return !isReserved(key) && blobExistsInternal(container, key);
+    }
+
+    /**
+     * Asks without the reserved-name check, for the marker that says an
+     * upload is still open.
+     */
+    private boolean blobExistsInternal(String container, String key) {
+        if (hasPathTraversal(key)) {
             return false;
         }
-        for (var entry : metadata.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase("X-Static-Large-Object")) {
-                var value = entry.getValue();
-                return value != null && (value.equalsIgnoreCase("true") ||
-                        value.equals("1"));
-            }
-        }
-        return false;
+        return headObject(container, key) != null;
     }
 
     @Override
@@ -1182,32 +1578,81 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         }
         String container = request.bucket();
         String key = request.key();
-        var swift = objectStorage();
-        SwiftObject object;
+        Blob blob;
         try {
-            object = swift.objects().get(container, encodeName(key));
-        } catch (ResponseException re) {
-            if (re.getStatus() == STATUS_NOT_FOUND) {
-                throw S3Exceptions.noSuchKey(container, key,
-                        "no such object", re);
-            }
-            throw translate(re, container, key);
+            blob = isReserved(key) ? null : headBlob(container, key);
+        } catch (NoSuchBucketException nsbe) {
+            throw S3Exceptions.noSuchKey(container, key, "no such object",
+                    nsbe);
         }
-        if (object == null) {
+        if (blob == null) {
             throw S3Exceptions.noSuchKey(container, key, "no such object");
         }
-        var headers = object.getMetadata();
-        var objectMetadata = ObjectMetadata.from(
-                headers == null ? Map.of() : headers);
-        return HeadObjectResponse.builder()
-                .metadata(objectMetadata.userMetadata())
-                .eTag(objectMetadata.eTagOr(object.getETag()))
-                .lastModified(object.getLastModified() == null ? null :
-                        object.getLastModified().toInstant())
+        var metadata = blob.getMetadata();
+        var content = metadata.contentMetadata();
+        @SuppressWarnings("deprecation")
+        HeadObjectResponse head = HeadObjectResponse.builder()
+                .metadata(metadata.userMetadata())
+                .eTag(metadata.eTag())
+                .lastModified(metadata.lastModified())
                 .storageClass(StorageClass.STANDARD.toString())
-                .contentLength(object.getSizeInBytes())
-                .contentType(object.getMimeType())
+                .contentLength(totalLength(blob))
+                .contentType(content.contentType())
+                .contentDisposition(content.contentDisposition())
+                .contentEncoding(content.contentEncoding())
+                .cacheControl(content.cacheControl())
+                .expires(content.expires())
                 .build();
+        return head;
+    }
+
+    /**
+     * An object's headers, read with a GET of its first byte.  The client
+     * library's own HEAD keeps only the headers whose names hold "x-", so
+     * it reports no Content-Disposition, Content-Encoding, Cache-Control or
+     * Expires, and offers no other way to send one; a GET returns them all,
+     * and the range keeps it from costing the object.  An empty object has
+     * no first byte, which Swift answers 416, and is read whole instead.
+     */
+    private @Nullable Blob headBlob(String container, String key) {
+        var request = GetObjectRequest.builder().bucket(container).key(key);
+        Blob blob;
+        try {
+            blob = getBlobCarrier(container, key,
+                    request.range("bytes=0-0").build());
+        } catch (S3Exception se) {
+            if (se.statusCode() != STATUS_RANGE_NOT_SATISFIABLE) {
+                throw se;
+            }
+            blob = getBlobCarrier(container, key,
+                    request.range(null).build());
+        }
+        if (blob != null && blob.getPayload() != null) {
+            try (var is = blob.getPayload()) {
+                // the byte asked for, so the connection can be kept; never
+                // more, should a server send the object regardless
+                is.read();
+            } catch (IOException ioe) {
+                // only the headers were wanted
+            }
+        }
+        return blob;
+    }
+
+    /** The size of the object a ranged read came from. */
+    private static long totalLength(Blob blob) {
+        String contentRange = blob.getContentRange();
+        if (contentRange != null) {
+            int slash = contentRange.lastIndexOf('/');
+            try {
+                return Long.parseLong(contentRange.substring(slash + 1)
+                        .trim());
+            } catch (NumberFormatException nfe) {
+                // "*", or nothing after the slash: fall through
+            }
+        }
+        Long length = blob.getMetadata().contentMetadata().contentLength();
+        return length == null ? 0L : length;
     }
 
     /**
@@ -1215,12 +1660,17 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      * and the composite ETag s3proxy hides among them for multipart objects.
      * Swift returns raw response headers, so anything else -- X-Timestamp and
      * friends -- must not leak out as x-amz-meta-.
+     *
+     * <p>Swift copies an assembled object as one ordinary object, and its
+     * metadata with it, so a copy carries its source's composite ETag.  Its
+     * own is the MD5 of its content, as on S3 and as the copy answered, so
+     * the recorded one counts only while the object is {@code assembled}.
      */
     private record ObjectMetadata(Map<String, String> userMetadata,
-            @Nullable String mpuETag) {
+            @Nullable String recordedETag, boolean assembled) {
         static ObjectMetadata from(Map<String, String> headers) {
             var userMetadata = ImmutableMap.<String, String>builder();
-            String mpuETag = null;
+            String recordedETag = null;
             for (var entry : headers.entrySet()) {
                 String name = entry.getKey();
                 if (!name.regionMatches(true, 0,
@@ -1235,44 +1685,50 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                         SwiftHeaders.OBJECT_METADATA_PREFIX.length())
                         .toLowerCase(Locale.ROOT));
                 if (key.equals(MPU_ETAG_METADATA)) {
-                    mpuETag = entry.getValue();
+                    recordedETag = entry.getValue();
                 } else {
                     userMetadata.put(key, entry.getValue());
                 }
             }
-            return new ObjectMetadata(userMetadata.build(), mpuETag);
+            return new ObjectMetadata(userMetadata.build(), recordedETag,
+                    isStaticLargeObject(headers));
         }
 
         /** The recorded composite ETag, or Swift's own when there is none. */
         @Nullable String eTagOr(@Nullable String swiftETag) {
-            return mpuETag != null ? mpuETag : swiftETag;
+            return assembled && recordedETag != null ? recordedETag :
+                    swiftETag;
         }
     }
 
     @Override
     public BucketCannedACL getContainerAccess(String container) {
-        var swift = objectStorage();
-        var metadata = swift.containers().getMetadata(container);
-        // getMetadata returns an empty map for a missing container; the object
-        // count is present only when it exists.  Signal a gone container so the
-        // anonymous-access check reports NoSuchBucket instead of 403.
-        boolean exists = false;
-        var access = BucketCannedACL.PRIVATE;
-        for (var entry : metadata.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase("X-Container-Object-Count")) {
-                exists = true;
-            } else if (entry.getKey().equalsIgnoreCase(
-                    SwiftHeaders.CONTAINER_READ)) {
-                var read = entry.getValue();
-                if (read != null && read.contains(".r:*")) {
-                    access = BucketCannedACL.PUBLIC_READ;
-                }
-            }
-        }
-        if (!exists) {
+        var headers = headContainer(container);
+        // Signal a gone container so the anonymous-access check reports
+        // NoSuchBucket instead of 403.
+        if (headers == null) {
             throw S3Exceptions.noSuchBucket(container, "");
         }
-        return access;
+        return isPublicRead(headers.get(SwiftHeaders.CONTAINER_READ)) ?
+                BucketCannedACL.PUBLIC_READ : BucketCannedACL.PRIVATE;
+    }
+
+    /**
+     * Whether a container read ACL is S3's public-read: anyone may read the
+     * objects and anyone may list them.  Swift grants the two apart, .r:* for
+     * an object and .rlistings beside it for the listing, and .r:* alone
+     * shares objects by name without telling anyone the names.  S3Proxy
+     * lists a public-read bucket with its own token, so Swift never applies
+     * the ACL to the anonymous client; only both together may be reported,
+     * which is also what setContainerAccess writes.  Elements are compared
+     * whole: the referrer .r:*.example.com is not everyone.
+     */
+    static boolean isPublicRead(@Nullable String readAcl) {
+        if (readAcl == null) {
+            return false;
+        }
+        var grants = Splitter.on(',').trimResults().splitToList(readAcl);
+        return grants.contains(".r:*") && grants.contains(".rlistings");
     }
 
     @Override
@@ -1290,10 +1746,18 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             // Clearing X-Container-Read removes anonymous read access.
             options.accessRead("");
         }
-        var response = objectStorage().containers().update(container, options);
-        if (!response.isSuccess()) {
-            throw translate(response, container, /*key=*/ null);
+        try (var response = send(HttpMethod.POST, "/" + container,
+                options.getOptions())) {
+            if (!response.isSuccess()) {
+                throw translate(response, container, /*key=*/ null);
+            }
         }
+    }
+
+    /** Swift grants read to a container, not to an object. */
+    @Override
+    public boolean supportsBlobAccessControls() {
+        return false;
     }
 
     @Override
@@ -1308,16 +1772,20 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                 "blob-level access unsupported in Swift");
     }
 
-    // Multipart upload maps to Swift Static Large Objects: each part is stored
-    // as a segment object under MPU_PREFIX in the same container, and
-    // completion writes an SLO manifest at the target key referencing them.  A
-    // metadata marker object holds the target content metadata between initiate
-    // and complete, since S3ProxyHandler reconstructs the upload from only the
+    // Multipart upload maps to Swift Static Large Objects: each upload of a
+    // part is stored as a segment object under MPU_PREFIX in the same
+    // container, and completion writes an SLO manifest at the target key
+    // referencing one segment for each of its parts.  A metadata marker
+    // object holds the target content metadata between initiate and
+    // complete, since S3ProxyHandler reconstructs the upload from only the
     // upload id.  All of this is hidden from list().
     @Override
     public MultipartUpload initiateMultipartUpload(
             CreateMultipartUploadRequest request) {
-        String uploadId = UUID.randomUUID().toString();
+        // Completing this upload writes an object under the requested key,
+        // which is the same write putBlob refuses.
+        checkNotReserved(request.key());
+        String uploadId = UploadNames.newUploadId(request.key());
 
         var userMetadata = new HashMap<String, String>(request.metadata());
         // Record the target key so listMultipartUploads can recover it,
@@ -1326,7 +1794,7 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         userMetadata.put(MPU_KEY_METADATA,
                 encodeMetadataValue(request.key()));
 
-        var markerBuilder = Blob.builder(mpuMetaKey(uploadId))
+        var markerBuilder = Blob.builder(mpuMetaKey(request.key(), uploadId))
                 .payload(new ByteArrayInputStream(new byte[0]))
                 .contentLength(0)
                 .userMetadata(userMetadata);
@@ -1348,8 +1816,23 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
     @Override
     public UploadPartResponse uploadMultipartPart(MultipartUpload mpu,
             UploadPartRequest request, InputStream is) {
+        // The marker is there for as long as the upload is open.  Without
+        // it this would write a segment for an upload never created or
+        // already finished, where no completion will find it.  Nor is an
+        // upload begun for another key open to this request.
+        if (!isOpenUpload(mpu)) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
+        // The marker was looked for before the body is read, and the client
+        // decides when the body ends: the upload may be complete by the time
+        // the segment is written.  A finished object is its segments, which
+        // its manifest names with the ETag and size they had, and Swift
+        // refuses to serve it once one of them differs.  So no segment is
+        // ever written over: each upload of a part writes one of its own,
+        // and one that arrives late is a segment no manifest names rather
+        // than other content under a name one does.
         var segment = Blob.builder(
-                mpuSegmentKey(mpu.id(), request.partNumber()))
+                newSegmentKey(mpu.id(), request.partNumber()))
                 .payload(is)
                 .contentLength(request.contentLength())
                 .contentMD5(SdkRequests.contentMD5(request))
@@ -1359,71 +1842,177 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         return SdkResponses.uploadedPart(eTag);
     }
 
+    /**
+     * The parts of an upload still open.  A finished upload keeps its
+     * segments, which its object's manifest names, but they are parts no
+     * longer: listing them had the frontend take a retried completion for a
+     * first one and rewrite the manifest, by then without the metadata the
+     * marker had carried.  So an upload whose marker is gone lists none,
+     * which is how the frontend knows to look for the finished object.
+     */
     @Override
     public List<Part> listMultipartUpload(MultipartUpload mpu) {
-        var swift = objectStorage();
-        String prefix = mpuSegmentPrefix(mpu.id());
-        String metaKey = mpuMetaKey(mpu.id());
-        List<? extends SwiftObject> objects;
-        try {
-            objects = swift.objects().list(mpu.containerName(),
-                    ObjectListOptions.create().startsWith(prefix));
-        } catch (ResponseException re) {
-            throw translate(re, mpu.containerName(), /*key=*/ null);
+        // As in S3, a part uploaded again replaces the one before it.  The
+        // segments come by part number and oldest first, so the last of
+        // each number stays.
+        var parts = new LinkedHashMap<Integer, Part>();
+        for (var segment : listSegments(mpu, /*requireMarker=*/ true)) {
+            parts.put(segment.part().partNumber(), segment.part());
         }
-        var parts = new ArrayList<Part>();
-        for (var object : objects) {
+        return new ArrayList<>(parts.values());
+    }
+
+    /**
+     * A segment of an upload: the name of its object, and the part it holds.
+     */
+    private record Segment(String name, Part part) {
+        /**
+         * By part number, and then oldest first.  That is by the time Swift
+         * gives a segment, which is what decided between two uploads of a
+         * part while they shared a name, and for segments of one time by
+         * name, in which {@code newSegmentKey} puts this proxy's time
+         * first.
+         */
+        static final Comparator<Segment> ORDER =
+                Comparator.<Segment>comparingInt(
+                        segment -> segment.part().partNumber())
+                .thenComparing(segment -> segment.part().lastModified(),
+                        Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(Segment::name);
+    }
+
+    /**
+     * Every segment of an upload, by part number and then oldest first.  A
+     * part uploaded more than once has a segment for each time.
+     */
+    private List<Segment> listSegments(MultipartUpload mpu,
+            boolean requireMarker) {
+        // An upload ID names the key it was issued for, so one sent with
+        // another key is no upload at all, as on S3.
+        if (!UploadNames.namesKey(mpu.id(), mpu.blobName())) {
+            throw S3Exceptions.noSuchUpload(mpu.id());
+        }
+        if (requireMarker && !isOpenUpload(mpu)) {
+            return List.of();
+        }
+        String prefix = mpuSegmentPrefix(mpu.id());
+        var segments = new ArrayList<Segment>();
+        for (var object : listAll(mpu.containerName(), prefix)) {
             String name = object.getName();
-            if (name == null || name.equals(metaKey)) {
+            if (name == null) {
                 continue;
             }
             int partNumber;
             try {
-                partNumber = Integer.parseInt(name.substring(prefix.length()));
+                partNumber = segmentPartNumber(
+                        name.substring(prefix.length()));
             } catch (NumberFormatException nfe) {
                 continue;
             }
-            parts.add(SdkResponses.part(partNumber,
+            segments.add(new Segment(name, SdkResponses.part(partNumber,
                     object.getSizeInBytes(), object.getETag(),
-                    toInstant(object.getLastModified())));
+                    toInstant(object.getLastModified()))));
         }
-        parts.sort(Comparator.comparingInt(Part::partNumber));
-        return parts;
+        segments.sort(Segment.ORDER);
+        return List.copyOf(segments);
+    }
+
+    /**
+     * The segment of {@code candidates}, which are those of one part number
+     * and oldest first, that a completion naming the part by {@code eTag}
+     * means.  That is one with that ETag rather than the newest, which may
+     * have arrived since the caller looked, and the oldest such, so that
+     * nothing arriving later changes the choice.  A caller that states no
+     * ETag, or one no segment has, means the newest.
+     */
+    private static Segment chooseSegment(List<Segment> candidates,
+            @Nullable String eTag) {
+        for (var candidate : candidates) {
+            if (eTag != null && eTag.equals(candidate.part().eTag())) {
+                return candidate;
+            }
+        }
+        return candidates.get(candidates.size() - 1);
+    }
+
+    /**
+     * Whether the upload is open, which is while its marker exists, and was
+     * begun for the key the request names.  S3 answers NoSuchUpload to an
+     * upload ID paired with another key; taken on the ID alone, a request
+     * naming one key would add parts to, finish or abort the upload of
+     * another.  A marker without its key predates the key being recorded
+     * and answers to any.
+     */
+    private boolean isOpenUpload(MultipartUpload mpu) {
+        if (!UploadNames.namesKey(mpu.id(), mpu.blobName())) {
+            return false;
+        }
+        // Read past the reserved-name check, which the marker's name is
+        // subject to as a client's key.
+        Blob marker;
+        try {
+            marker = headBlob(mpu.containerName(),
+                    mpuMetaKey(mpu.blobName(), mpu.id()));
+        } catch (NoSuchBucketException nsbe) {
+            return false;
+        }
+        if (marker == null) {
+            return false;
+        }
+        String encoded = marker.getMetadata().userMetadata()
+                .get(MPU_KEY_METADATA);
+        return encoded == null ||
+                decodeMetadataValue(encoded).equals(mpu.blobName());
     }
 
     @Override
     public CompleteMultipartUploadResponse completeMultipartUpload(MultipartUpload mpu,
             CompleteMultipartUploadRequest request) {
+        // The key comes with this request, not from the marker, so it need
+        // not be the one initiateMultipartUpload was asked about.
+        checkNotReserved(mpu.blobName());
         List<CompletedPart> parts = request.multipartUpload() == null ?
                 List.of() : request.multipartUpload().parts();
-        var swift = objectStorage();
         String container = mpu.containerName();
         String uploadId = mpu.id();
 
         // Restore the target metadata saved by initiateMultipartUpload.
         var swiftOptions = ObjectPutOptions.create();
         var manifestMetadata = new HashMap<String, String>();
-        var marker = getBlobCarrier(container, mpuMetaKey(uploadId),
-                GetObjectRequest.builder()
-                        .bucket(container)
-                        .key(mpuMetaKey(uploadId))
-                        .build());
-        if (marker != null) {
-            var contentMetadata = marker.getMetadata().contentMetadata();
-            if (contentMetadata.contentType() != null) {
-                swiftOptions.contentType(contentMetadata.contentType());
-            }
-            if (contentMetadata.contentDisposition() != null) {
-                swiftOptions.getOptions().put(HttpHeaders.CONTENT_DISPOSITION,
-                        contentMetadata.contentDisposition());
-            }
-            if (contentMetadata.contentEncoding() != null) {
-                swiftOptions.getOptions().put(HttpHeaders.CONTENT_ENCODING,
-                        contentMetadata.contentEncoding());
-            }
-            manifestMetadata.putAll(marker.getMetadata().userMetadata());
-            manifestMetadata.remove(MPU_KEY_METADATA);
+        String markerName = mpuMetaKey(mpu.blobName(), uploadId);
+        var marker = !UploadNames.namesKey(uploadId, mpu.blobName()) ? null :
+                getBlobCarrier(container, markerName,
+                        GetObjectRequest.builder()
+                                .bucket(container)
+                                .key(markerName)
+                                .build());
+        if (marker == null) {
+            // Already completed, aborted, or never created.  Carrying on
+            // would write the manifest again without the metadata only the
+            // marker held.
+            throw S3Exceptions.noSuchUpload(uploadId);
         }
+        String markerKey = marker.getMetadata().userMetadata()
+                .get(MPU_KEY_METADATA);
+        if (markerKey != null &&
+                !decodeMetadataValue(markerKey).equals(mpu.blobName())) {
+            // an upload of another key, which this request does not name
+            throw S3Exceptions.noSuchUpload(uploadId);
+        }
+        var contentMetadata = marker.getMetadata().contentMetadata();
+        if (contentMetadata.contentType() != null) {
+            swiftOptions.contentType(contentMetadata.contentType());
+        }
+        if (contentMetadata.contentDisposition() != null) {
+            swiftOptions.getOptions().put(HttpHeaders.CONTENT_DISPOSITION,
+                    contentMetadata.contentDisposition());
+        }
+        if (contentMetadata.contentEncoding() != null) {
+            swiftOptions.getOptions().put(HttpHeaders.CONTENT_ENCODING,
+                    contentMetadata.contentEncoding());
+        }
+        manifestMetadata.putAll(marker.getMetadata().userMetadata());
+        manifestMetadata.remove(MPU_KEY_METADATA);
 
         var sorted = new ArrayList<>(parts);
         sorted.sort(Comparator.comparingInt(CompletedPart::partNumber));
@@ -1434,19 +2023,22 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         // manifest entry's etag and size against its segment, so resolve
         // each referenced part number against the stored segments, and
         // reject parts that were never uploaded (or whose upload was
-        // aborted) like S3's InvalidPart.
-        var segmentsByPartNumber = new HashMap<Integer, Part>();
-        for (var segment : listMultipartUpload(mpu)) {
-            segmentsByPartNumber.put(segment.partNumber(), segment);
+        // aborted) like S3's InvalidPart.  A part uploaded more than once
+        // has a segment for each time, and the one the caller means is the
+        // one whose ETag it states.
+        var segmentsByPartNumber = new HashMap<Integer, List<Segment>>();
+        for (var segment : listSegments(mpu, /*requireMarker=*/ false)) {
+            segmentsByPartNumber.computeIfAbsent(
+                    segment.part().partNumber(), k -> new ArrayList<>())
+                    .add(segment);
         }
-        var resolved = new ArrayList<Part>(sorted.size());
+        var resolved = new ArrayList<Segment>(sorted.size());
         for (var part : sorted) {
-            Part segment = segmentsByPartNumber.get(
-                    part.partNumber());
-            if (segment == null) {
-                throw S3Exceptions.fromStatusCode(400);
+            var candidates = segmentsByPartNumber.get(part.partNumber());
+            if (candidates == null) {
+                throw S3Exceptions.invalidPart(part.partNumber());
             }
-            resolved.add(segment);
+            resolved.add(chooseSegment(candidates, part.eTag()));
         }
 
         // Build the Swift Static Large Object manifest -- a JSON array naming
@@ -1456,13 +2048,11 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         // createStaticLargeObject extension would, but through the stock put()
         // API so the provider builds against an unmodified openstack4j.
         var manifest = new ArrayList<Map<String, Object>>(resolved.size());
-        for (var part : resolved) {
+        for (var segment : resolved) {
             var entry = new LinkedHashMap<String, Object>();
-            entry.put("path",
-                    container + "/" + mpuSegmentKey(uploadId,
-                            part.partNumber()));
-            entry.put("etag", part.eTag());
-            entry.put("size_bytes", part.size());
+            entry.put("path", container + "/" + segment.name());
+            entry.put("etag", segment.part().eTag());
+            entry.put("size_bytes", segment.part().size());
             manifest.add(entry);
         }
         byte[] manifestJson;
@@ -1471,9 +2061,8 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         } catch (JsonProcessingException jpe) {
             throw new RuntimeException(jpe);
         }
-        swiftOptions.queryParam("multipart-manifest", "put");
-
-        String mpuETag = multipartETag(resolved);
+        String mpuETag = multipartETag(
+                resolved.stream().map(Segment::part).toList());
         if (mpuETag != null) {
             manifestMetadata.put(MPU_ETAG_METADATA, mpuETag);
         }
@@ -1481,27 +2070,35 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
             swiftOptions.metadata(encodeMetadata(manifestMetadata));
         }
 
+        // Refused -- a manifest naming more segments than Swift's
+        // max_manifest_segments, 1000 unless raised, say -- nothing was
+        // written, so say so and leave the marker: the upload is still open.
         String sloETag;
-        try {
-            sloETag = swift.objects().put(container,
-                    encodeName(mpu.blobName()),
-                    Payloads.create(new ByteArrayInputStream(manifestJson)),
-                    swiftOptions);
-        } catch (ResponseException re) {
-            throw translate(re, container, mpu.blobName());
+        try (var response = send(HttpMethod.PUT,
+                objectPath(container, mpu.blobName()),
+                swiftOptions.getOptions(),
+                Map.of("multipart-manifest", "put"),
+                new ByteArrayInputStream(manifestJson))) {
+            if (!response.isSuccess()) {
+                throw translate(response, container, /*key=*/ null);
+            }
+            sloETag = response.header(SwiftHeaders.ETAG);
         }
 
         // The manifest now references the segments, which must persist; only
-        // the metadata marker is no longer needed.
-        removeBlob(container, mpuMetaKey(uploadId));
+        // the metadata marker is no longer needed.  The segments it does
+        // not name -- of a part left out, or uploaded again -- stay too,
+        // until deleteBucket purges them: one of them may be what a
+        // completion racing this one has named.
+        removeBlobInternal(container, markerName);
 
         return SdkResponses.completeResponse(
                 mpuETag != null ? mpuETag : sloETag);
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
-        var swift = objectStorage();
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         String container = mpu.containerName();
 
         // The .meta marker exists only while the upload is in progress:
@@ -1510,63 +2107,186 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         // gone the upload has already completed (or never existed), so abort
         // must report no such upload rather than delete the segments that back
         // the live object.
-        if (!blobExists(container, mpuMetaKey(mpu.id()))) {
+        if (!isOpenUpload(mpu)) {
             throw S3Exceptions.noSuchKey(container, mpu.blobName(),
                     "no such multipart upload: " + mpu.id());
         }
 
-        // The marker sorts under the segment prefix, so this removes the
-        // segments together with the marker.
-        List<? extends SwiftObject> objects;
-        try {
-            objects = swift.objects().list(container, ObjectListOptions.create()
-                    .startsWith(mpuSegmentPrefix(mpu.id())));
-        } catch (ResponseException re) {
-            throw translate(re, container, /*key=*/ null);
+        // the segments, and then the marker that says the upload is open
+        for (var object : listAll(container, mpuSegmentPrefix(mpu.id()))) {
+            removeBlobInternal(container, object.getName());
         }
-        for (var object : objects) {
-            removeBlob(container, object.getName());
-        }
+        removeBlobInternal(container, mpuMetaKey(mpu.blobName(), mpu.id()));
+        return SdkResponses.aborted();
     }
 
     @Override
     public List<software.amazon.awssdk.services.s3.model.MultipartUpload>
             listMultipartUploads(String container) {
-        var swift = objectStorage();
-        List<? extends SwiftObject> objects;
-        try {
-            objects = swift.objects().list(container,
-                    ObjectListOptions.create().startsWith(MPU_PREFIX));
-        } catch (ResponseException re) {
-            throw translate(re, container, /*key=*/ null);
+        // Only the markers: the segments, those of finished objects
+        // included, lie apart, and the key is in a marker's name.
+        var objects = listAll(container, MPU_UPLOADS_PREFIX);
+        var uploads = new ArrayList<
+                software.amazon.awssdk.services.s3.model.MultipartUpload>();
+        for (var object : objects) {
+            var upload = keyedUpload(object);
+            if (upload != null) {
+                uploads.add(upload);
+            }
         }
+        uploads.addAll(longUploads(container));
+        return uploads;
+    }
+
+    /**
+     * One page of uploads, read from Swift a page at a time.  The markers
+     * sort as S3 lists the uploads, so the listing starts where the request's
+     * markers point and stops once it holds the page and the entry that
+     * tells there is more; a slash delimiter is Swift's own, which folds a
+     * group of keys into one entry however many uploads it holds.  The few
+     * markers of keys too long to be named by them are read whole and
+     * merged in.
+     */
+    @Override
+    public ListMultipartUploadsResponse listMultipartUploads(
+            ListMultipartUploadsRequest request) {
+        String container = request.bucket();
+        String prefix = Strings.nullToEmpty(request.prefix());
+        String delimiter = Strings.emptyToNull(request.delimiter());
+        String keyMarker = Strings.emptyToNull(request.keyMarker());
+        String listPrefix = MPU_UPLOADS_PREFIX + UploadNames.escapeKey(prefix);
+        int limit = Math.min(UploadListings.maxUploads(request) + 2,
+                LIST_PAGE_SIZE);
+        // Swift lists names strictly after its marker, and the page passes
+        // over the one upload a start name can be.
+        String start = UploadNames.startName(prefix, delimiter, keyMarker,
+                keyMarker == null ? null :
+                        Strings.emptyToNull(request.uploadIdMarker()));
+        String first = start == null ? null : MPU_UPLOADS_PREFIX + start;
+        Iterable<software.amazon.awssdk.services.s3.model.MultipartUpload>
+                ordered = () -> new AbstractIterator<software.amazon.awssdk
+                        .services.s3.model.MultipartUpload>() {
+                    private @Nullable String marker = first;
+                    private java.util.Iterator<? extends SwiftObject> page =
+                            java.util.Collections.emptyIterator();
+                    private boolean exhausted;
+
+                    @Override
+                    protected software.amazon.awssdk.services.s3.model
+                            .@Nullable MultipartUpload computeNext() {
+                        while (true) {
+                            while (page.hasNext()) {
+                                var object = page.next();
+                                String name = listedName(object);
+                                if (name == null) {
+                                    continue;
+                                }
+                                marker = name;
+                                var upload = listedUpload(object, name);
+                                if (upload != null) {
+                                    return upload;
+                                }
+                            }
+                            if (exhausted) {
+                                return endOfData();
+                            }
+                            var options = ObjectListOptions.create()
+                                    .startsWith(listPrefix).limit(limit);
+                            if ("/".equals(delimiter)) {
+                                options.delimiter('/');
+                            }
+                            if (marker != null) {
+                                options.marker(marker);
+                            }
+                            String before = marker;
+                            var objects = listObjects(container, options);
+                            // an empty page ends the listing, and so does
+                            // one a backend ignoring markers repeats
+                            exhausted = objects.isEmpty();
+                            page = objects.iterator();
+                            if (!exhausted && before != null &&
+                                    before.equals(listedName(objects.get(
+                                            objects.size() - 1)))) {
+                                return endOfData();
+                            }
+                        }
+                    }
+                };
+        return UploadListings.pageFromOrdered(ordered, longUploads(container),
+                request, KeyOrder.UTF_8);
+    }
+
+    /** The name of a listed object, or of the subdir a delimiter made. */
+    private static @Nullable String listedName(SwiftObject object) {
+        // openstack4j maps a "subdir" to getDirectoryName(); see list()
+        var directoryName = object.getDirectoryName();
+        return directoryName != null && !directoryName.isEmpty() ?
+                directoryName : object.getName();
+    }
+
+    /**
+     * An entry of a listing of the uploads' markers: an upload, or a group
+     * of keys Swift folded, which the page reports as the common prefix an
+     * upload of that name folds into.
+     */
+    private static software.amazon.awssdk.services.s3.model.@Nullable
+            MultipartUpload listedUpload(SwiftObject object, String name) {
+        var directoryName = object.getDirectoryName();
+        if (directoryName != null && !directoryName.isEmpty()) {
+            return software.amazon.awssdk.services.s3.model.MultipartUpload
+                    .builder()
+                    .key(UploadNames.unescapeKey(name.substring(
+                            MPU_UPLOADS_PREFIX.length())))
+                    .uploadId("")
+                    .build();
+        }
+        return keyedUpload(object);
+    }
+
+    /** The upload a marker named by its key records, or null for another. */
+    private static software.amazon.awssdk.services.s3.model.@Nullable
+            MultipartUpload keyedUpload(SwiftObject object) {
+        String name = object.getName();
+        if (name == null || !name.startsWith(MPU_UPLOADS_PREFIX)) {
+            return null;
+        }
+        // The marker is written when the upload is created and never
+        // again, so its time is the upload's.
+        return UploadNames.parseStubName(
+                name.substring(MPU_UPLOADS_PREFIX.length()),
+                toInstant(object.getLastModified()));
+    }
+
+    /**
+     * The uploads of keys too long for a marker to be named by them, whose
+     * key each marker keeps in its metadata.
+     */
+    private List<software.amazon.awssdk.services.s3.model.MultipartUpload>
+            longUploads(String container) {
+        var objects = listAll(container, MPU_LONG_UPLOADS_PREFIX);
         var uploads = new ArrayList<
                 software.amazon.awssdk.services.s3.model.MultipartUpload>();
         for (var object : objects) {
             String name = object.getName();
-            if (name == null || !name.endsWith(MPU_META_SUFFIX)) {
+            if (name == null) {
                 continue;
             }
-            String uploadId = name.substring(MPU_PREFIX.length(),
-                    name.length() - MPU_META_SUFFIX.length());
+            String uploadId = name.substring(
+                    MPU_LONG_UPLOADS_PREFIX.length());
+            if (!UploadNames.isUploadId(uploadId)) {
+                continue;
+            }
             var marker = getBlobCarrier(container, name,
                     GetObjectRequest.builder()
                             .bucket(container)
                             .key(name)
                             .build());
-            String blobName = null;
-            if (marker != null) {
-                String encoded = marker.getMetadata().userMetadata()
-                        .get(MPU_KEY_METADATA);
-                blobName = encoded == null ? null :
-                        decodeMetadataValue(encoded);
+            String encoded = marker == null ? null :
+                    marker.getMetadata().userMetadata().get(MPU_KEY_METADATA);
+            if (encoded != null) {
+                uploads.add(SdkResponses.upload(decodeMetadataValue(encoded),
+                        uploadId, toInstant(object.getLastModified())));
             }
-            // A marker missing its key metadata yields an empty Key.  The
-            // marker is written when the upload is created and never again,
-            // so its time is the upload's.
-            uploads.add(SdkResponses.upload(
-                    blobName != null ? blobName : "", uploadId,
-                    toInstant(object.getLastModified())));
         }
         return uploads;
     }
@@ -1576,17 +2296,73 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         return 1;
     }
 
+    /**
+     * Whether a client's key names the store's own multipart bookkeeping: an
+     * upload's marker or one of its segments.  Hiding these from list() does
+     * not keep them from a client that asks by name, and the name is the
+     * upload ID, which ListMultipartUploads hands to anyone who may list the
+     * container.  Nor do they have an access of their own: Swift grants read
+     * by container, so a public-read one served anyone the parts and the
+     * metadata of an upload not yet completed, and the segments an
+     * overwritten object left behind.  So a read finds nothing at such a
+     * key, and a write is refused by {@link #checkNotReserved}.  The store
+     * reaches these names through getBlobCarrier, putBlobInternal,
+     * blobExistsInternal and removeBlobInternal, which do not ask this.
+     * A prefix comparison is enough: {@link #encodeName} refuses the dot
+     * segments by which another spelling could reach the same name.
+     */
+    static boolean isReserved(String key) {
+        return key.startsWith(MPU_PREFIX);
+    }
+
+    /**
+     * Refuse a client key that {@link #isReserved}.  Writing or deleting one
+     * replaces or discards a segment that a finished object's manifest names,
+     * which Swift then refuses to serve, or the marker that holds the
+     * metadata an open upload completes with.
+     */
+    private static void checkNotReserved(String key) {
+        if (isReserved(key)) {
+            throw S3Exceptions.invalidArgument("The key " + MPU_PREFIX +
+                    "... is reserved for multipart uploads.");
+        }
+    }
+
     private static String mpuSegmentPrefix(String uploadId) {
-        return MPU_PREFIX + uploadId + "/";
+        return MPU_PARTS_PREFIX + uploadId + "/";
     }
 
-    private static String mpuMetaKey(String uploadId) {
-        return MPU_PREFIX + uploadId + MPU_META_SUFFIX;
+    /** The name of an open upload's marker, from its key and upload ID. */
+    static String mpuMetaKey(String key, String uploadId) {
+        String name = MPU_UPLOADS_PREFIX + UploadNames.escapeKey(key) +
+                UploadNames.SEPARATOR + uploadId;
+        if (name.getBytes(StandardCharsets.UTF_8).length <=
+                MAX_OBJECT_NAME_BYTES) {
+            return name;
+        }
+        return MPU_LONG_UPLOADS_PREFIX + uploadId;
     }
 
-    private static String mpuSegmentKey(String uploadId, int partNumber) {
-        return mpuSegmentPrefix(uploadId) +
-                String.format(Locale.ROOT, "%05d", partNumber);
+    /**
+     * A name for a segment of a part that no other segment has, so that
+     * writing it replaces nothing.  The time leads what follows the part
+     * number, for {@code Segment.ORDER} to fall back on.
+     */
+    private static String newSegmentKey(String uploadId, int partNumber) {
+        return mpuSegmentPrefix(uploadId) + String.format(Locale.ROOT,
+                "%05d/%013d-%s", partNumber, System.currentTimeMillis(),
+                UUID.randomUUID());
+    }
+
+    /**
+     * The part number of the segment named {@code name} beneath its
+     * upload's prefix, which is what precedes the slash.  A segment written
+     * before each upload of a part had a name of its own is named by the
+     * part number alone, and an upload begun then may still hold some.
+     */
+    private static int segmentPartNumber(String name) {
+        int slash = name.indexOf('/');
+        return Integer.parseInt(slash == -1 ? name : name.substring(0, slash));
     }
 
     /**
@@ -1625,9 +2401,8 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      * with a zero length and hang clients that trust it.  Fall back to the
      * Content-Range total for ranged reads, then to an authoritative HEAD.
      */
-    private long resolveContentLength(ObjectStorageService swift,
-            String container, String key, @Nullable String contentLength,
-            @Nullable String contentRange) {
+    private long resolveContentLength(String container, String key,
+            @Nullable String contentLength, @Nullable String contentRange) {
         if (contentLength != null) {
             try {
                 return Long.parseLong(contentLength.trim());
@@ -1652,8 +2427,10 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
                 }
             }
         }
-        var object = swift.objects().get(container, encodeName(key));
-        return object != null ? object.getSizeInBytes() : 0L;
+        var headers = headObject(container, key);
+        String length = headers == null ? null :
+                headers.get(HttpHeaders.CONTENT_LENGTH);
+        return length != null ? Long.parseLong(length.trim()) : 0L;
     }
 
     static String toHttpDate(Instant instant) {
@@ -1715,12 +2492,12 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
      * container the request never named and the caller was never authorized
      * for -- answering the caller 200 while it did so.
      *
-     * <p>The S3 API allows these keys, and the aws-s3, google-cloud-storage
-     * and azureblob backends store them literally, so this refusal is a gap
-     * in what this backend can hold rather than in what S3Proxy accepts.  It
-     * is the same answer the nio2 stores give a key they cannot spell, and
-     * the alternative is writing the object somewhere the caller did not ask
-     * for.
+     * <p>The S3 API allows these keys, and the aws-s3 and
+     * google-cloud-storage backends store them literally, so this refusal is
+     * a gap in what this backend can hold rather than in what S3Proxy
+     * accepts.  It is the same answer the azureblob and nio2 stores give a
+     * key they cannot spell, and the alternative is writing the object
+     * somewhere the caller did not ask for.
      */
     private static String encodeName(String name) {
         var encoded = new StringBuilder(name.length() + 16);
@@ -1837,35 +2614,48 @@ public final class OpenStackSwiftBlobStore implements BlobStore {
         return encoded;
     }
 
-    /**
-     * Translate an openstack4j {@link ResponseException} into the exception the
-     * s3proxy handler expects, or rethrow it unchanged.
-     */
-    private RuntimeException translate(ResponseException re, String container,
-            @Nullable String key) {
-        return translateStatus(re.getStatus(), container, key, re);
-    }
-
-    private RuntimeException translate(ActionResponse response,
+    /** What Swift refused, as the exception the s3proxy handler expects. */
+    private RuntimeException translate(SwiftResponse response,
             String container, @Nullable String key) {
-        return translateStatus(response.getCode(), container, key,
-                new RuntimeException(response.getFault()));
+        return translateStatus(response.status(), container, key,
+                response.fault());
     }
 
     private RuntimeException translateStatus(int status, String container,
             @Nullable String key, Throwable cause) {
-        if (status == STATUS_NOT_FOUND) {
+        switch (status) {
+        case STATUS_NOT_FOUND -> {
             if (key != null) {
                 return S3Exceptions.noSuchKey(container, key, "", cause);
             }
             return S3Exceptions.noSuchBucket(container, "", cause);
-        } else if (status == STATUS_UNAUTHORIZED || status == STATUS_FORBIDDEN) {
+        }
+        case STATUS_UNAUTHORIZED, STATUS_FORBIDDEN -> {
             // The fork has no AuthorizationException; a code-less 403 is
             // mapped to AccessDenied by the frontend.
             return S3Exceptions.fromStatusCode(STATUS_FORBIDDEN, cause);
-        } else if (status == STATUS_PRECONDITION_FAILED ||
-                status == STATUS_RANGE_NOT_SATISFIABLE) {
+        }
+        case STATUS_PRECONDITION_FAILED, STATUS_RANGE_NOT_SATISFIABLE -> {
             return S3Exceptions.fromStatusCode(status, cause);
+        }
+        case 498 -> {
+            // Swift's ratelimit middleware answers 498 unless configured
+            // otherwise.  Passed on, it was a 500 InternalError; S3's
+            // SlowDown tells the client to back off.
+            return S3Exceptions.slowDown(cause);
+        }
+        case 422 -> {
+            // Swift's answer to a body that does not hash to its ETag
+            return S3Exceptions.badDigest(cause);
+        }
+        default -> { }
+        }
+        // The rest by status: a 400, say, for user metadata past Swift's
+        // limits, which are narrower than S3's, was a 500 InternalError.
+        RuntimeException translated = S3Exceptions.fromBackendStatus(status,
+                cause);
+        if (translated != null) {
+            return translated;
         }
         if (cause instanceof RuntimeException runtime) {
             return runtime;

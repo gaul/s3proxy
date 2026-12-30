@@ -54,6 +54,29 @@ public final class S3ProxyConstants {
             "s3proxy.keystore-password";
     public static final String PROPERTY_JETTY_MAX_THREADS =
             "s3proxy.jetty.max-threads";
+    /**
+     * Whether requests run on virtual threads where the runtime has them,
+     * Java 21 and later; true by default.  Jetty's own threads stay
+     * platform threads, bounded by {@link #PROPERTY_JETTY_MAX_THREADS}.
+     */
+    public static final String PROPERTY_JETTY_VIRTUAL_THREADS =
+            "s3proxy.jetty.virtual-threads";
+    /**
+     * How many milliseconds a connection may go without sending or receiving
+     * data before Jetty closes it; 30 seconds by default.  Zero disables the
+     * timeout.
+     */
+    public static final String PROPERTY_JETTY_IDLE_TIMEOUT =
+            "s3proxy.jetty.idle-timeout";
+    /**
+     * The most bytes of request bodies held at once before their requests
+     * are authenticated: form POSTs and V4 requests signing a digest of
+     * their body.  A read past it is answered 503 SlowDown.  By default a
+     * quarter of the heap, and never less than
+     * {@link #PROPERTY_V4_MAX_NON_CHUNKED_REQUEST_SIZE}.
+     */
+    public static final String PROPERTY_PRE_AUTH_BODY_BUDGET =
+            "s3proxy.pre-auth-body-budget";
 
     /** Request attributes. */
     public static final String ATTRIBUTE_QUERY_ENCODING = "queryEncoding";
@@ -66,6 +89,17 @@ public final class S3ProxyConstants {
      */
     public static final String PROPERTY_VIRTUAL_HOST =
             "s3proxy.virtual-host";
+    /**
+     * Space-separated host names, besides those of the endpoints and the
+     * virtual host, that the Host of a request may give; S3Proxy answers any
+     * other 403.  IP addresses and localhost are always allowed and * allows
+     * every name.  When unset, only a proxy with s3proxy.authorization=none
+     * whose endpoints are all loopback addresses checks Host, since a web
+     * page that points its own DNS name at such a proxy otherwise reads and
+     * writes it through a browser.
+     */
+    public static final String PROPERTY_ALLOWED_HOSTS =
+            "s3proxy.allowed-hosts";
     public static final String PROPERTY_MAX_SINGLE_PART_OBJECT_SIZE =
             "s3proxy.max-single-part-object-size";
     public static final String PROPERTY_V4_MAX_NON_CHUNKED_REQUEST_SIZE =
@@ -147,6 +181,14 @@ public final class S3ProxyConstants {
     public static final String PROPERTY_NO_CACHE_BLOBSTORE =
             "s3proxy.no-cache-blobstore";
 
+    /**
+     * Log one line for each request once it completes: the client address,
+     * method, path, status, bytes received and sent, duration and user
+     * agent.  Off by default.
+     */
+    public static final String PROPERTY_ACCESS_LOG =
+            "s3proxy.access-log";
+
     /** Enable Prometheus metrics endpoint at /metrics. */
     public static final String PROPERTY_METRICS_ENABLED =
             "s3proxy.metrics.enabled";
@@ -164,6 +206,20 @@ public final class S3ProxyConstants {
      */
     public static final String PROPERTY_METRICS_HOST =
             "s3proxy.metrics.host";
+
+    /**
+     * Answer STS GetFederationToken, letting a configured identity mint
+     * temporary credentials scoped down by a session policy.
+     */
+    public static final String PROPERTY_STS_ENABLED =
+            "s3proxy.sts.enabled";
+
+    /**
+     * The longest session GetFederationToken issues, in seconds; a request
+     * for longer is shortened to it.  Defaults to the AWS limit of 129600.
+     */
+    public static final String PROPERTY_STS_MAX_DURATION =
+            "s3proxy.sts.max-duration";
 
     public static final String PROPERTY_ALT_JCLOUDS_PREFIX = "alt.";
 

@@ -19,8 +19,7 @@ package org.gaul.s3proxy.crypto;
 import static java.util.Objects.requireNonNull;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
+import java.io.InputStream;
 import java.util.Collections;
 import java.util.NavigableMap;
 import java.util.TreeMap;
@@ -29,8 +28,11 @@ import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.jspecify.annotations.Nullable;
 
+import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 /**
  * The padding blocks of one encrypted object, and the sizes they add up to.
@@ -48,21 +50,29 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
  * order {@link DecryptionInputStream} steps through them.
  */
 public final class PartPaddings {
-    private static final PartPaddings NOT_ENCRYPTED = new PartPaddings(
-            Collections.emptyNavigableMap(), /*unencryptedSize=*/ 0,
-            /*encryptedSize=*/ 0, /*encrypted=*/ false);
+    /** The most parts S3 allows in one object, and so the most paddings. */
+    private static final int MAX_PARTS = 10_000;
 
     private final NavigableMap<Integer, PartPadding> parts;
     private final long unencryptedSize;
     private final long encryptedSize;
     private final boolean encrypted;
+    private final @Nullable String eTag;
 
     private PartPaddings(NavigableMap<Integer, PartPadding> parts,
-            long unencryptedSize, long encryptedSize, boolean encrypted) {
+            long unencryptedSize, long encryptedSize, boolean encrypted,
+            @Nullable String eTag) {
         this.parts = parts;
         this.unencryptedSize = unencryptedSize;
         this.encryptedSize = encryptedSize;
         this.encrypted = encrypted;
+        this.eTag = eTag;
+    }
+
+    private static PartPaddings notEncrypted(@Nullable String eTag) {
+        return new PartPaddings(Collections.emptyNavigableMap(),
+                /*unencryptedSize=*/ 0, /*encryptedSize=*/ 0,
+                /*encrypted=*/ false, eTag);
     }
 
     /**
@@ -95,11 +105,70 @@ public final class PartPaddings {
     }
 
     /**
+     * Whether a read answered an object of this many stored bytes, as far as
+     * its response says: a range that names no total says nothing.
+     */
+    private static boolean isOfSize(GetObjectResponse response, long size) {
+        String contentRange = response.contentRange();
+        if (contentRange == null) {
+            return true;
+        }
+        String total = contentRange.substring(contentRange.indexOf('/') + 1);
+        return total.equals("*") || total.equals(String.valueOf(size));
+    }
+
+    /**
+     * Opens the padding block that begins at {@code startAt} of an object of
+     * {@code objectSize} bytes, for the caller to consume and close.  Where
+     * it lies was worked out from that size, so an object of another size,
+     * or one too short to hold the range, has replaced it.
+     */
+    private static ResponseInputStream<GetObjectResponse> openPadding(
+            BlobStore blobStore, String container, String blobName,
+            long objectSize, long startAt) throws IOException {
+        ResponseInputStream<GetObjectResponse> blob;
+        try {
+            blob = requireNonNull(blobStore.getBlob(
+                    GetObjectRequest.builder()
+                            .bucket(container)
+                            .key(blobName)
+                            .range(SdkRequests.range(startAt, startAt +
+                                    Constants.PADDING_BLOCK_SIZE - 1))
+                            .build()));
+        } catch (S3Exception se) {
+            if (se.statusCode() == 416) {
+                throw new ObjectReplacedException(blobName, se);
+            }
+            throw se;
+        }
+        if (!isOfSize(blob.response(), objectSize)) {
+            blob.close();
+            throw new ObjectReplacedException(blobName, /*cause=*/ null);
+        }
+        return blob;
+    }
+
+    /**
+     * Reads the padding an object of {@code objectSize} bytes ends in.
+     *
+     * @throws ObjectReplacedException if the object is now of another size
+     */
+    public static PartPadding readLast(BlobStore blobStore, String container,
+            String blobName, long objectSize) throws IOException {
+        return PartPadding.readPartPadding(openPadding(blobStore, container,
+                blobName, objectSize,
+                objectSize - Constants.PADDING_BLOCK_SIZE));
+    }
+
+    /**
      * Reads an object's paddings, answering an unencrypted object where it
      * finds none.  A blob that does not exist or is smaller than a single
      * padding cannot be encrypted; an empty object encrypts to exactly one
      * 64-byte padding, so a 64-byte blob is still a (zero-length) encrypted
      * object and the delimiter below is what tells the two apart.
+     *
+     * @throws ObjectReplacedException if the object read is not the one
+     *     {@code meta} describes, or is replaced during the walk
      */
     public static PartPaddings read(BlobStore blobStore,
             @Nullable HeadObjectResponse meta, String container,
@@ -107,26 +176,18 @@ public final class PartPaddings {
         Long metaSize = meta == null ? null : meta.contentLength();
         if (meta == null || metaSize == null ||
                 metaSize < Constants.PADDING_BLOCK_SIZE) {
-            return NOT_ENCRYPTED;
+            return notEncrypted(/*eTag=*/ null);
         }
 
         // get the 64 byte of part padding from the end of the blob
-        var blob = requireNonNull(blobStore.getBlob(
-                GetObjectRequest.builder()
-                        .bucket(container)
-                        .key(blobName)
-                        .range(SdkRequests.range(
-                                metaSize - Constants.PADDING_BLOCK_SIZE,
-                                metaSize - 1))
-                        .build()));
+        var blob = openPadding(blobStore, container, blobName, metaSize,
+                metaSize - Constants.PADDING_BLOCK_SIZE);
+        String eTag = blob.response().eTag();
 
         // read the padding structure
         PartPadding lastPartPadding = PartPadding.readPartPadding(blob);
-        if (!Arrays.equals(
-                lastPartPadding.getDelimiter().getBytes(
-                        StandardCharsets.UTF_8),
-                Constants.DELIMITER)) {
-            return NOT_ENCRYPTED;
+        if (!lastPartPadding.getDelimiter().equals(Constants.DELIMITER)) {
+            return notEncrypted(eTag);
         }
 
         checkPartSize(lastPartPadding.getSize(), metaSize, blobName);
@@ -162,22 +223,40 @@ public final class PartPaddings {
                             " bytes too short to be a part");
                 }
 
+                // An empty part costs the object no more than its padding
+                // block, so a forged object can claim as many parts as it
+                // has blocks, each a backend read and a padding held in
+                // memory.  Stop at the most parts an upload can have.
+                if (part == MAX_PARTS) {
+                    throw malformed(blobName, "more than " + MAX_PARTS +
+                            " parts");
+                }
+
                 // get the next block
                 // rewind by the current encrypted block size
                 // minus the encryption padding
                 long startAt = remaining - Constants.PADDING_BLOCK_SIZE;
                 long endAt = metaSize - encryptedSize - 1;
-                blob = requireNonNull(blobStore.getBlob(
-                        GetObjectRequest.builder()
-                                .bucket(container)
-                                .key(blobName)
-                                .range(SdkRequests.range(startAt, endAt))
-                                .build()));
+                blob = openPadding(blobStore, container, blobName, metaSize,
+                        startAt);
+                if (differs(eTag, blob.response().eTag())) {
+                    blob.close();
+                    throw new ObjectReplacedException(blobName,
+                            /*cause=*/ null);
+                }
 
                 part++;
 
                 // read the padding structure
                 PartPadding partPadding = PartPadding.readPartPadding(blob);
+                // Where the walk looks is steered by the sizes the paddings
+                // after this one claim, so what it finds need not be a
+                // padding: 64 zero bytes read as an empty part.  Every part
+                // ends in the delimiter, not only the last.
+                if (!partPadding.getDelimiter().equals(Constants.DELIMITER)) {
+                    throw malformed(blobName, "bytes " + startAt + "-" +
+                            endAt + " are not a padding");
+                }
                 checkPartSize(partPadding.getSize(), remaining, blobName);
 
                 // add the part to the list
@@ -189,11 +268,23 @@ public final class PartPaddings {
                 unencryptedSize = unencryptedSize + partPadding.getSize();
             }
         } else {
+            // The single part is all the object holds besides its padding.
+            // Ranges are placed by that size while DecryptionInputStream
+            // counts the part down from the one its padding claims, and
+            // unlike the walk above, which ends only where its parts add up
+            // to the object, nothing else holds the two together.  A part
+            // claiming less would leave a read starting past its claimed end
+            // with a negative count of bytes remaining, which never reaches
+            // zero.
+            unencryptedSize = metaSize - Constants.PADDING_BLOCK_SIZE;
+            if (lastPartPadding.getSize() != unencryptedSize) {
+                throw malformed(blobName, "a single part of length " +
+                        lastPartPadding.getSize() + " in an object holding " +
+                        unencryptedSize + " bytes");
+            }
+
             // add the single part to the list
             partList.put(1, lastPartPadding);
-
-            // update the unencrypted size
-            unencryptedSize = metaSize - Constants.PADDING_BLOCK_SIZE;
 
             // update the encrypted size
             encryptedSize = metaSize;
@@ -201,7 +292,64 @@ public final class PartPaddings {
 
         return new PartPaddings(
                 Collections.unmodifiableNavigableMap(partList),
-                unencryptedSize, encryptedSize, /*encrypted=*/ true);
+                unencryptedSize, encryptedSize, /*encrypted=*/ true, eTag);
+    }
+
+    /**
+     * Reads the padding of one part of an upload still in progress.  Until
+     * the upload completes such a part rests as an object of its own, its
+     * ciphertext followed by its padding and nothing else, so it decrypts as
+     * the single-part object it is whatever part number its padding carries.
+     * One that holds no padding answers an unencrypted part, as {@link #read}
+     * does for an object.
+     *
+     * @param part the stored part from its first byte, consumed and closed
+     * @param storedSize the length of {@code part}, padding included
+     */
+    public static PartPaddings readPart(InputStream part, long storedSize,
+            String partName) throws IOException {
+        PartPadding padding;
+        try (part) {
+            if (storedSize < Constants.PADDING_BLOCK_SIZE) {
+                return notEncrypted(/*eTag=*/ null);
+            }
+            part.skipNBytes(storedSize - Constants.PADDING_BLOCK_SIZE);
+            padding = PartPadding.readPartPadding(part);
+        }
+        if (!padding.getDelimiter().equals(Constants.DELIMITER)) {
+            return notEncrypted(/*eTag=*/ null);
+        }
+        checkPartSize(padding.getSize(), storedSize, partName);
+
+        var partList = new TreeMap<Integer, PartPadding>();
+        partList.put(1, padding);
+        return new PartPaddings(
+                Collections.unmodifiableNavigableMap(partList),
+                storedSize - Constants.PADDING_BLOCK_SIZE, storedSize,
+                /*encrypted=*/ true, /*eTag=*/ null);
+    }
+
+    /** Whether two reads name different objects; one without an ETag may not. */
+    private static boolean differs(@Nullable String eTag,
+            @Nullable String other) {
+        return eTag != null && other != null && !eTag.equals(other);
+    }
+
+    /**
+     * Refuses a response that is not of the object these paddings were read
+     * from, which decrypting with them would turn to rubbish.  The ETag is
+     * compared with the one the paddings' own reads answered, not with a
+     * HEAD's or a listing's, which a backend may spell otherwise.
+     *
+     * @param objectSize the stored size the paddings were looked for by
+     * @throws ObjectReplacedException if the object has been replaced
+     */
+    public void checkSameObject(GetObjectResponse response, String blobName,
+            long objectSize) throws ObjectReplacedException {
+        if (differs(eTag, response.eTag()) ||
+                !isOfSize(response, objectSize)) {
+            throw new ObjectReplacedException(blobName, /*cause=*/ null);
+        }
     }
 
     /** The paddings, numbered from the end of the object. */

@@ -23,7 +23,7 @@ authenticates to the SFTP server with `jclouds.identity` and
 Example:
 
 ```
-s3proxy.authorization=aws-v2-or-v4
+s3proxy.authorization=aws-v4
 s3proxy.endpoint=http://127.0.0.1:8080
 s3proxy.identity=local-identity
 s3proxy.credential=local-credential
@@ -72,6 +72,13 @@ The bucket name is therefore part of the SFTP path. For S3-compatible backup
 clients, configure the client bucket name to the directory name you want under
 `s3proxy.sftp.basedir`.
 
+A bucket name, object key or listing prefix holding a backslash is refused
+with `InvalidArgument`. SFTP paths are written with `/` whatever the server
+runs on, and a server on Windows reads a backslash as a path separator as
+well, so such a key would name a file outside its bucket there. S3Proxy cannot
+tell which kind of server it talks to and refuses the backslash on all of
+them.
+
 ## Metadata
 
 The NIO.2 backend stores content metadata and user metadata in user extended
@@ -104,6 +111,13 @@ checksums, storage classes, and the conditional requests that compare against
 a stored ETag.  Directory-marker objects (keys ending in `/`) degrade to
 implicit prefixes for the same reason.  The encrypted blobstore layer
 requires persisted metadata and does not work over sftp.
+
+Overwriting an object replaces it in one step where the server offers
+OpenSSH's `posix-rename@openssh.com` extension or speaks SFTP version 5 or
+later.  Other servers have no rename that replaces its target: there S3Proxy
+deletes the old object before it renames the new one into place, so a reader
+may find neither in between, and a rename that fails leaves neither.  S3Proxy
+logs a warning the first time it stores an object on such a server.
 
 Behavior against a real OpenSSH server may still differ from the embedded
 Apache MINA server and should be validated before production use.

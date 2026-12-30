@@ -19,8 +19,11 @@ package org.gaul.s3proxy.checksum;
 import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Supplier;
+
+import com.google.common.base.Ascii;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -33,7 +36,9 @@ import org.jspecify.annotations.Nullable;
 import software.amazon.awssdk.checksums.DefaultChecksumAlgorithm;
 import software.amazon.awssdk.checksums.SdkChecksum;
 import software.amazon.awssdk.checksums.spi.ChecksumAlgorithm;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
@@ -60,7 +65,15 @@ public enum FlexChecksum {
     SHA1("sha1", "ChecksumSHA1", AwsHttpHeaders.CHECKSUM_SHA1, 20,
             sdk(DefaultChecksumAlgorithm.SHA1), 0),
     SHA256("sha256", "ChecksumSHA256", AwsHttpHeaders.CHECKSUM_SHA256, 32,
-            sdk(DefaultChecksumAlgorithm.SHA256), 0);
+            sdk(DefaultChecksumAlgorithm.SHA256), 0),
+    SHA512("sha512", "ChecksumSHA512", AwsHttpHeaders.CHECKSUM_SHA512, 64,
+            sdk(DefaultChecksumAlgorithm.SHA512), 0),
+    // The same digest as Content-MD5 and, for a single-part object, the
+    // ETag -- but asked for as a flexible checksum, so it is echoed on the
+    // write, kept for a read with x-amz-checksum-mode, and composed from
+    // the parts of a multipart upload.
+    MD5("md5", "ChecksumMD5", AwsHttpHeaders.CHECKSUM_MD5, 16,
+            sdk(DefaultChecksumAlgorithm.MD5), 0);
 
     /**
      * Reserved user-metadata key prefix persisting the flexible checksum
@@ -100,6 +113,16 @@ public enum FlexChecksum {
      */
     public boolean supportsFullObject() {
         return polynomial != 0;
+    }
+
+    /**
+     * Whether S3 allows this algorithm's multipart checksum to be a
+     * composite of the parts' checksums.  CRC64NVME describes only the
+     * whole object: S3 defaults its uploads to FULL_OBJECT and refuses
+     * COMPOSITE.
+     */
+    public boolean supportsComposite() {
+        return this != CRC64NVME;
     }
 
     /**
@@ -157,6 +180,8 @@ public enum FlexChecksum {
         case CRC64NVME -> part.checksumCRC64NVME();
         case SHA1 -> part.checksumSHA1();
         case SHA256 -> part.checksumSHA256();
+        case SHA512 -> part.checksumSHA512();
+        case MD5 -> part.checksumMD5();
         };
     }
 
@@ -173,6 +198,25 @@ public enum FlexChecksum {
         case CRC64NVME -> response.checksumCRC64NVME();
         case SHA1 -> response.checksumSHA1();
         case SHA256 -> response.checksumSHA256();
+        case SHA512 -> response.checksumSHA512();
+        case MD5 -> response.checksumMD5();
+        };
+    }
+
+    /**
+     * The finished object's checksum a store that judges the completion
+     * answered with, or null where it gave none for this algorithm.
+     */
+    @Nullable
+    public String value(CompleteMultipartUploadResponse response) {
+        return switch (this) {
+        case CRC32 -> response.checksumCRC32();
+        case CRC32C -> response.checksumCRC32C();
+        case CRC64NVME -> response.checksumCRC64NVME();
+        case SHA1 -> response.checksumSHA1();
+        case SHA256 -> response.checksumSHA256();
+        case SHA512 -> response.checksumSHA512();
+        case MD5 -> response.checksumMD5();
         };
     }
 
@@ -189,6 +233,88 @@ public enum FlexChecksum {
         case CRC64NVME -> part.checksumCRC64NVME();
         case SHA1 -> part.checksumSHA1();
         case SHA256 -> part.checksumSHA256();
+        case SHA512 -> part.checksumSHA512();
+        case MD5 -> part.checksumMD5();
+        };
+    }
+
+    /**
+     * The value a part's upload request carries for this algorithm, sent as
+     * a header and checked against the part on its way to the store, or
+     * null.
+     */
+    @Nullable
+    public String value(UploadPartRequest request) {
+        return switch (this) {
+        case CRC32 -> request.checksumCRC32();
+        case CRC32C -> request.checksumCRC32C();
+        case CRC64NVME -> request.checksumCRC64NVME();
+        case SHA1 -> request.checksumSHA1();
+        case SHA256 -> request.checksumSHA256();
+        case SHA512 -> request.checksumSHA512();
+        case MD5 -> request.checksumMD5();
+        };
+    }
+
+    /** The value a part named by a completion carries, or null. */
+    @Nullable
+    public String value(CompletedPart part) {
+        return switch (this) {
+        case CRC32 -> part.checksumCRC32();
+        case CRC32C -> part.checksumCRC32C();
+        case CRC64NVME -> part.checksumCRC64NVME();
+        case SHA1 -> part.checksumSHA1();
+        case SHA256 -> part.checksumSHA256();
+        case SHA512 -> part.checksumSHA512();
+        case MD5 -> part.checksumMD5();
+        };
+    }
+
+    /**
+     * The finished object's checksum a completion handed to the store
+     * states, or null.
+     */
+    @Nullable
+    public String value(software.amazon.awssdk.services.s3.model
+            .CompleteMultipartUploadRequest request) {
+        return switch (this) {
+        case CRC32 -> request.checksumCRC32();
+        case CRC32C -> request.checksumCRC32C();
+        case CRC64NVME -> request.checksumCRC64NVME();
+        case SHA1 -> request.checksumSHA1();
+        case SHA256 -> request.checksumSHA256();
+        case SHA512 -> request.checksumSHA512();
+        case MD5 -> request.checksumMD5();
+        };
+    }
+
+    /** Report a part's recorded checksum in a listing of the parts. */
+    public Part.Builder setOn(Part.Builder builder, String value) {
+        return switch (this) {
+        case CRC32 -> builder.checksumCRC32(value);
+        case CRC32C -> builder.checksumCRC32C(value);
+        case CRC64NVME -> builder.checksumCRC64NVME(value);
+        case SHA1 -> builder.checksumSHA1(value);
+        case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
+        };
+    }
+
+    /**
+     * Answer the finished object's checksum from a store that made it from
+     * the part checksums it recorded.
+     */
+    public CompleteMultipartUploadResponse.Builder setOn(
+            CompleteMultipartUploadResponse.Builder builder, String value) {
+        return switch (this) {
+        case CRC32 -> builder.checksumCRC32(value);
+        case CRC32C -> builder.checksumCRC32C(value);
+        case CRC64NVME -> builder.checksumCRC64NVME(value);
+        case SHA1 -> builder.checksumSHA1(value);
+        case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
         };
     }
 
@@ -207,6 +333,8 @@ public enum FlexChecksum {
         case CRC64NVME -> builder.checksumCRC64NVME(value);
         case SHA1 -> builder.checksumSHA1(value);
         case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
         };
     }
 
@@ -224,6 +352,8 @@ public enum FlexChecksum {
         case CRC64NVME -> builder.checksumCRC64NVME(value);
         case SHA1 -> builder.checksumSHA1(value);
         case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
         };
     }
 
@@ -239,6 +369,28 @@ public enum FlexChecksum {
         case CRC64NVME -> builder.checksumCRC64NVME(value);
         case SHA1 -> builder.checksumSHA1(value);
         case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
+        };
+    }
+
+    /**
+     * Carry the finished object's checksum on the completion request, for a
+     * store that judges it itself.
+     */
+    public software.amazon.awssdk.services.s3.model
+            .CompleteMultipartUploadRequest.Builder setOn(
+            software.amazon.awssdk.services.s3.model
+                    .CompleteMultipartUploadRequest.Builder builder,
+            String value) {
+        return switch (this) {
+        case CRC32 -> builder.checksumCRC32(value);
+        case CRC32C -> builder.checksumCRC32C(value);
+        case CRC64NVME -> builder.checksumCRC64NVME(value);
+        case SHA1 -> builder.checksumSHA1(value);
+        case SHA256 -> builder.checksumSHA256(value);
+        case SHA512 -> builder.checksumSHA512(value);
+        case MD5 -> builder.checksumMD5(value);
         };
     }
 
@@ -253,7 +405,8 @@ public enum FlexChecksum {
             PutObjectRequest.Builder builder) {
         return builder.checksumCRC32(null).checksumCRC32C(null)
                 .checksumCRC64NVME(null).checksumSHA1(null)
-                .checksumSHA256(null);
+                .checksumSHA256(null).checksumSHA512(null)
+                .checksumMD5(null);
     }
 
     /** As {@link #clearOn(PutObjectRequest.Builder)}, for one part. */
@@ -261,7 +414,71 @@ public enum FlexChecksum {
             UploadPartRequest.Builder builder) {
         return builder.checksumCRC32(null).checksumCRC32C(null)
                 .checksumCRC64NVME(null).checksumSHA1(null)
-                .checksumSHA256(null);
+                .checksumSHA256(null).checksumSHA512(null)
+                .checksumMD5(null);
+    }
+
+    /** Drop stored checksums when the response body has been transformed. */
+    public static GetObjectResponse.Builder clearOn(
+            GetObjectResponse.Builder builder) {
+        return builder.checksumCRC32(null).checksumCRC32C(null)
+                .checksumCRC64NVME(null).checksumSHA1(null)
+                .checksumSHA256(null).checksumSHA512(null)
+                .checksumMD5(null).checksumType((String) null);
+    }
+
+    /** As {@link #clearOn(GetObjectResponse.Builder)}, for object metadata. */
+    public static HeadObjectResponse.Builder clearOn(
+            HeadObjectResponse.Builder builder) {
+        return builder.checksumCRC32(null).checksumCRC32C(null)
+                .checksumCRC64NVME(null).checksumSHA1(null)
+                .checksumSHA256(null).checksumSHA512(null)
+                .checksumMD5(null).checksumType((String) null);
+    }
+
+    /**
+     * A read's response without any checksum, neither the store's own nor
+     * one persisted in user metadata, for a body that is not the bytes
+     * either describes.
+     */
+    public static GetObjectResponse.Builder withoutChecksums(
+            GetObjectResponse response) {
+        var kept = new LinkedHashMap<String, String>();
+        for (var entry : response.metadata().entrySet()) {
+            if (!entry.getKey().regionMatches(/*ignoreCase=*/ true, 0,
+                    METADATA_PREFIX, 0, METADATA_PREFIX.length())) {
+                kept.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return clearOn(response.toBuilder()).metadata(kept);
+    }
+
+    /**
+     * The user metadata a copy that replaces its source's lands with: what
+     * the request gave, and the checksum persisted with the source.  The
+     * bytes are the source's whatever the directive, so their checksum is
+     * the copy's too, as it is on S3; dropped with the rest of the source's
+     * metadata, an object lost its checksum when its metadata was edited in
+     * place.  The request's own entries under the reserved prefix never get
+     * this far.
+     */
+    public static Map<String, String> withChecksumsOf(
+            @Nullable Map<String, ? extends @Nullable String> source,
+            @Nullable Map<String, String> replacement) {
+        var metadata = new LinkedHashMap<String, String>();
+        if (replacement != null) {
+            metadata.putAll(replacement);
+        }
+        if (source != null) {
+            for (var entry : source.entrySet()) {
+                String value = entry.getValue();
+                if (value != null &&
+                        fromMetadataKey(entry.getKey()) != null) {
+                    metadata.put(entry.getKey(), value);
+                }
+            }
+        }
+        return metadata;
     }
 
     /** User-metadata key persisting this checksum with the object. */
@@ -270,7 +487,7 @@ public enum FlexChecksum {
     }
 
     /** Base64 of a digest already in AWS wire form. */
-    String encodeRaw(byte[] digest) {
+    public String encodeRaw(byte[] digest) {
         return Base64.getEncoder().encodeToString(digest);
     }
 
@@ -354,17 +571,24 @@ public enum FlexChecksum {
     @Nullable
     public static FlexChecksum fromAlgorithmName(String name) {
         for (FlexChecksum checksum : values()) {
-            if (checksum.name().equalsIgnoreCase(name)) {
+            if (Ascii.equalsIgnoreCase(checksum.name(), name)) {
                 return checksum;
             }
         }
         return null;
     }
 
+    /**
+     * The checksum a header, trailer or form field of this name carries, or
+     * null.  Matched as ASCII, as are the two lookups beside this one:
+     * String.equalsIgnoreCase folds Unicode too -- U+017F LATIN SMALL LETTER
+     * LONG S equals "s" -- and so takes for a checksum a name that everything
+     * else comparing names takes for a different one.
+     */
     @Nullable
     public static FlexChecksum fromHeaderName(String header) {
         for (FlexChecksum checksum : values()) {
-            if (checksum.header().equalsIgnoreCase(header)) {
+            if (Ascii.equalsIgnoreCase(checksum.header(), header)) {
                 return checksum;
             }
         }
@@ -374,7 +598,7 @@ public enum FlexChecksum {
     @Nullable
     public static FlexChecksum fromMetadataKey(String key) {
         for (FlexChecksum checksum : values()) {
-            if (checksum.metadataKey().equalsIgnoreCase(key)) {
+            if (Ascii.equalsIgnoreCase(checksum.metadataKey(), key)) {
                 return checksum;
             }
         }

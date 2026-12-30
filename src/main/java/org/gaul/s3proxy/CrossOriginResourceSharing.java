@@ -26,6 +26,7 @@ import java.util.regex.Pattern;
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
 
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,8 +47,11 @@ public final class CrossOriginResourceSharing {
     private final String allowedHeadersRaw;
     private final String exposedHeadersRaw;
     private final boolean anyOriginAllowed;
-    // Enforce ordering of values
     private final List<Pattern> allowedOrigins;
+    // Pattern has no value equality, so equals and hashCode compare the
+    // origins by their source strings, without order like isOriginAllowed.
+    private final Set<String> allowedOriginPatterns;
+    // Enforce ordering of values
     private final List<String> allowedMethods;
     private final List<String> allowedHeaders;
     private final List<String> exposedHeaders;
@@ -60,10 +64,11 @@ public final class CrossOriginResourceSharing {
             List.of(EXPOSE_ALL_HEADERS), "");
     }
 
-    public CrossOriginResourceSharing(List<String> allowedOrigins,
-            List<String> allowedMethods,
-            List<String> allowedHeaders,
-            List<String> exposedHeaders,
+    public CrossOriginResourceSharing(
+            @Nullable List<String> allowedOrigins,
+            @Nullable List<String> allowedMethods,
+            @Nullable List<String> allowedHeaders,
+            @Nullable List<String> exposedHeaders,
             String allowCredentials) {
         Set<Pattern> allowedPattern = new HashSet<Pattern>();
         boolean anyOriginAllowed = false;
@@ -80,6 +85,11 @@ public final class CrossOriginResourceSharing {
         }
         this.anyOriginAllowed = anyOriginAllowed;
         this.allowedOrigins = List.copyOf(allowedPattern);
+        Set<String> originPatterns = new HashSet<>();
+        for (Pattern pattern : allowedPattern) {
+            originPatterns.add(pattern.pattern());
+        }
+        this.allowedOriginPatterns = Set.copyOf(originPatterns);
 
         if (allowedMethods == null) {
             this.allowedMethods = List.of();
@@ -224,7 +234,7 @@ public final class CrossOriginResourceSharing {
     }
 
     @Override
-    public boolean equals(Object object) {
+    public boolean equals(@Nullable Object object) {
         if (this == object) {
             return true;
         }
@@ -232,14 +242,19 @@ public final class CrossOriginResourceSharing {
             return false;
         }
 
-        return this.allowedOrigins.equals(that.allowedOrigins) &&
+        return this.anyOriginAllowed == that.anyOriginAllowed &&
+                this.allowedOriginPatterns.equals(
+                        that.allowedOriginPatterns) &&
                 this.allowedMethodsRaw.equals(that.allowedMethodsRaw) &&
-                this.allowedHeadersRaw.equals(that.allowedHeadersRaw);
+                this.allowedHeadersRaw.equals(that.allowedHeadersRaw) &&
+                this.exposedHeadersRaw.equals(that.exposedHeadersRaw) &&
+                isAllowCredentials() == that.isAllowCredentials();
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(this.allowedOrigins, this.allowedMethodsRaw,
-                this.allowedHeadersRaw);
+        return Objects.hash(this.anyOriginAllowed, this.allowedOriginPatterns,
+                this.allowedMethodsRaw, this.allowedHeadersRaw,
+                this.exposedHeadersRaw, isAllowCredentials());
     }
 }

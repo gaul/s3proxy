@@ -42,10 +42,11 @@ import org.junit.jupiter.api.Test;
  * resource, so one left out rides along uncovered: the signature verifies
  * without it, yet the dispatcher still branches on it.  That is the V2 face
  * of the unsigned x-amz-* header flaw -- a signature good for one operation
- * made good for another -- and it reaches the two parameters that select an
- * operation and postdate SigV2, "?attributes" and "?encryption".  Signing
- * them turns the injection into a signature mismatch while a URL that signed
- * the parameter still performs the operation it named.
+ * made good for another -- and it reaches the parameters that select an
+ * operation and postdate SigV2: "?attributes" and "?encryption", and the
+ * object-lock and bucket access subresources.  Signing them turns the
+ * injection into a signature mismatch while a URL that signed the parameter
+ * still performs the operation it named.
  */
 public final class V2SubresourceInjectionTest {
     private static final String CONTENT = "the-object-body";
@@ -126,6 +127,24 @@ public final class V2SubresourceInjectionTest {
     }
 
     /**
+     * A URL signed to read an object, replayed with "?tagging" appended,
+     * would answer GetObjectTagging instead -- and on aws-s3 the tags
+     * would be the object's real ones.  Signed, it is answered.
+     */
+    @Test
+    public void testTaggingInjectionRejected() throws Exception {
+        String object = "/" + container + "/" + KEY;
+        HttpResponse<String> response = get(presign(object,
+                /*subresource=*/ null) + "&tagging");
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.body()).contains("SignatureDoesNotMatch");
+
+        response = get(presign(object, "tagging") + "&tagging");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("<TagSet");
+    }
+
+    /**
      * The same injection at the bucket level: a URL signed to list a bucket
      * would answer GetBucketEncryption instead.
      */
@@ -152,16 +171,133 @@ public final class V2SubresourceInjectionTest {
     }
 
     /**
-     * A V2 presigned GET, signing the given path and, when named, the one
-     * subresource alongside it -- the canonicalized resource S3Proxy builds
+     * The subresources that select an object-lock or bucket access
+     * operation, injected into URLs signed to upload an object or to write a
+     * bucket.  Unsigned, they reached the store with a body of the holder's
+     * choosing: a COMPLIANCE retention or a legal hold on the object, a
+     * default retention for the bucket, its public access block lifted, its
+     * object ownership changed.  Only the aws-s3-sdk backend implements
+     * these, so the transient store here answers a signed one 501; what
+     * matters is that an injected one is refused before it gets that far.
+     */
+    @Test
+    public void testObjectLockAndAccessInjectionRejected() throws Exception {
+        String object = "/" + container + "/" + KEY;
+        String bucket = "/" + container;
+        for (String[] target : new String[][] {
+                {object, "retention"},
+                {object, "legal-hold"},
+                {bucket, "object-lock"},
+                {bucket, "publicAccessBlock"},
+                {bucket, "ownershipControls"}}) {
+            String path = target[0];
+            String subresource = target[1];
+            HttpResponse<String> response = put(presign("PUT", path,
+                    /*subresource=*/ null) + "&" + subresource);
+            assertThat(response.statusCode()).as(subresource).isEqualTo(403);
+            assertThat(response.body()).as(subresource)
+                    .contains("SignatureDoesNotMatch");
+
+            response = put(presign("PUT", path, subresource) + "&" +
+                    subresource);
+            assertThat(response.body()).as(subresource)
+                    .doesNotContain("SignatureDoesNotMatch");
+        }
+        assertThat(get(presign(object, /*subresource=*/ null)).body())
+                .isEqualTo(CONTENT);
+    }
+
+    /**
+     * V2 signs subresource values decoded and unescaped, so a value may not
+     * spell out another subresource: folding uploadId into partNumber drops
+     * the parameter without changing the string to sign, and a URL signed to
+     * upload one part would replace the finished object instead.
+     */
+    @Test
+    public void testUploadPartUrlCannotPutObject() throws Exception {
+        String path = "/" + container + "/" + KEY;
+        HttpResponse<String> response = httpClient.send(
+                HttpRequest.newBuilder(URI.create(
+                        presign("POST", path, "uploads") + "&uploads"))
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        String body = response.body();
+        String uploadId = body.substring(
+                body.indexOf("<UploadId>") + "<UploadId>".length(),
+                body.indexOf("</UploadId>"));
+
+        String url = presign("PUT", path,
+                "partNumber=1&uploadId=" + uploadId);
+        response = put(url + "&partNumber=1&uploadId=" + uploadId);
+        assertThat(response.statusCode()).isEqualTo(200);
+
+        response = put(url + "&partNumber=1%26uploadId%3D" + uploadId);
+        assertThat(response.statusCode()).isEqualTo(403);
+
+        response = get(presign(path, /*subresource=*/ null));
+        assertThat(response.body()).isEqualTo(CONTENT);
+
+        response = httpClient.send(
+                HttpRequest.newBuilder(URI.create(
+                        presign("DELETE", path, "uploadId=" + uploadId) +
+                        "&uploadId=" + uploadId))
+                        .DELETE().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(204);
+    }
+
+    /** The same folding between two subresources of a GetObject. */
+    @Test
+    public void testFoldedSubresourceRejected() throws Exception {
+        String url = presign("/" + container + "/" + KEY,
+                "response-content-language=en" +
+                "&response-content-type=text/plain");
+        HttpResponse<String> response = get(url +
+                "&response-content-language=en" +
+                "&response-content-type=text/plain");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("Content-Type"))
+                .hasValue("text/plain");
+
+        response = get(url + "&response-content-language=" +
+                "en%26response-content-type%3Dtext/plain");
+        assertThat(response.statusCode()).isEqualTo(403);
+    }
+
+    /**
+     * An ampersand that introduces no signed subresource has only one reading
+     * and keeps working.
+     */
+    @Test
+    public void testAmpersandInSubresourceValueAccepted() throws Exception {
+        HttpResponse<String> response = get(presign(
+                "/" + container + "/" + KEY,
+                "response-content-disposition=attachment; filename=\"a&b\"") +
+                "&response-content-disposition=" +
+                "attachment%3B%20filename%3D%22a%26b%22");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("Content-Disposition"))
+                .hasValue("attachment; filename=\"a&b\"");
+    }
+
+    /**
+     * A V2 presigned GET, signing the given path and, when named, the
+     * subresources alongside it -- the canonicalized resource S3Proxy builds
      * for a query-authenticated request.
      */
     private String presign(String path, String subresource) throws Exception {
+        return presign("GET", path, subresource);
+    }
+
+    private String presign(String method, String path, String subresource)
+            throws Exception {
         long expires = System.currentTimeMillis() / 1000 + 3600;
         String resource = subresource == null ? path :
                 path + "?" + subresource;
         String stringToSign = String.join("\n",
-                "GET", "", "", Long.toString(expires), resource);
+                method, "", "", Long.toString(expires), resource);
         Mac mac = Mac.getInstance("HmacSHA1");
         mac.init(new SecretKeySpec(credential.getBytes(
                 StandardCharsets.UTF_8), "HmacSHA1"));
@@ -178,6 +314,14 @@ public final class V2SubresourceInjectionTest {
     private HttpResponse<String> get(String url) throws Exception {
         return httpClient.send(
                 HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> put(String url) throws Exception {
+        return httpClient.send(
+                HttpRequest.newBuilder(URI.create(url))
+                        .PUT(HttpRequest.BodyPublishers.ofString("replaced"))
+                        .build(),
                 HttpResponse.BodyHandlers.ofString());
     }
 }

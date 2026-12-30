@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
@@ -178,6 +179,42 @@ public final class PostPolicyTest {
         policy.evaluate(fields("bucket", "buck"), 1024);
     }
 
+    /**
+     * Several ranges all have to hold, as any other conditions do, in
+     * whichever order the document lists them.  Keeping only the last would
+     * let a general cap undo the stricter range before it.
+     */
+    @Test
+    public void testEveryLengthRangeHasToHold() throws Exception {
+        String strict = "[\"content-length-range\", 512, 1024]";
+        String lax = "[\"content-length-range\", 0, 1048576]";
+        for (String ranges : List.of(strict + "," + lax, lax + "," + strict)) {
+            PostPolicy policy = parse(policy(
+                    "{\"bucket\": \"buck\"}," + ranges));
+            assertCode(() -> policy.evaluate(fields("bucket", "buck"), 511),
+                    S3ErrorCode.ENTITY_TOO_SMALL);
+            policy.evaluate(fields("bucket", "buck"), 512);
+            policy.evaluate(fields("bucket", "buck"), 1024);
+            assertCode(() -> policy.evaluate(fields("bucket", "buck"), 1025),
+                    S3ErrorCode.ENTITY_TOO_LARGE);
+        }
+    }
+
+    /** Ranges with nothing in common admit no length at all. */
+    @Test
+    public void testDisjointLengthRangesAdmitNothing() throws Exception {
+        PostPolicy policy = parse(policy(
+                "{\"bucket\": \"buck\"}," +
+                "[\"content-length-range\", 0, 10]," +
+                "[\"content-length-range\", 20, 30]"));
+        assertCode(() -> policy.evaluate(fields("bucket", "buck"), 5),
+                S3ErrorCode.ENTITY_TOO_SMALL);
+        assertCode(() -> policy.evaluate(fields("bucket", "buck"), 15),
+                S3ErrorCode.ENTITY_TOO_SMALL);
+        assertCode(() -> policy.evaluate(fields("bucket", "buck"), 25),
+                S3ErrorCode.ENTITY_TOO_LARGE);
+    }
+
     /** Every way a document can fail to be one, all of them 400. */
     @Test
     public void testMalformedDocumentsAreBadRequests() {
@@ -219,6 +256,21 @@ public final class PostPolicyTest {
                 S3ErrorCode.INVALID_POLICY_DOCUMENT);
     }
 
+    /**
+     * A bound past what a long holds is as invalid as a negative one.  JSON
+     * has no limit on an integer's size, and Jackson answered the request
+     * for a long with an exception the handler did not expect: a 500.
+     */
+    @Test
+    public void testLengthBoundBeyondLongIsInvalid() throws Exception {
+        assertCode(() -> parse(policy(
+                "[\"content-length-range\", 0, 99999999999999999999]")),
+                S3ErrorCode.INVALID_POLICY_DOCUMENT);
+        assertCode(() -> parse(policy(
+                "[\"content-length-range\", 99999999999999999999, 0]")),
+                S3ErrorCode.INVALID_POLICY_DOCUMENT);
+    }
+
     /** Some form builders quote the bounds; S3 takes them either way. */
     @Test
     public void testQuotedLengthBounds() throws Exception {
@@ -240,6 +292,55 @@ public final class PostPolicyTest {
                 "{\"bucket\": \"buck\"}," +
                 "[\"starts-with\", \"$tagging\", \"\"]"));
         policy.evaluate(fields("bucket", "buck", "tagging", "<Tagging/>"), 0);
+    }
+
+    /**
+     * A Content-Type holding commas is a list, and a starts-with has to hold
+     * for every member of it rather than for the string as a whole: a browser
+     * takes the last member for the type of what it is served, so a prefix
+     * met only by the first would let a policy for video/ store a page.
+     */
+    @Test
+    public void testStartsWithHoldsForEveryContentTypeInAList()
+            throws Exception {
+        PostPolicy policy = parse(policy(
+                "{\"bucket\": \"buck\"}," +
+                "[\"starts-with\", \"$Content-Type\", \"video/\"]," +
+                "[\"starts-with\", \"$x-amz-meta-foo\", \"video/\"]"));
+        policy.evaluate(fields("bucket", "buck",
+                "content-type", "video/mp4",
+                "x-amz-meta-foo", "video/mp4"), 0);
+        policy.evaluate(fields("bucket", "buck",
+                "content-type", "video/mp4,video/webm",
+                "x-amz-meta-foo", "video/mp4"), 0);
+        policy.evaluate(fields("bucket", "buck",
+                "content-type", "video/mp4, video/webm",
+                "x-amz-meta-foo", "video/mp4"), 0);
+        for (String contentType : List.of(
+                "text/html",
+                "video/mp4,text/html",
+                "video/mp4, text/html",
+                "video/mp4,video/webm,text/html",
+                "video/mp4,")) {
+            assertCode(() -> policy.evaluate(fields("bucket", "buck",
+                    "content-type", contentType,
+                    "x-amz-meta-foo", "video/mp4"), 0),
+                    S3ErrorCode.ACCESS_DENIED);
+        }
+        // Only Content-Type is a list; any other field is one string.
+        policy.evaluate(fields("bucket", "buck",
+                "content-type", "video/mp4",
+                "x-amz-meta-foo", "video/mp4,text/html"), 0);
+
+        // eq never was a prefix, and names the whole value.
+        PostPolicy exact = parse(policy(
+                "{\"bucket\": \"buck\"}," +
+                "{\"Content-Type\": \"video/mp4,video/webm\"}"));
+        exact.evaluate(fields("bucket", "buck",
+                "content-type", "video/mp4,video/webm"), 0);
+        assertCode(() -> exact.evaluate(fields("bucket", "buck",
+                "content-type", "video/mp4"), 0),
+                S3ErrorCode.ACCESS_DENIED);
     }
 
     /** A $ in a value is literal, not a reference to anything. */

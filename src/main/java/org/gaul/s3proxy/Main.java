@@ -26,8 +26,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -40,6 +43,7 @@ import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.gaul.s3proxy.middleware.GlobBlobStoreLocator;
 import org.gaul.s3proxy.middleware.Middlewares;
+import org.jspecify.annotations.Nullable;
 import org.kohsuke.args4j.CmdLineException;
 import org.kohsuke.args4j.CmdLineParser;
 import org.kohsuke.args4j.Option;
@@ -50,6 +54,12 @@ public final class Main {
     private static final Logger logger = LoggerFactory.getLogger(Main.class);
     private Main() {
         throw new AssertionError("intentionally not implemented");
+    }
+
+    static String multipleConfigurationsError(List<String> differingProperties) {
+        return "Multiple configurations require" +
+                " identical s3proxy properties; differing properties: " +
+                String.join(", ", differingProperties);
     }
 
     private static final class Options {
@@ -77,8 +87,9 @@ public final class Main {
         }
 
         if (options.version) {
-            System.err.println(
-                    Main.class.getPackage().getImplementationVersion());
+            Package pkg = Main.class.getPackage();
+            System.err.println(pkg == null ? null :
+                    pkg.getImplementationVersion());
             System.exit(0);
         } else if (options.properties.isEmpty()) {
             usage(parser);
@@ -90,6 +101,11 @@ public final class Main {
                 .<PathMatcher, GlobBlobStoreLocator.GlobTarget>builder();
         Set<String> locatorGlobs = new HashSet<>();
         Set<String> parsedIdentities = new HashSet<>();
+        Map<String, String> parsedCredentials = new HashMap<>();
+        // With anonymous access, a bucket which no bucket locator matches
+        // belongs to the first file without one, i.e., the file written for
+        // such buckets, and not to a file which names the buckets it serves.
+        BlobStore anonymousBlobStore = null;
         for (var path : options.properties) {
             var properties = new Properties();
             try (var is = Files.newInputStream(path)) {
@@ -100,17 +116,23 @@ public final class Main {
             BlobStore blobStore;
             try {
                 blobStore = createBlobStore(properties);
+                blobStore = Middlewares.wrap(blobStore, properties,
+                        Main::createBlobStore);
             } catch (IllegalArgumentException e) {
                 System.err.println(e.getMessage());
                 System.exit(1);
                 throw e;
             }
 
-            blobStore = Middlewares.wrap(blobStore, properties,
-                    Main::createBlobStore);
-
             String s3ProxyAuthorizationString = properties.getProperty(
                     S3ProxyConstants.PROPERTY_AUTHORIZATION);
+
+            if (s3ProxyAuthorizationString == null) {
+                System.err.println("Properties file must contain: " +
+                        S3ProxyConstants.PROPERTY_AUTHORIZATION);
+                System.exit(1);
+                throw new IllegalStateException();
+            }
 
             String localIdentity = null;
             if (AuthenticationType.fromString(s3ProxyAuthorizationString) !=
@@ -119,14 +141,39 @@ public final class Main {
                         S3ProxyConstants.PROPERTY_IDENTITY);
                 String localCredential = properties.getProperty(
                         S3ProxyConstants.PROPERTY_CREDENTIAL);
+                // an empty value is a missing one, see S3Proxy.Builder
+                if (Strings.isNullOrEmpty(localIdentity) ||
+                        Strings.isNullOrEmpty(localCredential)) {
+                    System.err.println("Must specify both " +
+                            S3ProxyConstants.PROPERTY_IDENTITY + " and " +
+                            S3ProxyConstants.PROPERTY_CREDENTIAL +
+                            " when using authentication");
+                    System.exit(1);
+                    throw new IllegalStateException();
+                }
+                try {
+                    checkSameCredential(parsedCredentials, localIdentity,
+                            localCredential);
+                } catch (IllegalArgumentException e) {
+                    System.err.println(e.getMessage());
+                    System.exit(1);
+                    throw e;
+                }
                 if (parsedIdentities.add(localIdentity)) {
                     locators.put(localIdentity,
                             new AccessGrant(localCredential, blobStore));
                 }
             }
+            boolean hasBucketLocator = false;
             for (String key : properties.stringPropertyNames()) {
                 if (key.startsWith(S3ProxyConstants.PROPERTY_BUCKET_LOCATOR)) {
-                    String bucketLocator = properties.getProperty(key);
+                    hasBucketLocator = true;
+                    // GlobBlobStoreLocator matches the lower-case spelling
+                    // of a bucket, so that every spelling of it has the
+                    // same owner.
+                    String bucketLocator = requireNonNull(
+                            properties.getProperty(key))
+                            .toLowerCase(Locale.ROOT);
                     if (locatorGlobs.add(bucketLocator)) {
                         globLocators.put(
                                 FileSystems.getDefault().getPathMatcher(
@@ -141,16 +188,30 @@ public final class Main {
                     }
                 }
             }
+            if (localIdentity == null && !hasBucketLocator &&
+                    anonymousBlobStore == null) {
+                anonymousBlobStore = blobStore;
+            }
 
-            S3Proxy.Builder s3ProxyBuilder2 = S3Proxy.Builder
-                    .fromProperties(properties)
-                    .blobStore(blobStore);
-
-            if (s3ProxyBuilder != null &&
-                    !s3ProxyBuilder.equals(s3ProxyBuilder2)) {
-                System.err.println("Multiple configurations require" +
-                        " identical s3proxy properties");
+            S3Proxy.Builder s3ProxyBuilder2;
+            try {
+                s3ProxyBuilder2 = S3Proxy.Builder
+                        .fromProperties(properties)
+                        .blobStore(blobStore);
+            } catch (IllegalArgumentException e) {
+                System.err.println(e.getMessage());
                 System.exit(1);
+                throw e;
+            }
+
+            if (s3ProxyBuilder != null) {
+                List<String> differingProperties =
+                        s3ProxyBuilder.differingProperties(s3ProxyBuilder2);
+                if (!differingProperties.isEmpty()) {
+                    System.err.println(multipleConfigurationsError(
+                            differingProperties));
+                    System.exit(1);
+                }
             }
             s3ProxyBuilder = s3ProxyBuilder2;
         }
@@ -168,7 +229,8 @@ public final class Main {
         var globLocator = globLocators.build();
         if (!locator.isEmpty() || !globLocator.isEmpty()) {
             s3Proxy.setBlobStoreLocator(
-                    new GlobBlobStoreLocator(locator, globLocator));
+                    new GlobBlobStoreLocator(locator, globLocator,
+                            anonymousBlobStore));
         }
 
         try {
@@ -192,20 +254,36 @@ public final class Main {
     }
 
 
+    /**
+     * Refuse an identity that a second properties file gives a different
+     * credential.  One identity has one secret: requests are verified
+     * against the first file's, so the second file's buckets would answer
+     * SignatureDoesNotMatch to the credential written beside them, and
+     * nothing at startup said why.
+     */
+    static void checkSameCredential(Map<String, String> credentials,
+            String identity, String credential) {
+        String previous = credentials.putIfAbsent(identity, credential);
+        if (previous != null && !previous.equals(credential)) {
+            throw new IllegalArgumentException("Multiple properties files" +
+                    " give the identity " + identity +
+                    " different values of " +
+                    S3ProxyConstants.PROPERTY_CREDENTIAL);
+        }
+    }
+
     private static PrintStream createLoggerErrorPrintStream() {
         return new PrintStream(System.err) {
             private final StringBuilder builder = new StringBuilder();
 
             @Override
-            @edu.umd.cs.findbugs.annotations.SuppressFBWarnings(
-                    "SLF4J_SIGN_ONLY_FORMAT")
-            public void print(final String string) {
+            public void print(final @Nullable String string) {
                 logger.error("{}", string);
             }
 
             @Override
             public void write(byte[] buf, int off, int len) {
-                for (int i = off; i < len; ++i) {
+                for (int i = off; i < off + len; ++i) {
                     char ch = (char) buf[i];
                     if (ch == '\n') {
                         if (builder.length() != 0) {
@@ -232,6 +310,7 @@ public final class Main {
                     "Properties file must contain: " +
                     Constants.PROPERTY_PROVIDER);
             System.exit(1);
+            throw new IllegalStateException();
         }
 
         // Resolve here as well as in BlobStores.create so that the branches

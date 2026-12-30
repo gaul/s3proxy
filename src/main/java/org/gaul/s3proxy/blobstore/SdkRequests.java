@@ -16,6 +16,8 @@
 
 package org.gaul.s3proxy.blobstore;
 
+import static java.util.Objects.requireNonNull;
+
 import java.util.Base64;
 import java.util.List;
 
@@ -24,11 +26,18 @@ import com.google.common.hash.HashCode;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.jspecify.annotations.Nullable;
 
+import software.amazon.awssdk.awscore.AwsRequest;
+import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
+import software.amazon.awssdk.core.interceptor.ExecutionAttribute;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
+import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
+import software.amazon.awssdk.utils.http.SdkHttpUtils;
 
 /**
  * Helpers for the SDK request types the {@link BlobStore} SPI consumes.
@@ -36,9 +45,35 @@ import software.amazon.awssdk.services.s3.model.UploadPartRequest;
  * emulate ranges parse it with {@link #parseRange}.
  */
 public final class SdkRequests {
+    private static final ExecutionAttribute<Boolean> ONLY_IF_PUBLIC_READ_MARK =
+            new ExecutionAttribute<>("S3ProxyOnlyIfPublicRead");
+
+    /**
+     * Rides on a read made for a caller who presented no credentials, as
+     * its override configuration: only an object granting AllUsers READ may
+     * answer it.  The frontend asks {@link BlobStore#getBlobAccess} first,
+     * but that and the read are two calls, and the object under a key can
+     * be replaced between them by one with an ACL of its own.  A store that
+     * can judge the object it opens therefore refuses such a read with a
+     * 403 unless that object is public-read; a store that cannot leaves the
+     * frontend's answer standing.  An execution attribute never reaches the
+     * wire, and survives a middleware's {@code toBuilder()}.
+     */
+    public static final AwsRequestOverrideConfiguration ONLY_IF_PUBLIC_READ =
+            AwsRequestOverrideConfiguration.builder()
+                    .putExecutionAttribute(ONLY_IF_PUBLIC_READ_MARK, true)
+                    .build();
 
     private SdkRequests() {
         throw new AssertionError("intentionally not implemented");
+    }
+
+    /** Whether a read carries {@link #ONLY_IF_PUBLIC_READ}. */
+    public static boolean onlyIfPublicRead(AwsRequest request) {
+        return request.overrideConfiguration()
+                .flatMap(configuration -> configuration.executionAttributes()
+                        .getOptionalAttribute(ONLY_IF_PUBLIC_READ_MARK))
+                .orElse(false);
     }
 
     /**
@@ -46,6 +81,43 @@ public final class SdkRequests {
      * range bytes=A- is (A, null).
      */
     public record ByteRange(@Nullable Long first, @Nullable Long last) {
+        /**
+         * Whether this range asks for the whole of an object of
+         * {@code size} bytes that is empty: a suffix of any length but
+         * zero.  HTTP counts it satisfiable, the whole representation
+         * standing in for a suffix longer than it, and S3 answers the
+         * empty object with a 200 and no Content-Range, since none can
+         * name a range of no bytes.  bytes=-0 selects nothing and stays
+         * unsatisfiable.  A store reads such a range as no range at all.
+         */
+        public boolean wholeOfEmpty(long size) {
+            return size == 0 && first == null && last != null && last > 0;
+        }
+
+        /**
+         * The first and last byte this range names of an object of
+         * {@code size} bytes, or null where it names the whole of an empty
+         * one.  Throws the 416 InvalidRange shape where it names none.
+         */
+        @Nullable
+        public ByteRange within(long size) {
+            if (wholeOfEmpty(size)) {
+                return null;
+            }
+            long from = first != null ? first :
+                    Math.max(0, size - requireNonNull(last));
+            long to = first == null || last == null ? size - 1 :
+                    Math.min(last, size - 1);
+            if (from > to) {
+                throw S3Exceptions.fromStatusCode(416);
+            }
+            return new ByteRange(from, to);
+        }
+
+        /** The Content-Range of a range {@link #within} answered. */
+        public String contentRange(long size) {
+            return "bytes " + first + "-" + last + "/" + size;
+        }
     }
 
     /** Formats a closed range request header. */
@@ -73,6 +145,41 @@ public final class SdkRequests {
         String contentMD5 = request.contentMD5();
         return contentMD5 == null ? null : HashCode.fromBytes(
                 Base64.getDecoder().decode(contentMD5));
+    }
+
+    /**
+     * A tag set as x-amz-tagging spells it, a URL query of keys and values,
+     * or null for no tags, which is what leaves a write untagged.
+     */
+    public static @Nullable String taggingHeader(List<Tag> tags) {
+        if (tags.isEmpty()) {
+            return null;
+        }
+        var header = new StringBuilder();
+        for (Tag tag : tags) {
+            if (header.length() > 0) {
+                header.append('&');
+            }
+            header.append(SdkHttpUtils.urlEncode(tag.key()))
+                    .append('=')
+                    .append(SdkHttpUtils.urlEncode(tag.value()));
+        }
+        return header.toString();
+    }
+
+    /** A request to delete {@code bucket} that asks nothing more. */
+    public static DeleteBucketRequest deleteBucketRequest(String bucket) {
+        return DeleteBucketRequest.builder().bucket(bucket).build();
+    }
+
+    /** A request to abort {@code mpu} that asks nothing more. */
+    public static AbortMultipartUploadRequest abortRequest(
+            MultipartUpload mpu) {
+        return AbortMultipartUploadRequest.builder()
+                .bucket(mpu.containerName())
+                .key(mpu.blobName())
+                .uploadId(mpu.id())
+                .build();
     }
 
     /** An unconditional completion request asserting {@code parts}. */

@@ -17,6 +17,7 @@
 package org.gaul.s3proxy;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -34,6 +35,7 @@ import com.google.common.net.HttpHeaders;
 import org.apache.http.HttpResponse;
 import org.apache.http.HttpStatus;
 import org.apache.http.client.methods.HttpGet;
+import org.apache.http.client.methods.HttpHead;
 import org.apache.http.client.methods.HttpOptions;
 import org.apache.http.config.Registry;
 import org.apache.http.config.RegistryBuilder;
@@ -77,6 +79,7 @@ public final class CrossOriginResourceSharingResponseTest {
     private String servicePath;
     private CloseableHttpClient httpClient;
     private URI presignedGET;
+    private URI presignedHEAD;
     private URI publicGET;
 
     @BeforeEach
@@ -110,6 +113,7 @@ public final class CrossOriginResourceSharingResponseTest {
 
         containerName = createRandomContainerName();
         info.getBlobStore().createContainer(containerName);
+        TestUtils.allowAcls(info.getBlobStore(), containerName);
 
         s3Client.putBucketAcl(b -> b.bucket(containerName)
                 .acl(BucketCannedACL.PUBLIC_READ));
@@ -132,6 +136,10 @@ public final class CrossOriginResourceSharingResponseTest {
                             .getObjectRequest(b -> b.bucket(containerName)
                                     .key(blobName))
                             .build()).url().toURI();
+            presignedHEAD = presigner.presignHeadObject(b -> b
+                    .signatureDuration(Duration.ofHours(1))
+                    .headObjectRequest(h -> h.bucket(containerName)
+                            .key(blobName))).url().toURI();
         }
 
         publicGET = URI.create(s3EndpointUri + "/" + containerName + "/" +
@@ -342,6 +350,44 @@ public final class CrossOriginResourceSharingResponseTest {
     }
 
     /**
+     * The configured methods bind the actual request, not only the
+     * preflight: a browser sends no preflight for a simple GET, HEAD or POST
+     * and reads Access-Control-Allow-Origin alone.  The rules here allow GET
+     * and PUT, so a HEAD from an allowed origin is answered but not shared.
+     */
+    @Test
+    public void testCorsActualDisallowedMethod() throws Exception {
+        var request = new HttpHead(presignedHEAD);
+        request.setHeader(HttpHeaders.ORIGIN, "https://example.com");
+        HttpResponse response = httpClient.execute(request);
+        assertThat(response.getStatusLine().getStatusCode())
+                .isEqualTo(HttpStatus.SC_OK);
+        assertThat(response.containsHeader(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isFalse();
+        assertThat(response.containsHeader(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS)).isFalse();
+        assertThat(response.getFirstHeader(HttpHeaders.VARY).getValue())
+                .isEqualTo(HttpHeaders.ORIGIN);
+    }
+
+    /** Nor does an error to a method the rules do not allow name it. */
+    @Test
+    public void testCorsActualErrorDisallowedMethod() throws Exception {
+        // The bucket must be public for an anonymous read to get as far as
+        // the missing key, and NTFS has nowhere to keep that.
+        assumeTrue(!TestUtils.filesystemOnWindows());
+        var request = new HttpHead(URI.create(publicGET + "-missing"));
+        request.setHeader(HttpHeaders.ORIGIN, "https://example.com");
+        HttpResponse response = httpClient.execute(request);
+        assertThat(response.getStatusLine().getStatusCode())
+                .isEqualTo(HttpStatus.SC_NOT_FOUND);
+        assertThat(response.containsHeader(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isFalse();
+        assertThat(response.getFirstHeader(HttpHeaders.VARY).getValue())
+                .isEqualTo(HttpHeaders.ORIGIN);
+    }
+
+    /**
      * An error must name the origin too.  A browser refuses a cross-origin
      * response that does not, so without these headers the page is told
      * "No 'Access-Control-Allow-Origin' header is present" and never sees
@@ -349,6 +395,9 @@ public final class CrossOriginResourceSharingResponseTest {
      */
     @Test
     public void testCorsActualErrorNoSuchKey() throws Exception {
+        // The bucket must be public for an anonymous read to get as far as
+        // the missing key, and NTFS has nowhere to keep that.
+        assumeTrue(!TestUtils.filesystemOnWindows());
         var request = new HttpGet(URI.create(publicGET + "-missing"));
         request.setHeader(HttpHeaders.ORIGIN, "https://example.com");
         HttpResponse response = httpClient.execute(request);
@@ -382,6 +431,9 @@ public final class CrossOriginResourceSharingResponseTest {
     /** An origin no rule allows is still named by none of them. */
     @Test
     public void testCorsActualErrorDisallowedOrigin() throws Exception {
+        // The bucket must be public for an anonymous read to get as far as
+        // the missing key, and NTFS has nowhere to keep that.
+        assumeTrue(!TestUtils.filesystemOnWindows());
         var request = new HttpGet(URI.create(publicGET + "-missing"));
         request.setHeader(HttpHeaders.ORIGIN, "https://disallowed.example.org");
         HttpResponse response = httpClient.execute(request);
@@ -392,6 +444,32 @@ public final class CrossOriginResourceSharingResponseTest {
         // ... and a cache must not replay it to one that is
         assertThat(response.getFirstHeader(HttpHeaders.VARY).getValue())
                 .isEqualTo(HttpHeaders.ORIGIN);
+    }
+
+    /**
+     * s3proxy-cors.conf escapes the dots of its origins with one backslash,
+     * which the properties format drops.  They must still match only a dot,
+     * or https://.+\.example\.com allows a domain of its own.
+     */
+    @Test
+    public void testCorsLookAlikeOrigin() throws Exception {
+        var preflight = new HttpOptions(presignedGET);
+        preflight.setHeader(HttpHeaders.ORIGIN, "https://attackerexample.com");
+        preflight.setHeader(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "GET");
+        HttpResponse response = httpClient.execute(preflight);
+        assertThat(response.getStatusLine().getStatusCode())
+                .isEqualTo(HttpStatus.SC_FORBIDDEN);
+        assertThat(response.containsHeader(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isFalse();
+        preflight.reset();
+
+        var request = new HttpGet(presignedGET);
+        request.setHeader(HttpHeaders.ORIGIN, "https://attackerexample.com");
+        response = httpClient.execute(request);
+        assertThat(response.getStatusLine().getStatusCode())
+                .isEqualTo(HttpStatus.SC_OK);
+        assertThat(response.containsHeader(
+                HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN)).isFalse();
     }
 
     /**

@@ -33,10 +33,15 @@ import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
+import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
@@ -46,29 +51,59 @@ import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketAclRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketAclResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
@@ -109,7 +144,8 @@ public final class AliasBlobStore extends ForwardingBlobStore {
             if (key.startsWith(S3ProxyConstants.PROPERTY_ALIAS_BLOBSTORE)) {
                 String virtualBucket = key.substring(
                         S3ProxyConstants.PROPERTY_ALIAS_BLOBSTORE.length() + 1);
-                String backendBucket = properties.getProperty(key);
+                String backendBucket = requireNonNull(
+                        properties.getProperty(key));
                 checkArgument(
                         !backendBuckets.containsKey(backendBucket),
                         "Backend bucket %s is aliased twice",
@@ -157,9 +193,81 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public GetBucketOwnershipControlsResponse getBucketOwnershipControls(
+            GetBucketOwnershipControlsRequest request) {
+        return delegate().getBucketOwnershipControls(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public PutBucketOwnershipControlsResponse putBucketOwnershipControls(
+            PutBucketOwnershipControlsRequest request) {
+        return delegate().putBucketOwnershipControls(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public DeleteBucketOwnershipControlsResponse deleteBucketOwnershipControls(
+            DeleteBucketOwnershipControlsRequest request) {
+        return delegate().deleteBucketOwnershipControls(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public GetPublicAccessBlockResponse getPublicAccessBlock(
+            GetPublicAccessBlockRequest request) {
+        return delegate().getPublicAccessBlock(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public PutPublicAccessBlockResponse putPublicAccessBlock(
+            PutPublicAccessBlockRequest request) {
+        return delegate().putPublicAccessBlock(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public DeletePublicAccessBlockResponse deletePublicAccessBlock(
+            DeletePublicAccessBlockRequest request) {
+        return delegate().deletePublicAccessBlock(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
     public GetBucketEncryptionResponse getBucketEncryption(
             GetBucketEncryptionRequest request) {
         return delegate().getBucketEncryption(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        return delegate().getBucketTagging(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        return delegate().putBucketTagging(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        return delegate().deleteBucketTagging(request.toBuilder()
                 .bucket(getContainer(request.bucket()))
                 .build());
     }
@@ -217,8 +325,12 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
-        delegate().deleteBucket(getContainer(container));
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
+        return delegate().deleteBucket(request.toBuilder()
+                .bucket(getContainer(container))
+                .build());
     }
 
     @Override
@@ -246,9 +358,40 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        return delegate().getObjectTagging(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        return delegate().putObjectTagging(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
+    public DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        return delegate().deleteObjectTagging(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
+    }
+
+    @Override
     public void setBlobAccess(String container, String name,
                               ObjectCannedACL access) {
         delegate().setBlobAccess(getContainer(container), name, access);
+    }
+
+    @Override
+    public boolean recordChecksumMetadata(String container, String name,
+            String eTag, String metadataKey, String value) {
+        return delegate().recordChecksumMetadata(getContainer(container),
+                name, eTag, metadataKey, value);
     }
 
     @Override
@@ -274,6 +417,15 @@ public final class AliasBlobStore extends ForwardingBlobStore {
                 .build());
     }
 
+    /** One batch for the backend bucket, rather than one delete a key. */
+    @Override
+    public DeleteObjectsResponse removeBlobs(DeleteObjectsRequest request) {
+        String container = getContainer(request.bucket());
+        return RenamedBatchDelete.removeBlobs(delegate(), request,
+                key -> container, key -> key,
+                () -> super.removeBlobs(request));
+    }
+
     @Override
     public CopyObjectResponse copyBlob(CopyObjectRequest request) {
         return delegate().copyBlob(request.toBuilder()
@@ -293,8 +445,9 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
-        delegate().abortMultipartUpload(getDelegateMpu(mpu));
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
+        return delegate().abortMultipartUpload(getDelegateMpu(mpu), request);
     }
 
     @Override
@@ -343,11 +496,40 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public ResponseInputStream<GetObjectResponse> getMultipartPart(
+            MultipartUpload mpu, int partNumber) {
+        return delegate().getMultipartPart(getDelegateMpu(mpu), partNumber);
+    }
+
+    @Override
+    public @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        return delegate().multipartChecksumAlgorithm(getDelegateMpu(mpu));
+    }
+
+    @Override
+    public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        return delegate().multipartChecksumType(getDelegateMpu(mpu));
+    }
+
+    @Override
     public List<software.amazon.awssdk.services.s3.model.MultipartUpload>
             listMultipartUploads(String container) {
         // The listing names only keys and upload ids; the container alias
         // applies to the request, not the entries.
         return delegate().listMultipartUploads(getContainer(container));
+    }
+
+    /**
+     * The listing names only keys and upload IDs; the container alias
+     * applies to the request, not the entries.
+     */
+    @Override
+    public ListMultipartUploadsResponse listMultipartUploads(
+            ListMultipartUploadsRequest request) {
+        return delegate().listMultipartUploads(request.toBuilder()
+                .bucket(getContainer(request.bucket()))
+                .build());
     }
     // Disable versioning: the alias mapping does not extend to the
     // versioned operations.
@@ -355,5 +537,4 @@ public final class AliasBlobStore extends ForwardingBlobStore {
     public boolean supportsVersioning() {
         return false;
     }
-
 }

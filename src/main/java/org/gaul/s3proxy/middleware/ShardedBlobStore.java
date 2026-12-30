@@ -47,11 +47,18 @@ import org.gaul.s3proxy.S3ProxyConstants;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.blobstore.SdkRequests;
+import org.gaul.s3proxy.blobstore.SdkResponses;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
+import org.gaul.s3proxy.checksum.FlexChecksum;
+import org.jspecify.annotations.Nullable;
 
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.BucketCannedACL;
+import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
@@ -61,16 +68,36 @@ import software.amazon.awssdk.services.s3.model.CreateBucketResponse;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketResponse;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketAclRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketAclResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
@@ -83,8 +110,16 @@ import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsResponse;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingResponse;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockResponse;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
@@ -151,13 +186,14 @@ final class ShardedBlobStore extends ForwardingBlobStore {
                             .formatted(allMissingShards));
         }
         var bucketsBuilder = new ImmutableMap.Builder<String, ShardedBucket>();
-        for (String bucket : shards.keySet()) {
+        for (var entry : shards.entrySet()) {
+            String bucket = entry.getKey();
             String prefix = prefixes.get(bucket);
             if (prefix == null) {
                 prefix = bucket;
             }
             bucketsBuilder.put(bucket, new ShardedBucket(prefix,
-                    shards.get(bucket)));
+                    entry.getValue()));
         }
         this.buckets = bucketsBuilder.build();
 
@@ -175,9 +211,10 @@ final class ShardedBlobStore extends ForwardingBlobStore {
             if (!matcher.matches()) {
                 continue;
             }
-            String bucket = matcher.group("bucket");
-            int shards = Integer.parseInt(properties.getProperty(key));
-            checkArgument(shards > 0 && shards < MAX_SHARDS,
+            String bucket = requireNonNull(matcher.group("bucket"));
+            int shards = Integer.parseInt(
+                    requireNonNull(properties.getProperty(key)));
+            checkArgument(shards > 0 && shards <= MAX_SHARDS,
                     "number of shards must be between 1 and 1000 for %s",
                         bucket);
             shardsMap.put(bucket, shards);
@@ -192,8 +229,8 @@ final class ShardedBlobStore extends ForwardingBlobStore {
             if (!matcher.matches()) {
                 continue;
             }
-            prefixesMap.put(matcher.group("bucket"),
-                    properties.getProperty(key));
+            prefixesMap.put(requireNonNull(matcher.group("bucket")),
+                    requireNonNull(properties.getProperty(key)));
         }
         return prefixesMap.build();
     }
@@ -336,7 +373,7 @@ final class ShardedBlobStore extends ForwardingBlobStore {
                 results.add(bucket);
                 continue;
             }
-            String prefix = matcher.group("prefix");
+            String prefix = requireNonNull(matcher.group("prefix"));
             String virtualBucketName = this.prefixMap.get(prefix);
             if (virtualBucketName == null) {
                 results.add(bucket);
@@ -397,10 +434,98 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public GetBucketOwnershipControlsResponse getBucketOwnershipControls(
+            GetBucketOwnershipControlsRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().getBucketOwnershipControls(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public PutBucketOwnershipControlsResponse putBucketOwnershipControls(
+            PutBucketOwnershipControlsRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().putBucketOwnershipControls(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public DeleteBucketOwnershipControlsResponse deleteBucketOwnershipControls(
+            DeleteBucketOwnershipControlsRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().deleteBucketOwnershipControls(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public GetPublicAccessBlockResponse getPublicAccessBlock(
+            GetPublicAccessBlockRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().getPublicAccessBlock(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public PutPublicAccessBlockResponse putPublicAccessBlock(
+            PutPublicAccessBlockRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().putPublicAccessBlock(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public DeletePublicAccessBlockResponse deletePublicAccessBlock(
+            DeletePublicAccessBlockRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().deletePublicAccessBlock(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
     public GetBucketEncryptionResponse getBucketEncryption(
             GetBucketEncryptionRequest request) {
         if (!this.buckets.containsKey(request.bucket())) {
             return this.delegate().getBucketEncryption(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    /**
+     * A sharded bucket is many buckets beneath, with no one tag set to
+     * answer, so it answers as one never tagged.
+     */
+    @Override
+    public GetBucketTaggingResponse getBucketTagging(
+            GetBucketTaggingRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().getBucketTagging(request);
+        }
+        var unused = this.headBucket(HeadBucketRequest.builder()
+                .bucket(request.bucket())
+                .build());
+        throw S3Exceptions.noSuchTagSet(request.bucket());
+    }
+
+    @Override
+    public PutBucketTaggingResponse putBucketTagging(
+            PutBucketTaggingRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().putBucketTagging(request);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public DeleteBucketTaggingResponse deleteBucketTagging(
+            DeleteBucketTaggingRequest request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            return this.delegate().deleteBucketTagging(request);
         }
         throw new UnsupportedOperationException("sharded bucket");
     }
@@ -425,11 +550,19 @@ final class ShardedBlobStore extends ForwardingBlobStore {
 
     @Override
     public void clearContainer(ListObjectsV2Request request) {
+        if (!this.buckets.containsKey(request.bucket())) {
+            this.delegate().clearContainer(request);
+            return;
+        }
         throw new UnsupportedOperationException("sharded bucket");
     }
 
     @Override
     public void deleteContainer(String container) {
+        if (!this.buckets.containsKey(container)) {
+            this.delegate().deleteContainer(container);
+            return;
+        }
         throw new UnsupportedOperationException("sharded bucket");
     }
 
@@ -440,7 +573,8 @@ final class ShardedBlobStore extends ForwardingBlobStore {
         for (int n = 0; n < bucket.shards; ++n) {
             String shard = ShardedBlobStore.getShardContainer(bucket, n);
             futuresBuilder.add(executor.submit(() -> {
-                this.delegate().deleteBucket(shard);
+                var unused = this.delegate().deleteBucket(
+                        SdkRequests.deleteBucketRequest(shard));
                 return null;
             }));
         }
@@ -481,11 +615,12 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void deleteBucket(String container) {
+    public DeleteBucketResponse deleteBucket(
+            DeleteBucketRequest request) {
+        String container = request.bucket();
         ShardedBucket bucket = this.buckets.get(container);
         if (bucket == null) {
-            this.delegate().deleteBucket(container);
-            return;
+            return this.delegate().deleteBucket(request);
         }
 
         // A sharded bucket is empty only when shard 0 holds nothing but the
@@ -513,6 +648,7 @@ final class ShardedBlobStore extends ForwardingBlobStore {
                     SUPERBLOCK_BLOB_NAME);
         }
         this.deleteShards(bucket);
+        return SdkResponses.deletedBucket();
     }
 
     @Override
@@ -560,6 +696,18 @@ final class ShardedBlobStore extends ForwardingBlobStore {
                 .build());
     }
 
+    /**
+     * One batch for each shard the keys hash to, rather than one delete a
+     * key: at most as many round trips as the bucket has shards.
+     */
+    @Override
+    public DeleteObjectsResponse removeBlobs(DeleteObjectsRequest request) {
+        String container = request.bucket();
+        return RenamedBatchDelete.removeBlobs(this.delegate(), request,
+                key -> this.getShard(container, key), key -> key,
+                () -> super.removeBlobs(request));
+    }
+
     @Override
     public ObjectCannedACL getBlobAccess(String container, String name) {
         return this.delegate()
@@ -574,10 +722,42 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     }
 
     @Override
+    public GetObjectTaggingResponse getObjectTagging(
+            GetObjectTaggingRequest request) {
+        return this.delegate().getObjectTagging(request.toBuilder()
+                .bucket(this.getShard(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public PutObjectTaggingResponse putObjectTagging(
+            PutObjectTaggingRequest request) {
+        return this.delegate().putObjectTagging(request.toBuilder()
+                .bucket(this.getShard(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
+    public DeleteObjectTaggingResponse deleteObjectTagging(
+            DeleteObjectTaggingRequest request) {
+        return this.delegate().deleteObjectTagging(request.toBuilder()
+                .bucket(this.getShard(request.bucket(), request.key()))
+                .build());
+    }
+
+    @Override
     public void setBlobAccess(String container, String name,
                               ObjectCannedACL access) {
         this.delegate()
                 .setBlobAccess(this.getShard(container, name), name, access);
+    }
+
+    @Override
+    public boolean recordChecksumMetadata(String container, String name,
+            String eTag, String metadataKey, String value) {
+        return this.delegate().recordChecksumMetadata(
+                this.getShard(container, name), name, eTag, metadataKey,
+                value);
     }
 
     @Override
@@ -590,10 +770,10 @@ final class ShardedBlobStore extends ForwardingBlobStore {
     }
 
     @Override
-    public void abortMultipartUpload(MultipartUpload mpu) {
+    public AbortMultipartUploadResponse abortMultipartUpload(
+            MultipartUpload mpu, AbortMultipartUploadRequest request) {
         if (!this.buckets.containsKey(mpu.containerName())) {
-            this.delegate().abortMultipartUpload(mpu);
-            return;
+            return this.delegate().abortMultipartUpload(mpu, request);
         }
         throw new UnsupportedOperationException("sharded bucket");
     }
@@ -653,6 +833,34 @@ final class ShardedBlobStore extends ForwardingBlobStore {
             return this.delegate().listMultipartUpload(mpu);
         }
         throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    @Override
+    public ResponseInputStream<GetObjectResponse> getMultipartPart(
+            MultipartUpload mpu, int partNumber) {
+        if (!this.buckets.containsKey(mpu.containerName())) {
+            return this.delegate().getMultipartPart(mpu, partNumber);
+        }
+        throw new UnsupportedOperationException("sharded bucket");
+    }
+
+    /** A sharded bucket keeps no record a shard's upload could be found by. */
+    @Override
+    public @Nullable FlexChecksum multipartChecksumAlgorithm(
+            MultipartUpload mpu) {
+        if (!this.buckets.containsKey(mpu.containerName())) {
+            return this.delegate().multipartChecksumAlgorithm(mpu);
+        }
+        return null;
+    }
+
+    /** As {@link #multipartChecksumAlgorithm}, there is no record. */
+    @Override
+    public @Nullable ChecksumType multipartChecksumType(MultipartUpload mpu) {
+        if (!this.buckets.containsKey(mpu.containerName())) {
+            return this.delegate().multipartChecksumType(mpu);
+        }
+        return null;
     }
 
     @Override

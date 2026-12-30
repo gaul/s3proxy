@@ -27,3 +27,9 @@ __blobstorage__/
 AzuriteConfig
 __azurite_db*
 swift.db
+
+# Jazzer fuzzing corpus
+.cifuzz-corpus/
+
+# AWS SDK for JavaScript tests
+src/test/js/node_modules/

@@ -9,6 +9,9 @@ on:
   pull_request:
     branches:
       - "*"
+  # The release workflow starts the tag's run this way: the tag it pushes
+  # with GITHUB_TOKEN triggers nothing.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -65,7 +68,7 @@ jobs:
         with:
           submodules: "recursive"
 
-      - uses: actions/setup-java@v6.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: "temurin"
           java-version: "25"
@@ -120,7 +123,7 @@ jobs:
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
+          pip install tox
       - name: Run s3-tests with transient
         run: |
           ./src/test/resources/run-s3-tests.sh s3proxy.conf
@@ -161,7 +164,7 @@ jobs:
         with:
           submodules: "recursive"
 
-      - uses: actions/setup-java@v6.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: "temurin"
           java-version: "25"
@@ -174,10 +177,23 @@ jobs:
       - name: Maven Package
         run: |
           mvn package -DskipTests
+      - name: Run STS tests with the AWS CLI
+        run: |
+          ./src/test/resources/run-sts-cli-tests.sh
+      # The stock CLI, whatever version the runner has, so that a request a
+      # new release starts sending shows up here first.
+      - name: Run aws s3 commands with the AWS CLI
+        run: |
+          ./src/test/resources/run-aws-cli-tests.sh s3proxy-filesystem.conf
+      # The JavaScript SDK's own checksum defaults, which the Java tests do
+      # not send; the lockfile pins it and Dependabot moves it.
+      - name: Run the AWS SDK for JavaScript
+        run: |
+          ./src/test/resources/run-js-sdk-tests.sh s3proxy-filesystem.conf
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
+          pip install tox
       - name: Run s3-tests with filesystem
         run: |
           mkdir /tmp/blobstore
@@ -188,15 +204,104 @@ jobs:
           name: s3-tests-results-filesystem
           path: target/s3-tests-*.xml
 
+  # Fuzz every target tagged "fuzz" for ten minutes in all, from a fresh
+  # corpus each run; the saved inputs replay first, as in any test run.
+  # Jazzer fuzzes one target in a JVM, so Surefire gives each target a fork
+  # of its own, as many at once as the runner has cores, and the ten
+  # minutes are divided by how many rounds of forks the targets take.  A
+  # finding is saved as an input that reproduces it, uploaded below.
+  fuzz:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: "temurin"
+          java-version: "25"
+          cache: "maven"
+
+      - name: Fuzz for ten minutes
+        run: |
+          targets=$(grep -rl --include='*.java' '@Tag("fuzz")' src/test/java |
+                  wc -l)
+          cores=$(nproc)
+          rounds=$(( (targets + cores - 1) / cores ))
+          seconds=$(( 600 / rounds ))
+          echo "$targets targets on $cores cores: $rounds rounds of ${seconds}s"
+          # Surefire would otherwise kill a fork at five minutes, which
+          # Jazzer takes for a finding.
+          JAZZER_FUZZ=1 mvn test -Dgroups=fuzz -DforkCount=1C \
+              -DreuseForks=false -Djazzer.max_duration=${seconds}s \
+              -Dsurefire.timeout=$(( seconds + 300 ))
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-findings
+          path: |
+            src/test/resources/org/gaul/s3proxy/*Inputs/
+            target/surefire-reports/
+
+  # The filesystem backend on Windows, where a file system differs in ways
+  # no Linux lane can show: names it reserves or cannot spell, case that is
+  # kept but not told apart, no POSIX permissions to carry an ACL, and files
+  # that cannot be removed or renamed while open.  See #813 and #905.  Only
+  # the Maven tests run here; s3-tests needs a shell and stays on Linux.
+  windowsFilesystemTests:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    needs: [meta]
+    steps:
+      # The runner's Git converts line endings on checkout, which would
+      # hand the tests resources that differ from the ones Linux reads.
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: "temurin"
+          java-version: "25"
+          cache: "maven"
+
+      - name: Maven Test with filesystem
+        shell: pwsh
+        run: |
+          # s3proxy-filesystem.conf names /tmp/blobstore, which Windows
+          # reads as \tmp\blobstore on the drive of the working directory.
+          New-Item -ItemType Directory -Force `
+            (Join-Path (Get-Location).Drive.Root 'tmp\blobstore')
+          # Quoted, or PowerShell splits the argument at the dot.
+          mvn test "-Ds3proxy.test.conf=s3proxy-filesystem.conf"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: surefire-reports-windows-filesystem
+          path: target/surefire-reports/
+
   azuriteTests:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     needs: [meta]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - conf: s3proxy-azurite
+            account: '{}'
+          # Blob versioning is a per-account setting on Azure and in
+          # Azurite, which the backend cannot turn on itself; the conf
+          # asserts that it is on.
+          - conf: s3proxy-azurite-versioning
+            account: '{"isBlobVersioningEnabled":true}'
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: "recursive"
-      - uses: actions/setup-java@v6.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: "temurin"
           java-version: "25"
@@ -211,108 +316,44 @@ jobs:
           mvn package -DskipTests
 
       - name: Install Azurite
-        run: npx --yes --loglevel info azurite@3.37.0 --version
+        run: npx --yes --loglevel info azurite@3.38.0 --version
       - name: Start Azurite
         shell: bash
         run: |
-          npx --yes --package azurite@3.37.0 azurite-blob &
+          npx --yes --package azurite@3.38.0 azurite-blob \
+            --accountConfigAsJson '${{ matrix.account }}' &
           # A 403 AuthorizationFailure means the blob service is up and
           # reached its authentication layer.
           ./src/test/resources/wait-for-url.sh \
             'http://127.0.0.1:10000/devstoreaccount1?comp=list'
       - name: Maven Test with Azurite
         run: |
-          mvn test -Ds3proxy.test.conf=s3proxy-azurite.conf
+          mvn test -Ds3proxy.test.conf=${{ matrix.conf }}.conf
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: surefire-reports-azurite
+          name: surefire-reports-${{ matrix.conf }}
           path: target/surefire-reports/
 
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
+          pip install tox
       - name: Run s3-tests with Azurite
         run: |
-          ./src/test/resources/run-s3-tests.sh s3proxy-azurite.conf
+          ./src/test/resources/run-s3-tests.sh ${{ matrix.conf }}.conf
           kill $(pidof node)
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: s3-tests-results-azurite
+          name: s3-tests-results-${{ matrix.conf }}
           path: target/s3-tests-*.xml
 
-  localstackTests:
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 20
-    needs: [meta]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: "recursive"
-      - uses: actions/setup-java@v6.0.1
-        with:
-          distribution: "temurin"
-          java-version: "25"
-          cache: "maven"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-          cache: "pip"
-
-      - name: Maven Package
-        run: |
-          mvn package -DskipTests
-
-      - name: Install LocalStack
-        run: docker pull localstack/localstack:4.14.0
-      - name: Start LocalStack
-        run: |
-          docker run -d --name localstack -p 4566:4566 localstack/localstack:4.14.0
-          # Wait for LocalStack to be ready.  Its health endpoint answers
-          # before s3 is listed, so wait-for-url.sh is not enough here.
-          for i in $(seq 30); do
-            if curl -s http://127.0.0.1:4566/_localstack/health | grep -q '"s3"'; then
-              break
-            fi
-            if [ "$i" -eq 30 ]; then
-              echo "LocalStack did not offer s3 within 30 seconds" >&2
-              exit 1
-            fi
-            sleep 1
-          done
-
-      - name: Maven Test with LocalStack
-        run: |
-          mvn test -Ds3proxy.test.conf=s3proxy-localstack.conf
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: surefire-reports-localstack
-          path: target/surefire-reports/
-
-      - name: Install s3-tests
-        run: |
-          python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
-      - name: Run s3-tests with LocalStack
-        run: |
-          ./src/test/resources/run-s3-tests.sh s3proxy-localstack.conf
-          docker stop localstack
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: s3-tests-results-localstack
-          path: target/s3-tests-*.xml
-
-  # MiniStack is a second S3-compatible emulator behind the same aws-s3
-  # backend the LocalStack lane uses.  It answers a good deal that LocalStack
-  # does not -- server-side encryption, conditional writes, versioning edges
-  # -- so running both keeps the backend honest against two services rather
-  # than one, and each carries its own markers.  It is published on 4567
-  # rather than its own 4566 because AwsSdkTest reads 4566 as LocalStack and
-  # would credit this emulator with LocalStack's gaps.
+  # MiniStack is the S3-compatible emulator behind the aws-s3 backend: the
+  # lane that covers the pass-through path, versioning, server-side
+  # encryption, conditional writes and object lock included.  It is published
+  # on 4567 rather than its own 4566, the port LocalStack, which this lane
+  # replaced, also answers to.
   ministackTests:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
@@ -321,7 +362,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: "recursive"
-      - uses: actions/setup-java@v6.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: "temurin"
           java-version: "25"
@@ -336,10 +377,10 @@ jobs:
           mvn package -DskipTests
 
       - name: Install MiniStack
-        run: docker pull ministackorg/ministack:1.5.2
+        run: docker pull ministackorg/ministack:1.5.47
       - name: Start MiniStack
         run: |
-          docker run -d --name ministack -p 4567:4566 ministackorg/ministack:1.5.2
+          docker run -d --name ministack -p 4567:4566 ministackorg/ministack:1.5.47
           # Probe 127.0.0.1 rather than localhost: hypercorn binds IPv4 alone
           # inside the container, and a connection to ::1 is accepted and then
           # reset, which reads as the service never coming up.
@@ -353,11 +394,14 @@ jobs:
         with:
           name: surefire-reports-ministack
           path: target/surefire-reports/
+      - name: Run aws s3 commands with the AWS CLI on MiniStack
+        run: |
+          ./src/test/resources/run-aws-cli-tests.sh s3proxy-ministack.conf
 
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
+          pip install tox
       - name: Run s3-tests with MiniStack
         run: |
           ./src/test/resources/run-s3-tests.sh s3proxy-ministack.conf
@@ -376,7 +420,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: "recursive"
-      - uses: actions/setup-java@v6.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: "temurin"
           java-version: "25"
@@ -412,7 +456,7 @@ jobs:
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
+          pip install tox
       - name: Run s3-tests with fake-gcs-server
         run: |
           STORAGE_EMULATOR_HOST=http://localhost:4443 ./src/test/resources/run-s3-tests.sh s3proxy-fake-gcs-server.conf
@@ -433,7 +477,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: "recursive"
-      - uses: actions/setup-java@v6.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: "temurin"
           java-version: "25"
@@ -498,6 +542,22 @@ jobs:
             fi
             sleep 1
           done
+          # Swift creates the account on its first write, not when it issues
+          # a token, and concurrent first writes race that creation: each
+          # autocreates the account and some then answer 404.  The tests run
+          # in parallel, so make the first write here, alone.
+          auth=$(curl --silent --fail --dump-header - --output /dev/null \
+              --header 'X-Auth-User: test:tester' \
+              --header 'X-Auth-Key: testing' \
+              http://127.0.0.1:8080/auth/v1.0 | tr -d '\r')
+          token=$(echo "$auth" |
+              awk 'tolower($1) == "x-auth-token:" { print $2 }')
+          url=$(echo "$auth" |
+              awk 'tolower($1) == "x-storage-url:" { print $2 }')
+          curl --silent --fail --request PUT \
+              --header "X-Auth-Token: $token" "$url/warmup"
+          curl --silent --fail --request DELETE \
+              --header "X-Auth-Token: $token" "$url/warmup"
       - name: Maven Test with Swift
         run: |
           mvn test -Ds3proxy.test.conf=s3proxy-swift.conf
@@ -510,7 +570,7 @@ jobs:
       - name: Install s3-tests
         run: |
           python -m pip install --upgrade pip
-          pip install tox tox-gh-actions
+          pip install tox
       - name: Run s3-tests with Swift
         run: |
           ./src/test/resources/run-s3-tests.sh s3proxy-swift.conf
@@ -538,7 +598,7 @@ jobs:
   Containerize:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
-    needs: [runTests, filesystemTests, azuriteTests, localstackTests, ministackTests, fakeGcsServerTests, swiftTests, meta]
+    needs: [runTests, filesystemTests, azuriteTests, ministackTests, fakeGcsServerTests, swiftTests, meta]
     permissions:
       contents: read
       packages: write
@@ -567,6 +627,12 @@ jobs:
           context: .
           load: true
           tags: s3proxy-smoke
+          # A release builds every layer afresh, so that apt installs the
+          # packages Ubuntu ships today rather than the ones a cached layer
+          # recorded, which is how s3proxy-4.3.0 kept a JDK that Ubuntu had
+          # already fixed.  The push below does the same.
+          no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
+          pull: true
           cache-from: type=gha
 
       # The jlink-built JRE only contains the modules jdeps discovers
@@ -606,6 +672,29 @@ jobs:
             http://127.0.0.1:8080/smoke-bucket/payload | grep smoke-payload
           docker rm --force smoke-fs
 
+          # A mounted properties file configures the proxy in place of the
+          # environment variables: the image's default authorization is
+          # aws-v4, so an unsigned request succeeds only if the file is read.
+          mkdir smoke-conf
+          printf '%s\n' \
+            's3proxy.authorization=none' \
+            's3proxy.endpoint=http://0.0.0.0:80' \
+            'jclouds.provider=filesystem' \
+            'jclouds.filesystem.basedir=/data' \
+            > smoke-conf/s3proxy.properties
+          docker run --detach --name smoke-file \
+            --publish 127.0.0.1:8082:80 \
+            --volume "$PWD/smoke-conf:/etc/s3proxy:ro" s3proxy-smoke
+          for i in $(seq 30); do
+            if curl --silent --output /dev/null http://127.0.0.1:8082/; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent --show-error --request PUT \
+            http://127.0.0.1:8082/smoke-bucket
+          docker rm --force smoke-file
+
           # One HTTPS request to a real backend: a 403 AccessDenied proves
           # that the TLS handshake and CA trust validation succeeded and
           # that AWS rejected the bogus credentials; a missing crypto
@@ -634,6 +723,7 @@ jobs:
         if: failure()
         run: |
           docker logs smoke-fs || true
+          docker logs smoke-file || true
           docker logs smoke-tls || true
 
       - name: Login to DockerHub
@@ -663,5 +753,7 @@ jobs:
             BUILDTIME=${{ needs.meta.outputs.container_buildtime }}
             VERSION=${{ needs.meta.outputs.container_version }}
             REVISION=${{ needs.meta.outputs.container_revision }}
+          no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}
+          pull: true
           cache-from: type=gha
           cache-to: type=gha,mode=max

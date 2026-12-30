@@ -20,11 +20,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.junit.jupiter.api.AfterEach;
@@ -43,8 +49,11 @@ import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.utils.AttributeMap;
 
@@ -66,14 +75,8 @@ public final class VersionedBlobStoreTest {
     private static final byte[] SECOND = "second".getBytes(
             StandardCharsets.UTF_8);
 
-    /**
-     * The ports the two aws-s3 emulator lanes publish.  Both answer most of
-     * S3 and neither answers all of it, and they differ from each other, so
-     * the few tests that need the difference name the port -- the same
-     * reasoning AwsSdkTest sets out at greater length.
-     */
-    private static final int LOCALSTACK_PORT = 4566;
-    private static final int MINISTACK_PORT = 4567;
+    /** The port Azurite's blob service listens on in the Azurite lanes. */
+    private static final int AZURITE_PORT = 10000;
 
     private S3Proxy s3Proxy;
     private BlobStore blobStore;
@@ -120,10 +123,21 @@ public final class VersionedBlobStoreTest {
         blobStore.createContainer(containerName);
     }
 
-    /** Whether the backend is the emulator holding {@code port}. */
-    private boolean isEmulator(int port) {
-        return blobStoreType.equals("aws-s3") &&
-                blobStoreEndpoint.getPort() == port;
+    /**
+     * Whether the store versions every bucket from the start: an azureblob
+     * store with versioning on reports every container Enabled, since Azure
+     * versions the whole account and the data plane cannot turn that off
+     * for one container, so no bucket there is ever unversioned.
+     */
+    private boolean versionsEveryBucket() {
+        return blobStoreType.equals("azureblob") &&
+                blobStore.supportsVersioning();
+    }
+
+    /** Whether the backend is Azurite rather than Azure itself. */
+    private boolean isAzurite() {
+        return blobStoreType.equals("azureblob") &&
+                blobStoreEndpoint.getPort() == AZURITE_PORT;
     }
 
     @AfterEach
@@ -179,9 +193,9 @@ public final class VersionedBlobStoreTest {
 
     /**
      * Gives up the test where the store answers a conditional delete 501
-     * rather than emulating it against its own metadata.  Delete stays
-     * idempotent, so this probe of a key that is not there deletes nothing
-     * where the store does support the conditions.
+     * rather than emulating it against its own metadata.  The probe names a
+     * key that is not there, so it deletes nothing, and a store that judges
+     * the condition answers it 404 NoSuchKey, as S3 does.
      */
     private void assumeConditionalDeletes() {
         try {
@@ -193,6 +207,34 @@ public final class VersionedBlobStoreTest {
                     "NotImplemented".equals(details.errorCode())) {
                 Assumptions.abort(
                         "store cannot delete conditionally: " + se);
+            } else if (se.statusCode() == 404) {
+                return;
+            }
+            throw se;
+        }
+    }
+
+    /**
+     * Skips a test on a store that refuses a conditional delete naming a
+     * version, as S3 itself does: AWS answers If-Match on a delete that
+     * names a version with 501 NotImplemented, whether or not the ETag
+     * matches, and honors it only on a delete of the current object.  A
+     * store that judges it, as the transient one does, runs the test.
+     * Needs versioning enabled on the bucket.
+     */
+    private void assumeVersionedConditionalDeletes() {
+        String probe = "conditional-version-delete-probe";
+        String versionId = put(probe, FIRST);
+        String eTag = eTag(probe, versionId);
+        try {
+            client.deleteObject(b -> b.bucket(containerName).key(probe)
+                    .versionId(versionId).ifMatch(eTag));
+        } catch (S3Exception se) {
+            var details = se.awsErrorDetails();
+            if (details != null &&
+                    "NotImplemented".equals(details.errorCode())) {
+                Assumptions.abort("store refuses a conditional delete" +
+                        " naming a version, as S3 does: " + se);
             }
             throw se;
         }
@@ -200,6 +242,7 @@ public final class VersionedBlobStoreTest {
 
     @Test
     public void testBucketStartsUnversioned() {
+        assumeTrue(!versionsEveryBucket());
         assertThat(client.getBucketVersioning(b -> b.bucket(containerName))
                 .status()).isNull();
     }
@@ -218,6 +261,7 @@ public final class VersionedBlobStoreTest {
     /** A write to a bucket that was never enabled carries no version. */
     @Test
     public void testUnversionedWriteHasNoVersionId() {
+        assumeTrue(!versionsEveryBucket());
         assertThat(put("blob", FIRST)).isNull();
         assertThat(get("blob")).isEqualTo(FIRST);
     }
@@ -290,6 +334,97 @@ public final class VersionedBlobStoreTest {
                 .deleteMarkers()).isEmpty();
     }
 
+    /**
+     * The object brought back is one to a conditional write as it is to a
+     * read: a write that asks for nothing to be there is refused, where the
+     * google-cloud-storage store laid it over the object.
+     */
+    @Test
+    public void testObjectBroughtBackRefusesIfNoneMatch() {
+        enableVersioning();
+        bringBack("blob");
+        put("source", SECOND);
+
+        assertPreconditionFailed(() -> client.putObject(
+                b -> b.bucket(containerName).key("blob").ifNoneMatch("*"),
+                RequestBody.fromBytes(SECOND)));
+        assertPreconditionFailed(() -> client.copyObject(
+                b -> b.sourceBucket(containerName).sourceKey("source")
+                        .destinationBucket(containerName)
+                        .destinationKey("blob").ifNoneMatch("*")));
+        assertThat(get("blob")).isEqualTo(FIRST);
+    }
+
+    /** Nor is its ETag any other's, to a write that names the one to match. */
+    @Test
+    public void testObjectBroughtBackHonorsIfMatch() {
+        enableVersioning();
+        String eTag = bringBack("blob");
+
+        assertPreconditionFailed(() -> client.putObject(
+                b -> b.bucket(containerName).key("blob")
+                        .ifMatch("\"" + "0".repeat(32) + "\""),
+                RequestBody.fromBytes(SECOND)));
+        assertThat(get("blob")).isEqualTo(FIRST);
+        client.putObject(b -> b.bucket(containerName).key("blob")
+                .ifMatch(eTag), RequestBody.fromBytes(SECOND));
+        assertThat(get("blob")).isEqualTo(SECOND);
+
+        String copied = bringBack("copy");
+        assertPreconditionFailed(() -> client.copyObject(
+                b -> b.sourceBucket(containerName).sourceKey("blob")
+                        .destinationBucket(containerName)
+                        .destinationKey("copy")
+                        .ifMatch("\"" + "0".repeat(32) + "\"")));
+        client.copyObject(b -> b.sourceBucket(containerName).sourceKey("blob")
+                .destinationBucket(containerName).destinationKey("copy")
+                .ifMatch(copied));
+        assertThat(get("copy")).isEqualTo(SECOND);
+    }
+
+    /**
+     * Nor to a delete, which lays a marker over it when the ETag is its own.
+     * As measured on AWS.
+     */
+    @Test
+    public void testObjectBroughtBackHonorsConditionalDelete() {
+        assumeConditionalDeletes();
+        enableVersioning();
+        String eTag = bringBack("blob");
+
+        assertPreconditionFailed(() -> client.deleteObject(
+                b -> b.bucket(containerName).key("blob")
+                        .ifMatch("\"" + "0".repeat(32) + "\"")));
+        assertThat(get("blob")).isEqualTo(FIRST);
+
+        var deleted = client.deleteObject(b -> b.bucket(containerName)
+                .key("blob").ifMatch(eTag));
+        assertThat(deleted.deleteMarker()).isTrue();
+        assertThatThrownBy(() -> get("blob"))
+                .isInstanceOf(NoSuchKeyException.class);
+        var listing = client.listObjectVersions(b -> b.bucket(containerName));
+        assertThat(listing.deleteMarkers()).hasSize(1);
+        assertThat(listing.deleteMarkers().get(0).versionId())
+                .isEqualTo(deleted.versionId());
+        assertThat(listing.versions()).hasSize(1);
+    }
+
+    /** Puts, deletes and restores the key, answering its ETag. */
+    private String bringBack(String key) {
+        String eTag = client.putObject(b -> b.bucket(containerName).key(key),
+                RequestBody.fromBytes(FIRST)).eTag();
+        String markerId = client.deleteObject(
+                b -> b.bucket(containerName).key(key)).versionId();
+        client.deleteObject(b -> b.bucket(containerName).key(key)
+                .versionId(markerId));
+        return eTag;
+    }
+
+    private static void assertPreconditionFailed(ThrowingCallable call) {
+        assertThatThrownBy(call).isInstanceOfSatisfying(S3Exception.class,
+                e -> assertThat(e.statusCode()).isEqualTo(412));
+    }
+
     /** Reading a delete marker by id is refused rather than answered. */
     @Test
     public void testReadingADeleteMarkerIsRefused() {
@@ -302,6 +437,98 @@ public final class VersionedBlobStoreTest {
                 .isInstanceOf(S3Exception.class)
                 .satisfies(thrown -> assertThat(
                         ((S3Exception) thrown).statusCode()).isEqualTo(405));
+    }
+
+    /**
+     * A read of a deleted key is a 404 naming the marker, whatever range or
+     * conditions it carries.  A backend that keeps the marker as an empty
+     * object judges those against it, and answered 416, 412 or 304.
+     */
+    @Test
+    public void testReadingADeletedKeyIsNotFoundWhateverItAsksFor() {
+        enableVersioning();
+        String eTag = client.putObject(b -> b.bucket(containerName)
+                .key("blob"), RequestBody.fromBytes(FIRST)).eTag();
+        client.deleteObject(b -> b.bucket(containerName).key("blob"));
+
+        var get = GetObjectRequest.builder()
+                .bucket(containerName).key("blob");
+        for (var request : List.of(
+                get.copy().build(),
+                get.copy().range("bytes=0-1").build(),
+                get.copy().range("bytes=1-").build(),
+                get.copy().range("bytes=-1").build(),
+                get.copy().range("bytes=-0").build(),
+                get.copy().ifMatch(eTag).build(),
+                get.copy().ifNoneMatch("*").build(),
+                get.copy().ifModifiedSince(
+                        Instant.now().minusSeconds(1)).build(),
+                get.copy().ifUnmodifiedSince(
+                        Instant.parse("2020-01-01T00:00:00Z")).build())) {
+            assertThatThrownBy(() -> client.getObjectAsBytes(request))
+                    .as("%s", request)
+                    .isInstanceOfSatisfying(NoSuchKeyException.class, e ->
+                            assertThat(e.awsErrorDetails().sdkHttpResponse()
+                                    .firstMatchingHeader(
+                                            "x-amz-delete-marker"))
+                                    .contains("true"));
+        }
+    }
+
+    /**
+     * The tags of a version are that version's, named in x-amz-version-id,
+     * and a version that does not exist has none to read.
+     */
+    @Test
+    public void testGetObjectTaggingOfAVersion() {
+        enableVersioning();
+        String first = put("blob", FIRST);
+        String second = put("blob", SECOND);
+
+        var current = client.getObjectTagging(b -> b.bucket(containerName)
+                .key("blob"));
+        assertThat(current.tagSet()).isEmpty();
+        assertThat(current.versionId()).isEqualTo(second);
+        var named = client.getObjectTagging(b -> b.bucket(containerName)
+                .key("blob").versionId(first));
+        assertThat(named.tagSet()).isEmpty();
+        assertThat(named.versionId()).isEqualTo(first);
+
+        client.deleteObject(b -> b.bucket(containerName).key("blob")
+                .versionId(first));
+        assertThatThrownBy(() -> client.getObjectTagging(b -> b
+                .bucket(containerName).key("blob").versionId(first)))
+                .isInstanceOfSatisfying(S3Exception.class, e ->
+                        assertThat(e.statusCode()).isEqualTo(404));
+    }
+
+    /**
+     * A key whose current version is a delete marker holds no object, so an
+     * If-Match write to it is NoSuchKey, whatever ETag it names -- even the
+     * one of the version the marker hides -- and leaves the marker there.
+     */
+    @Test
+    public void testIfMatchOnADeleteMarkerIsNoSuchKey() {
+        enableVersioning();
+        String first = put("blob", FIRST);
+        String hidden = eTag("blob", first);
+        client.deleteObject(b -> b.bucket(containerName).key("blob"));
+
+        for (String ifMatch : List.of(hidden, "\"badetag\"")) {
+            assertThatThrownBy(() -> client.putObject(
+                    b -> b.bucket(containerName).key("blob").ifMatch(ifMatch),
+                    RequestBody.fromBytes(SECOND)))
+                    .isInstanceOf(S3Exception.class)
+                    .satisfies(thrown -> assertThat(
+                            ((S3Exception) thrown).statusCode())
+                            .isEqualTo(404));
+        }
+
+        assertThatThrownBy(() -> get("blob"))
+                .isInstanceOf(NoSuchKeyException.class);
+        var listing = client.listObjectVersions(b -> b.bucket(containerName));
+        assertThat(listing.deleteMarkers()).hasSize(1);
+        assertThat(listing.versions()).hasSize(1);
     }
 
     @Test
@@ -363,11 +590,40 @@ public final class VersionedBlobStoreTest {
                 .containsExactly("null", enabled);
     }
 
+    /**
+     * A copy that replaces the metadata lands as one version, which the
+     * response names and a read serves: a backend that set the metadata in
+     * a second write would leave a version the caller never made, and
+     * report the first.
+     */
+    @Test
+    public void testReplaceCopyIsOneVersion() {
+        enableVersioning();
+        put("blob", FIRST);
+
+        var copy = client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("blob")
+                .destinationBucket(containerName).destinationKey("copy")
+                .metadataDirective(MetadataDirective.REPLACE)
+                .metadata(Map.of("color", "blue")));
+
+        var versions = client.listObjectVersions(b -> b
+                .bucket(containerName).prefix("copy")).versions();
+        assertThat(versions).hasSize(1);
+        assertThat(versions.get(0).versionId()).isEqualTo(copy.versionId());
+        var head = client.headObject(b -> b.bucket(containerName)
+                .key("copy"));
+        assertThat(head.versionId()).isEqualTo(copy.versionId());
+        assertThat(head.metadata()).containsExactlyEntriesOf(
+                Map.of("color", "blue"));
+        assertThat(get("copy")).isEqualTo(FIRST);
+    }
+
     @Test
     public void testCopyCanNameASourceVersion() {
-        // LocalStack reads a copy that names a source version as a copy
-        // onto itself and refuses it.
-        assumeTrue(!isEmulator(LOCALSTACK_PORT));
+        // Azurite refuses the SAS for one blob version (sr=bv) that the
+        // azureblob store signs the copy source with, which Azure accepts.
+        assumeTrue(!isAzurite());
         enableVersioning();
         String first = put("blob", FIRST);
         put("blob", SECOND);
@@ -408,6 +664,76 @@ public final class VersionedBlobStoreTest {
         assertThat(completed.versionId()).isNotNull().isNotEqualTo(single);
         assertThat(get("blob")).isEqualTo(SECOND);
         assertThat(get("blob", single)).isEqualTo(FIRST);
+    }
+
+    /**
+     * A listing resumes after its marker whether or not the version the
+     * marker names is still there: listing a page, deleting it and going
+     * on from the markers is how a versioned bucket is emptied.
+     */
+    @Test
+    public void testListVersionsResumesAfterADeletedVersion() {
+        enableVersioning();
+        put("blob", FIRST);
+        String second = put("blob", SECOND);
+        String third = put("blob", FIRST);
+        put("other", FIRST);
+
+        var firstPage = client.listObjectVersions(b -> b
+                .bucket(containerName).maxKeys(1));
+        assertThat(firstPage.versions().get(0).versionId()).isEqualTo(third);
+        client.deleteObject(b -> b.bucket(containerName).key("blob")
+                .versionId(third));
+
+        var rest = client.listObjectVersions(b -> b.bucket(containerName)
+                .keyMarker(firstPage.nextKeyMarker())
+                .versionIdMarker(firstPage.nextVersionIdMarker()));
+        assertThat(rest.versions().stream().map(v -> v.key()))
+                .containsExactly("blob", "blob", "other");
+        assertThat(rest.versions().get(0).versionId()).isEqualTo(second);
+    }
+
+    /**
+     * Overwriting a key replaces what a read of it returns; at no point
+     * does the key hold nothing.  The transient store moved the current
+     * version aside before putting the new one in its place, and a read
+     * between the two answered 404.
+     */
+    @Test
+    public void testOverwriteNeverLeavesTheKeyAbsent() throws Exception {
+        assumeTrue(blobStoreType.equals("transient"));
+        enableVersioning();
+        put("blob", FIRST);
+
+        var done = new AtomicBoolean();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var reads = executor.submit(() -> {
+                int count = 0;
+                while (!done.get()) {
+                    get("blob");
+                    ++count;
+                }
+                return count;
+            });
+            try {
+                // Written through the store: a write through the frontend
+                // attaches its checksum afterwards, and a read that falls
+                // between the two fails for a reason of its own.
+                for (int i = 0; i < 500; ++i) {
+                    blobStore.putBlob(PutObjectRequest.builder()
+                            .bucket(containerName).key("blob")
+                            .contentLength((long) SECOND.length).build(),
+                            new ByteArrayInputStream(SECOND));
+                }
+            } finally {
+                done.set(true);
+            }
+            // a read that found nothing fails here
+            assertThat(reads.get()).isPositive();
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
@@ -466,11 +792,9 @@ public final class VersionedBlobStoreTest {
      */
     @Test
     public void testConditionalDeleteJudgesTheVersionItNames() {
-        // MiniStack judges a conditional delete of a key but answers
-        // NoSuchKey once one names a version id.
-        assumeTrue(!isEmulator(MINISTACK_PORT));
         assumeConditionalDeletes();
         enableVersioning();
+        assumeVersionedConditionalDeletes();
         String first = put("blob", FIRST);
         String firstETag = eTag("blob", first);
         String second = put("blob", SECOND);
@@ -500,11 +824,9 @@ public final class VersionedBlobStoreTest {
     /** The same, for the conditions a batch delete carries per key. */
     @Test
     public void testBatchConditionalDeleteJudgesTheVersionItNames() {
-        // MiniStack judges a conditional delete of a key but answers
-        // NoSuchKey once one names a version id.
-        assumeTrue(!isEmulator(MINISTACK_PORT));
         assumeConditionalDeletes();
         enableVersioning();
+        assumeVersionedConditionalDeletes();
         String first = put("blob", FIRST);
         String firstETag = eTag("blob", first);
         String second = put("blob", SECOND);
@@ -543,11 +865,9 @@ public final class VersionedBlobStoreTest {
      */
     @Test
     public void testConditionalDeleteRemovesADeleteMarker() {
-        // MiniStack judges a conditional delete of a key but answers
-        // NoSuchKey once one names a version id.
-        assumeTrue(!isEmulator(MINISTACK_PORT));
         assumeConditionalDeletes();
         enableVersioning();
+        assumeVersionedConditionalDeletes();
         put("blob", FIRST);
         String markerId = client.deleteObject(
                 b -> b.bucket(containerName).key("blob")).versionId();
@@ -573,6 +893,74 @@ public final class VersionedBlobStoreTest {
                 .satisfies(thrown -> assertThat(
                         ((S3Exception) thrown).awsErrorDetails().errorCode())
                         .isEqualTo("BucketNotEmpty"));
+    }
+
+    /**
+     * The versions are what keeps it, not where a store puts them: with the
+     * last one gone the bucket goes, whether a version left by being
+     * deleted or by becoming the current one again.
+     */
+    @Test
+    public void testBucketIsDeletedOnceItsVersionsAreGone() {
+        enableVersioning();
+        String first = put("blob", FIRST);
+        String second = put("blob", SECOND);
+        String marker = client.deleteObject(
+                b -> b.bucket(containerName).key("blob")).versionId();
+        String other = put("dir/other", FIRST);
+        String otherMarker = client.deleteObject(
+                b -> b.bucket(containerName).key("dir/other")).versionId();
+
+        for (String versionId : List.of(marker, first, second)) {
+            client.deleteObject(b -> b.bucket(containerName).key("blob")
+                    .versionId(versionId));
+        }
+        for (String versionId : List.of(otherMarker, other)) {
+            client.deleteObject(b -> b.bucket(containerName).key("dir/other")
+                    .versionId(versionId));
+        }
+
+        client.deleteBucket(b -> b.bucket(containerName));
+        assertThat(blobStore.containerExists(containerName)).isFalse();
+        // tearDown deletes once more, which must stay a quiet no-op.
+    }
+
+    /**
+     * The same when the suspended write that takes the marker's place asks
+     * for If-None-Match: *, which publishes by another path.
+     */
+    @Test
+    public void testBucketIsDeletedOnceItsNullMarkerIsReplacedConditionally() {
+        enableVersioning();
+        suspendVersioning();
+        put("blob", FIRST);
+        client.deleteObject(b -> b.bucket(containerName).key("blob"));
+        client.putObject(b -> b.bucket(containerName).key("blob")
+                .ifNoneMatch("*"), RequestBody.fromBytes(SECOND));
+        client.deleteObject(b -> b.bucket(containerName).key("blob")
+                .versionId("null"));
+
+        client.deleteBucket(b -> b.bucket(containerName));
+        assertThat(blobStore.containerExists(containerName)).isFalse();
+    }
+
+    /**
+     * Nor does a null delete marker keep it once a suspended write has
+     * taken its place as the key's one null version.
+     */
+    @Test
+    public void testBucketIsDeletedOnceItsNullMarkerIsReplaced() {
+        enableVersioning();
+        suspendVersioning();
+        put("blob", FIRST);
+        client.deleteObject(b -> b.bucket(containerName).key("blob"));
+        put("blob", SECOND);
+        client.deleteObject(b -> b.bucket(containerName).key("blob")
+                .versionId("null"));
+
+        client.deleteBucket(b -> b.bucket(containerName));
+        assertThat(blobStore.containerExists(containerName)).isFalse();
+        // tearDown deletes once more, which must stay a quiet no-op.
     }
 
     /**

@@ -21,14 +21,20 @@ public final class AwsHttpHeaders {
     public static final String API_VERSION = "x-amz-api-version";
     public static final String BUCKET_OBJECT_LOCK_ENABLED =
             "x-amz-bucket-object-lock-enabled";
+    public static final String BUCKET_OBJECT_LOCK_TOKEN =
+            "x-amz-bucket-object-lock-token";
+    public static final String BYPASS_GOVERNANCE_RETENTION =
+            "x-amz-bypass-governance-retention";
     public static final String BUCKET_REGION = "x-amz-bucket-region";
     public static final String CHECKSUM_ALGORITHM = "x-amz-checksum-algorithm";
     public static final String CHECKSUM_CRC32 = "x-amz-checksum-crc32";
     public static final String CHECKSUM_CRC32C = "x-amz-checksum-crc32c";
     public static final String CHECKSUM_CRC64NVME = "x-amz-checksum-crc64nvme";
+    public static final String CHECKSUM_MD5 = "x-amz-checksum-md5";
     public static final String CHECKSUM_MODE = "x-amz-checksum-mode";
     public static final String CHECKSUM_SHA1 = "x-amz-checksum-sha1";
     public static final String CHECKSUM_SHA256 = "x-amz-checksum-sha256";
+    public static final String CHECKSUM_SHA512 = "x-amz-checksum-sha512";
     public static final String CHECKSUM_TYPE = "x-amz-checksum-type";
     public static final String CONTENT_SHA256 = "x-amz-content-sha256";
     public static final String COPY_SOURCE = "x-amz-copy-source";
@@ -58,10 +64,20 @@ public final class AwsHttpHeaders {
     public static final String IF_MATCH_SIZE = "x-amz-if-match-size";
     public static final String METADATA_DIRECTIVE = "x-amz-metadata-directive";
     public static final String MFA = "x-amz-mfa";
+    public static final String MP_OBJECT_SIZE = "x-amz-mp-object-size";
+    public static final String OBJECT_ANNOTATION_DIRECTIVE =
+            "x-amz-object-annotation-directive";
     public static final String OBJECT_ATTRIBUTES = "x-amz-object-attributes";
+    public static final String OBJECT_OWNERSHIP = "x-amz-object-ownership";
+    public static final String OBJECT_LOCK_LEGAL_HOLD =
+            "x-amz-object-lock-legal-hold";
+    public static final String OBJECT_LOCK_MODE = "x-amz-object-lock-mode";
+    public static final String OBJECT_LOCK_RETAIN_UNTIL_DATE =
+            "x-amz-object-lock-retain-until-date";
     public static final String REQUEST_ID = "x-amz-request-id";
     public static final String SDK_CHECKSUM_ALGORITHM =
             "x-amz-sdk-checksum-algorithm";
+    public static final String SECURITY_TOKEN = "x-amz-security-token";
     public static final String SERVER_SIDE_ENCRYPTION =
             "x-amz-server-side-encryption";
     public static final String SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID =
@@ -77,6 +93,8 @@ public final class AwsHttpHeaders {
     public static final String SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5 =
             "x-amz-server-side-encryption-customer-key-md5";
     public static final String STORAGE_CLASS = "x-amz-storage-class";
+    public static final String TAGGING = "x-amz-tagging";
+    public static final String TAGGING_DIRECTIVE = "x-amz-tagging-directive";
     public static final String TRAILER = "x-amz-trailer";
     public static final String TRANSFER_ENCODING = "x-amz-te";
     public static final String USER_AGENT = "x-amz-user-agent";

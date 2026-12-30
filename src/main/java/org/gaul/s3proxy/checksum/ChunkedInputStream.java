@@ -18,7 +18,6 @@ package org.gaul.s3proxy.checksum;
 
 import static java.util.Objects.requireNonNull;
 
-import java.io.EOFException;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,13 +25,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
-
-import com.google.common.io.ByteStreams;
 
 import org.gaul.s3proxy.S3ErrorCode;
 import org.gaul.s3proxy.S3ProxyException;
@@ -46,6 +44,16 @@ import software.amazon.awssdk.checksums.SdkChecksum;
  */
 public final class ChunkedInputStream extends FilterInputStream {
     private static final int MAX_LINE_LENGTH = 4096;
+    private static final String CHECKSUM_TRAILER_PREFIX =
+            "x-amz-checksum-";
+    /** The most the lines after the final chunk may come to.  They are held
+     * until the last of them, and a request declares a checksum and its
+     * signature there, a few hundred bytes. */
+    private static final int MAX_TRAILER_LENGTH = 64 * 1024;
+    private static final String TRAILER_SIGNATURE = "x-amz-trailer-signature";
+    /** The most the chunk buffer grows to before any of a chunk has arrived,
+     * however large a chunk its header announces. */
+    private static final int INITIAL_CHUNK_BUFFER_SIZE = 64 * 1024;
     private static final String EMPTY_SHA256 =
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     /** Grow-only scratch holding the current chunk's first currentLength
@@ -66,10 +74,17 @@ public final class ChunkedInputStream extends FilterInputStream {
     @Nullable private final SdkChecksum checksum;
     /** The algorithm x-amz-trailer promised, null when none was. */
     @Nullable private final FlexChecksum trailerAlgorithm;
+    /** Whether trailing headers follow the zero-length chunk, which is the
+     * payload type's to say and not the x-amz-trailer header's: read only
+     * when that header named a checksum, they went unread -- and in a
+     * signed body unverified -- whenever it held anything else. */
+    private final boolean trailers;
     /** The trailer's value, known only once the body it describes has gone
      * by, which is why the caller reads it back from here rather than from
      * the request. */
     @Nullable private String trailerValue;
+    // FilterInputStream declares in as nullable
+    private final InputStream delegate;
     private final byte @Nullable [] signingKey;
     @Nullable private final String hmacAlgorithm;
     @Nullable private final String timestamp;
@@ -78,23 +93,32 @@ public final class ChunkedInputStream extends FilterInputStream {
 
     public ChunkedInputStream(InputStream is, int maxChunkSize) {
         super(is);
+        this.delegate = is;
         this.maxChunkSize = maxChunkSize;
         checksum = null;
         trailerAlgorithm = null;
+        trailers = false;
         signingKey = null;
         hmacAlgorithm = null;
         timestamp = null;
         scope = null;
     }
 
+    /**
+     * Construct a chunked stream whose body ends in trailing headers, as
+     * one of the -TRAILER payload types does.
+     *
+     * @param trailer the x-amz-trailer header, null when there was none
+     */
     public ChunkedInputStream(InputStream is, int maxChunkSize,
             @Nullable String trailer) {
         super(is);
+        this.delegate = is;
         this.maxChunkSize = maxChunkSize;
-        var algorithm = trailer == null ? null :
-                FlexChecksum.fromHeaderName(trailer);
+        var algorithm = declaredChecksum(trailer);
         trailerAlgorithm = algorithm;
         checksum = algorithm == null ? null : algorithm.newChecksum();
+        trailers = true;
         signingKey = null;
         hmacAlgorithm = null;
         timestamp = null;
@@ -122,21 +146,57 @@ public final class ChunkedInputStream extends FilterInputStream {
      * Construct a chunked stream that verifies the per-chunk signature chain
      * AND validates the flexible-checksum trailer used by
      * STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER.
+     *
+     * @param trailer the x-amz-trailer header of a body that ends in
+     *     trailing headers, empty when it sent none; null for a body
+     *     without trailing headers
      */
     public ChunkedInputStream(InputStream is, int maxChunkSize,
             String seedSignature, byte[] signingKey, String hmacAlgorithm,
             String timestamp, String scope, @Nullable String trailer) {
         super(is);
+        this.delegate = is;
         this.maxChunkSize = maxChunkSize;
-        var algorithm = trailer == null ? null :
-                FlexChecksum.fromHeaderName(trailer);
+        var algorithm = declaredChecksum(trailer);
         trailerAlgorithm = algorithm;
         checksum = algorithm == null ? null : algorithm.newChecksum();
+        trailers = trailer != null;
         this.signingKey = signingKey.clone();
         this.hmacAlgorithm = hmacAlgorithm;
         this.timestamp = timestamp;
         this.scope = scope;
         this.previousSignature = seedSignature;
+    }
+
+    /**
+     * The checksum that x-amz-trailer names.  The header is a list, and a
+     * value that was not one checksum's name and nothing else -- padded, or
+     * with another name beside it -- used to declare no checksum at all,
+     * so that the one the body carried was never compared.
+     */
+    @Nullable
+    private static FlexChecksum declaredChecksum(@Nullable String trailer) {
+        if (trailer == null) {
+            return null;
+        }
+        for (String name : trailer.split(",", -1)) {
+            var algorithm = FlexChecksum.fromHeaderName(name.trim());
+            if (algorithm != null) {
+                return algorithm;
+            }
+        }
+        return null;
+    }
+
+    /** The algorithm of a checksum trailer, which is the declared one. */
+    private void checkDeclared(String name) throws IOException {
+        var algorithm = FlexChecksum.fromHeaderName(name.trim());
+        if (algorithm == null) {
+            throw malformed("unknown trailer: " + name);
+        }
+        if (checksum == null || algorithm != trailerAlgorithm) {
+            throw malformed("unexpected trailer: " + name);
+        }
     }
 
     @Override
@@ -145,7 +205,7 @@ public final class ChunkedInputStream extends FilterInputStream {
             if (finished) {
                 return -1;
             }
-            String line = readLine(in);
+            String line = readLine(delegate);
             // A body that stops where the next chunk header belongs is one
             // the sender did not finish: aws-chunked says it is over with a
             // zero-length chunk, and without that this cannot tell an upload
@@ -156,9 +216,9 @@ public final class ChunkedInputStream extends FilterInputStream {
                         S3ErrorCode.INCOMPLETE_BODY));
             }
             String[] parts = line.split(";", 2);
-            if (parts[0].startsWith("x-amz-checksum-")) {
+            if (isChecksumTrailer(parts[0])) {
                 if (checksum == null) {
-                    throw new IOException("unexpected trailer: " + parts[0]);
+                    throw malformed("unexpected trailer: " + parts[0]);
                 }
                 String[] checksumParts = parts[0].split(":", 2);
                 // A trailer carrying no value at all, which validateTrailerHash
@@ -172,10 +232,7 @@ public final class ChunkedInputStream extends FilterInputStream {
                 // Trimmed because a client may pad the value -- minio-go
                 // ends the line with a newline of its own, which S3 accepts.
                 var expectedHash = checksumParts[1].trim();
-                if (FlexChecksum.fromHeaderName(
-                        checksumParts[0]) == null) {
-                    throw new IllegalArgumentException("Unknown value: " + checksumParts[0]);
-                }
+                checkDeclared(checksumParts[0]);
                 // getChecksumBytes answers in AWS wire order for every
                 // algorithm, so the digest needs no reordering here.
                 var actualHash = checksum.getChecksumBytes();
@@ -185,10 +242,18 @@ public final class ChunkedInputStream extends FilterInputStream {
                 trailerValue = expectedHash;
                 currentLength = 0;
             } else {
-                currentLength = Integer.parseInt(parts[0], 16);
+                try {
+                    currentLength = Integer.parseInt(parts[0], 16);
+                } catch (NumberFormatException nfe) {
+                    // also a size too large for an int to hold
+                    currentLength = 0;
+                    throw malformed("chunk size is not a hexadecimal" +
+                            " number within range");
+                }
                 if (currentLength < 0 || currentLength > maxChunkSize) {
-                    throw new IOException(
-                            "chunk size exceeds maximum: " + currentLength);
+                    int size = currentLength;
+                    currentLength = 0;
+                    throw malformed("chunk size exceeds maximum: " + size);
                 }
             }
             if (parts.length > 1) {
@@ -198,17 +263,14 @@ public final class ChunkedInputStream extends FilterInputStream {
             } else {
                 currentSignature = null;
             }
-            if (chunk.length < currentLength) {
-                chunk = new byte[currentLength];
-            }
+            // Nothing of the chunk is readable until all of it is here, so
+            // a read that follows a failed one does not take the buffer to
+            // hold the bytes the header announced.
+            int length = currentLength;
             currentIndex = 0;
-            try {
-                ByteStreams.readFully(in, chunk, 0, currentLength);
-            } catch (EOFException eofe) {
-                // The chunk header promised bytes the body does not carry.
-                throw new IOException(new S3ProxyException(
-                        S3ErrorCode.INCOMPLETE_BODY, eofe));
-            }
+            currentLength = 0;
+            readChunk(length);
+            currentLength = length;
             if (checksum != null) {
                 checksum.update(chunk, 0, currentLength);
             }
@@ -221,20 +283,56 @@ public final class ChunkedInputStream extends FilterInputStream {
                 // validate them before signaling EOF.  The body is complete
                 // either way by now, so a stream that stops among them is
                 // one missing its terminator rather than one cut short.
-                if (checksum != null) {
+                if (trailers) {
+                    var signedTrailers = new StringBuilder();
+                    String trailerSignature = null;
+                    int trailerLength = 0;
                     while (true) {
-                        String trailerLine = readLine(in);
+                        String trailerLine = readLine(delegate);
                         if (trailerLine == null || trailerLine.isEmpty()) {
                             break;
                         }
+                        trailerLength += trailerLine.length() + 2;
+                        if (trailerLength > MAX_TRAILER_LENGTH) {
+                            throw malformed("trailers too long");
+                        }
+                        String[] trailer = trailerLine.split(":", 2);
+                        if (trailer.length == 2 && trailer[0].trim()
+                                .equalsIgnoreCase(TRAILER_SIGNATURE)) {
+                            trailerSignature = trailer[1].trim();
+                            continue;
+                        }
                         validateTrailerHash(trailerLine);
+                        if (trailer.length == 2) {
+                            signedTrailers.append(trailer[0].trim()
+                                    .toLowerCase()).append(':')
+                                    .append(trailer[1].trim()).append('\n');
+                        }
+                    }
+                    // The request promised a checksum and the body ended
+                    // without one.  Accepting that stores the object as
+                    // though it had been verified.
+                    if (checksum != null && trailerValue == null) {
+                        throw malformed("the trailer the request declared" +
+                                " was not sent");
+                    }
+                    if (signingKey != null) {
+                        verifyTrailerSignature(signedTrailers.toString(),
+                                trailerSignature);
                     }
                 }
                 finished = true;
                 return -1;
             }
-            // consume trailing \r\n
-            readLine(in);
+            // The line ending that closes the chunk.  Anything before it is
+            // more than the header announced; skipped, it left the object
+            // short of what the client sent, and reported it stored.
+            String extra = readLine(delegate);
+            if (extra != null && !extra.isEmpty()) {
+                currentLength = 0;
+                throw new IOException(new S3ProxyException(
+                        S3ErrorCode.INCOMPLETE_BODY));
+            }
         }
         return chunk[currentIndex++] & 0xFF;
     }
@@ -262,6 +360,33 @@ public final class ChunkedInputStream extends FilterInputStream {
             total += n;
         }
         return total;
+    }
+
+    /**
+     * Read the next chunk's bytes into the buffer.  The header that
+     * announced them is a promise that costs its sender a few bytes, and a
+     * body is decoded before anything has authorized the request -- a form
+     * POST carries its policy inside it -- so the buffer is not sized from
+     * the header.  It grows as the bytes arrive, and a request holds memory
+     * in proportion to what it has sent rather than to what it says it will.
+     */
+    private void readChunk(int length) throws IOException {
+        int filled = 0;
+        while (filled < length) {
+            if (filled == chunk.length) {
+                chunk = Arrays.copyOf(chunk, (int) Math.min(length,
+                        Math.max(INITIAL_CHUNK_BUFFER_SIZE,
+                                2L * chunk.length)));
+            }
+            int count = delegate.read(chunk, filled,
+                    Math.min(chunk.length, length) - filled);
+            if (count == -1) {
+                // The chunk header promised bytes the body does not carry.
+                throw new IOException(new S3ProxyException(
+                        S3ErrorCode.INCOMPLETE_BODY));
+            }
+            filled += count;
+        }
     }
 
     private void verifyChunkSignature(byte[] data, int len,
@@ -306,6 +431,46 @@ public final class ChunkedInputStream extends FilterInputStream {
     }
 
     /**
+     * Verifies x-amz-trailer-signature, which closes the chain the chunk
+     * signatures form: it signs the trailing headers against the signature
+     * of the final chunk.  Unverified, the trailer of a signed upload was
+     * the one part of it anyone on the path could rewrite.
+     */
+    private void verifyTrailerSignature(String trailers,
+            @Nullable String signature) throws IOException {
+        if (signature == null) {
+            throw new IOException(new S3ProxyException(
+                    S3ErrorCode.SIGNATURE_DOES_NOT_MATCH));
+        }
+        String expected;
+        try {
+            if (sha256 == null) {
+                sha256 = MessageDigest.getInstance("SHA-256");
+            }
+            String trailersHash = HexFormat.of().formatHex(sha256.digest(
+                    trailers.getBytes(StandardCharsets.UTF_8)));
+            String stringToSign = "AWS4-HMAC-SHA256-TRAILER\n" +
+                    timestamp + "\n" +
+                    scope + "\n" +
+                    previousSignature + "\n" +
+                    trailersHash;
+            if (mac == null) {
+                Mac newMac = Mac.getInstance(hmacAlgorithm);
+                newMac.init(new SecretKeySpec(signingKey, hmacAlgorithm));
+                mac = newMac;
+            }
+            expected = HexFormat.of().formatHex(
+                    mac.doFinal(stringToSign.getBytes(StandardCharsets.UTF_8)));
+        } catch (InvalidKeyException | NoSuchAlgorithmException e) {
+            throw new IOException(e);
+        }
+        if (!constantTimeEquals(expected, signature)) {
+            throw new IOException(new S3ProxyException(
+                    S3ErrorCode.SIGNATURE_DOES_NOT_MATCH));
+        }
+    }
+
+    /**
      * The algorithm the request promised in x-amz-trailer, null when it
      * promised none.
      */
@@ -331,19 +496,35 @@ public final class ChunkedInputStream extends FilterInputStream {
      */
     private void validateTrailerHash(String line) throws IOException {
         String[] parts = line.split(":", 2);
-        if (parts.length != 2 || !parts[0].startsWith("x-amz-checksum-")) {
+        if (parts.length != 2 || !isChecksumTrailer(parts[0])) {
             return;
         }
         String expectedHash = parts[1].trim();
-        if (FlexChecksum.fromHeaderName(parts[0].trim()) == null) {
-            throw new IOException("unknown trailer: " + parts[0]);
-        }
+        checkDeclared(parts[0]);
         var actualHash = requireNonNull(checksum).getChecksumBytes();
         if (!expectedHash.equals(
                 Base64.getEncoder().encodeToString(actualHash))) {
             throw new IOException(new S3ProxyException(S3ErrorCode.BAD_DIGEST));
         }
         trailerValue = expectedHash;
+    }
+
+    /** Whether a trailing header is a checksum, in any case, as on S3. */
+    private static boolean isChecksumTrailer(String line) {
+        return line.regionMatches(/*ignoreCase=*/ true, 0,
+                CHECKSUM_TRAILER_PREFIX, 0, CHECKSUM_TRAILER_PREFIX.length());
+    }
+
+    /**
+     * Framing that is not aws-chunked.  It is the client's doing, so it is
+     * carried as the S3 error the handler unwraps and answers 400 for; a
+     * bare IOException reads as the server's own failure and answers 500,
+     * which a client retries.
+     */
+    private static IOException malformed(String detail) {
+        return new IOException(new S3ProxyException(
+                S3ErrorCode.INVALID_REQUEST,
+                "The aws-chunked body is malformed: " + detail));
     }
 
     private static boolean constantTimeEquals(String a, String b) {
@@ -377,13 +558,13 @@ public final class ChunkedInputStream extends FilterInputStream {
                 if (ch == '\n') {
                     break;
                 } else {
-                    throw new IOException("unexpected char after \\r: " + ch);
+                    throw malformed("unexpected char after \\r: " + ch);
                 }
             } else if (ch == -1) {
                 return null;
             }
             if (builder.length() >= MAX_LINE_LENGTH) {
-                throw new IOException("chunk header too long");
+                throw malformed("chunk header too long");
             }
             builder.append((char) ch);
         }

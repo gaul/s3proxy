@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
@@ -149,6 +150,48 @@ public final class CopySourceAuthorizationTest {
         assertThat(blobStore.blobExists(attackerContainer, "loot")).isFalse();
     }
 
+    /**
+     * Nor through another spelling of the bucket: a store which ignores case
+     * opens the victim's bucket for it, so the locator must refuse it too.
+     */
+    @Test
+    public void testCopyFromOtherCaseOfSourceIsDenied() {
+        putSecret();
+
+        String errorCode = catchErrorCode(() -> attackerClient.copyObject(
+                b -> b.sourceBucket(victimContainer.toUpperCase(Locale.ROOT))
+                        .sourceKey("secret")
+                        .destinationBucket(attackerContainer)
+                        .destinationKey("loot")));
+        assertThat(errorCode).isEqualTo("AccessDenied");
+    }
+
+    /**
+     * The source is held to the names a bucket in the URI may have, so that
+     * the locator is not asked about a name the store may read differently.
+     */
+    @Test
+    public void testCopyFromInvalidSourceBucketNameIsDenied()
+            throws Exception {
+        // U+200D, which a case-insensitive volume ignores in a name
+        String unaddressable = "\u200d" + attackerContainer;
+        blobStore.createContainer(unaddressable);
+        try {
+            TestUtils.putBlob(blobStore, unaddressable, "mine",
+                    ByteSource.wrap(new byte[1]));
+
+            String errorCode = catchErrorCode(() -> attackerClient.copyObject(
+                    b -> b.sourceBucket(unaddressable).sourceKey("mine")
+                            .destinationBucket(attackerContainer)
+                            .destinationKey("copy")));
+            assertThat(errorCode).isEqualTo("NoSuchBucket");
+            assertThat(blobStore.blobExists(attackerContainer, "copy"))
+                    .isFalse();
+        } finally {
+            blobStore.deleteContainer(unaddressable);
+        }
+    }
+
     /** Same for the multipart UploadPartCopy variant. */
     @Test
     public void testCopyPartFromUnauthorizedSourceIsDenied() {
@@ -168,6 +211,64 @@ public final class CopySourceAuthorizationTest {
                 .isNotNull();
     }
 
+    /**
+     * A grant for another store does not authorize the source either.  The
+     * attacker's buckets live on a store of its own, except attacker-* which
+     * the locator places on the victim's: the victim bucket does not exist
+     * for the attacker, but a copy that runs on the destination's store
+     * would find it there.
+     */
+    @Test
+    public void testCopyFromSourceOnAnotherStoreIsRefused() {
+        putSecret();
+        serveAttackerFromItsOwnStore();
+
+        assertThat(catchErrorCode(() -> attackerClient.getObject(
+                b -> b.bucket(victimContainer).key("secret"))))
+                .isEqualTo("NoSuchBucket");
+        assertThat(catchErrorCode(() -> attackerClient.copyObject(
+                b -> b.sourceBucket(victimContainer).sourceKey("secret")
+                        .destinationBucket(attackerContainer)
+                        .destinationKey("loot"))))
+                .as("copy from a bucket served by another store must fail")
+                .isEqualTo("NotImplemented");
+        assertThat(blobStore.blobExists(attackerContainer, "loot")).isFalse();
+    }
+
+    /** Same for the multipart UploadPartCopy variant. */
+    @Test
+    public void testCopyPartFromSourceOnAnotherStoreIsRefused() {
+        putSecret();
+        serveAttackerFromItsOwnStore();
+
+        String uploadId = attackerClient.createMultipartUpload(
+                b -> b.bucket(attackerContainer).key("loot")).uploadId();
+        assertThat(catchErrorCode(() -> attackerClient.uploadPartCopy(
+                b -> b.sourceBucket(victimContainer).sourceKey("secret")
+                        .destinationBucket(attackerContainer)
+                        .destinationKey("loot")
+                        .uploadId(uploadId).partNumber(1))))
+                .as("UploadPartCopy from another store's bucket must fail")
+                .isEqualTo("NotImplemented");
+        assertThat(attackerClient.listParts(b -> b.bucket(attackerContainer)
+                .key("loot").uploadId(uploadId)).parts()).isEmpty();
+    }
+
+    /** Two buckets which the locator serves from one store still copy. */
+    @Test
+    public void testCopyWithinLocatedStoreSucceeds() {
+        serveAttackerFromItsOwnStore();
+        attackerClient.putObject(
+                b -> b.bucket(attackerContainer).key("mine"),
+                RequestBody.fromString("mine"));
+
+        attackerClient.copyObject(b -> b.sourceBucket(attackerContainer)
+                .sourceKey("mine").destinationBucket(attackerContainer)
+                .destinationKey("copy"));
+
+        assertThat(blobStore.blobExists(attackerContainer, "copy")).isTrue();
+    }
+
     /** A copy within the identity's own buckets still works. */
     @Test
     public void testCopyFromAuthorizedSourceSucceeds() {
@@ -180,6 +281,24 @@ public final class CopySourceAuthorizationTest {
                 .destinationKey("copy"));
 
         assertThat(blobStore.blobExists(attackerContainer, "copy")).isTrue();
+    }
+
+    /**
+     * Give the attacker a default store of its own and leave only attacker-*
+     * on the shared one, with no glob claiming the victim's bucket.
+     */
+    private void serveAttackerFromItsOwnStore() {
+        var credsMap = ImmutableMap.of(
+                VICTIM_IDENTITY,
+                new AccessGrant(VICTIM_CREDENTIAL, blobStore),
+                ATTACKER_IDENTITY,
+                new AccessGrant(ATTACKER_CREDENTIAL,
+                        TestUtils.createTransientBlobStore()));
+        var globMap = Map.of(
+                FileSystems.getDefault().getPathMatcher("glob:attacker-*"),
+                new GlobTarget(Optional.of(ATTACKER_IDENTITY), blobStore));
+        s3Proxy.setBlobStoreLocator(
+                new GlobBlobStoreLocator(credsMap, globMap));
     }
 
     private void putSecret() {

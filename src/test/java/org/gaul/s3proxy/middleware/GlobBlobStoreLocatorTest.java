@@ -57,6 +57,20 @@ public final class GlobBlobStoreLocatorTest {
     }
 
     @Test
+    public void testScopesBucketsOnlyWithGlobs() {
+        var credsMap = ImmutableMap.of(
+                "id1", new AccessGrant("one", blobStoreOne));
+        assertThat(new GlobBlobStoreLocator(credsMap, Map.of())
+                .scopesBuckets()).isFalse();
+
+        var globMap = Map.of(
+                FileSystems.getDefault().getPathMatcher("glob:container1"),
+                new GlobTarget(Optional.of("id1"), blobStoreOne));
+        assertThat(new GlobBlobStoreLocator(credsMap, globMap)
+                .scopesBuckets()).isTrue();
+    }
+
+    @Test
     public void testLocateContainer() {
         var credsMap = ImmutableMap.of(
                 "id1", new AccessGrant("one", blobStoreOne),
@@ -84,6 +98,21 @@ public final class GlobBlobStoreLocatorTest {
     }
 
     @Test
+    public void testLocateNullIdentity() {
+        // Map.of refuses a null key rather than answering that it has none
+        var locator = new GlobBlobStoreLocator(
+                Map.of("id1", new AccessGrant("one", blobStoreOne)),
+                Map.of(FileSystems.getDefault().getPathMatcher(
+                        "glob:container2"),
+                        new GlobTarget(Optional.of("id1"), blobStoreTwo)));
+
+        assertThat(locator.locateBlobStore(null, "container2", null)
+                .blobStore()).isSameAs(blobStoreTwo);
+        assertThat(locator.locateBlobStore(null, "foo", null)
+                .blobStore()).isSameAs(blobStoreOne);
+    }
+
+    @Test
     public void testLocateGlob() {
         var credsMap = ImmutableSortedMap.of(
                 "id0", new AccessGrant("zero", blobStoreOne),
@@ -105,6 +134,59 @@ public final class GlobBlobStoreLocatorTest {
                 .blobStore()).isSameAs(blobStoreTwo);
     }
 
+    /** Every spelling of a bucket belongs to the identity its glob names. */
+    @Test
+    public void testLocateGlobIgnoresCase() {
+        var credsMap = ImmutableMap.of(
+                "id1", new AccessGrant("one", blobStoreOne),
+                "id2", new AccessGrant("two", blobStoreTwo));
+        var globMap = Map.of(
+                FileSystems.getDefault().getPathMatcher("glob:one-*"),
+                new GlobTarget(Optional.of("id1"), blobStoreOne),
+                FileSystems.getDefault().getPathMatcher("glob:[!o]*"),
+                new GlobTarget(Optional.of("id2"), blobStoreTwo));
+        var locator = new GlobBlobStoreLocator(credsMap, globMap);
+
+        assertThat(locator.locateBlobStore("id2", "one-bucket", null))
+                .isNull();
+        assertThat(locator.locateBlobStore("id2", "ONE-bucket", null))
+                .isNull();
+        assertThat(locator.locateBlobStore("id2", "One-Bucket", null))
+                .isNull();
+        assertThat(locator.locateBlobStore("id1", "ONE-bucket", null)
+                .blobStore()).isSameAs(blobStoreOne);
+        assertThat(locator.locateBlobStore("id2", "TWO-bucket", null)
+                .blobStore()).isSameAs(blobStoreTwo);
+    }
+
+    @Test
+    public void testOverlappingGlobsServeTheirOwner() {
+        var credsMap = ImmutableSortedMap.of(
+                "id1", new AccessGrant("one", blobStoreOne),
+                "id2", new AccessGrant("two", blobStoreTwo));
+        // in either order: each bucket name below matches both globs
+        for (boolean reversed : new boolean[] {false, true}) {
+            var first = FileSystems.getDefault().getPathMatcher(
+                    "glob:data-*");
+            var second = FileSystems.getDefault().getPathMatcher(
+                    "glob:*-archive");
+            var targetOne = new GlobTarget(Optional.of("id1"), blobStoreOne);
+            var targetTwo = new GlobTarget(Optional.of("id2"), blobStoreTwo);
+            var globMap = reversed ?
+                    ImmutableMap.of(second, targetTwo, first, targetOne) :
+                    ImmutableMap.of(first, targetOne, second, targetTwo);
+            var locator = new GlobBlobStoreLocator(credsMap, globMap);
+
+            assertThat(locator.locateBlobStore("id1", "data-archive", null)
+                    .blobStore()).isSameAs(blobStoreOne);
+            assertThat(locator.locateBlobStore("id2", "data-archive", null)
+                    .blobStore()).isSameAs(blobStoreTwo);
+            // a bucket only another identity's glob covers stays refused
+            assertThat(locator.locateBlobStore("id2", "data-live", null))
+                    .isNull();
+        }
+    }
+
     @Test
     public void testGlobLocatorAnonymous() {
         // Anonymous access stores an absent identity in the glob map
@@ -124,5 +206,45 @@ public final class GlobBlobStoreLocatorTest {
                 .blobStore()).isSameAs(blobStoreTwo);
         // A presented identity must not match an anonymous glob entry
         assertThat(locator.locateBlobStore("foo", "one", null)).isNull();
+    }
+
+    @Test
+    public void testGlobLocatorAnonymousUnassigned() {
+        // Without an identity, a bucket which no glob matches belongs to the
+        // blob store given for such buckets, not to the first glob's
+        var globMap = ImmutableMap.of(
+                FileSystems.getDefault().getPathMatcher("glob:one"),
+                new GlobTarget(Optional.empty(), blobStoreOne));
+        var locator = new GlobBlobStoreLocator(
+                ImmutableMap.of(), globMap, blobStoreTwo);
+
+        assertThat(locator.locateBlobStore(null, "one", null)
+                .blobStore()).isSameAs(blobStoreOne);
+        assertThat(locator.locateBlobStore(null, "two", null)
+                .blobStore()).isSameAs(blobStoreTwo);
+        assertThat(locator.locateBlobStore(null, null, null)
+                .blobStore()).isSameAs(blobStoreTwo);
+        assertThat(locator.locateBlobStore("foo", "two", null)).isNull();
+    }
+
+    @Test
+    public void testGlobLocatorAnonymousUnassignedWithIdentity() {
+        // Without an identity, a bucket which no glob matches belongs to the
+        // blob store given for such buckets, not to the first identity's
+        var credsMap = ImmutableMap.of(
+                "id1", new AccessGrant("one", blobStoreOne));
+        var globMap = ImmutableMap.of(
+                FileSystems.getDefault().getPathMatcher("glob:one"),
+                new GlobTarget(Optional.of("id1"), blobStoreOne));
+        var locator = new GlobBlobStoreLocator(
+                credsMap, globMap, blobStoreTwo);
+
+        AccessGrant grant = locator.locateBlobStore(null, "two", null);
+        assertThat(grant.blobStore()).isSameAs(blobStoreTwo);
+        assertThat(grant.credential()).isEmpty();
+        assertThat(locator.locateBlobStore(null, "one", null)
+                .blobStore()).isSameAs(blobStoreOne);
+        assertThat(locator.locateBlobStore("id1", "two", null)
+                .blobStore()).isSameAs(blobStoreOne);
     }
 }

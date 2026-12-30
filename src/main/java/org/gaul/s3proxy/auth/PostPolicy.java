@@ -26,6 +26,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
+import com.google.common.base.Splitter;
+
 import org.gaul.s3proxy.S3ErrorCode;
 import org.gaul.s3proxy.S3ProxyException;
 import org.jspecify.annotations.Nullable;
@@ -91,7 +93,25 @@ public final class PostPolicy {
      */
     private record Condition(boolean startsWith, String field, String value) {
         boolean matches(String actual) {
-            return startsWith ? actual.startsWith(value) : actual.equals(value);
+            if (!startsWith) {
+                return actual.equals(value);
+            }
+            // S3 reads a Content-Type holding commas as a list, every member
+            // of which has to meet a starts-with.  A browser reads the header
+            // the object is later served with as a list too and takes its
+            // last member for the type, so a prefix that held for the string
+            // as a whole would admit "video/mp4,text/html" under "video/".
+            // The members are trimmed, as a list header's are.
+            if (field.equals("content-type")) {
+                for (String member : Splitter.on(',').trimResults()
+                        .split(actual)) {
+                    if (!member.startsWith(value)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return actual.startsWith(value);
         }
     }
 
@@ -160,12 +180,19 @@ public final class PostPolicy {
             } else if (node.isArray() && node.size() == 3) {
                 String operator = lower(stringValue(node.get(0)));
                 if (operator.equals("content-length-range")) {
-                    minLength = length(node.get(1));
-                    maxLength = length(node.get(2));
-                    if (minLength > maxLength) {
+                    long min = length(node.get(1));
+                    long max = length(node.get(2));
+                    if (min > max) {
                         throw invalid("Invalid policy: content-length-range" +
                                 " minimum exceeds its maximum", null);
                     }
+                    // Every condition has to hold, so a further range narrows
+                    // the ones before it rather than replacing them.  Ranges
+                    // that do not overlap leave a minimum above the maximum,
+                    // which no payload satisfies.
+                    minLength = Math.max(minLength, min);
+                    maxLength = maxLength == NO_LIMIT ? max :
+                            Math.min(maxLength, max);
                 } else if (operator.equals("eq") ||
                         operator.equals("starts-with")) {
                     String field = stringValue(node.get(1));
@@ -278,6 +305,13 @@ public final class PostPolicy {
     private static long length(JsonNode node) {
         long value;
         if (node.isIntegralNumber()) {
+            // JSON sets no limit on an integer, and Jackson throws rather
+            // than truncate one past a long, which reached the client as a
+            // 500.  No payload is that long, so no policy means it.
+            if (!node.canConvertToLong()) {
+                throw invalid("Invalid policy: content-length-range bound " +
+                        node.asString() + " is out of range", null);
+            }
             value = node.longValue();
         } else if (node.isString()) {
             // Some form builders quote the bounds.
@@ -298,7 +332,7 @@ public final class PostPolicy {
         return value;
     }
 
-    private static String stringValue(JsonNode node) {
+    private static String stringValue(@Nullable JsonNode node) {
         if (node == null || !node.isString()) {
             throw invalid("Invalid policy: expected a string", null);
         }

@@ -18,14 +18,22 @@ package org.gaul.s3proxy;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.InetAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
+import org.gaul.s3proxy.auth.AuthenticationType;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+
+import software.amazon.awssdk.services.s3.model.BucketCannedACL;
 
 public final class S3ProxyMetricsEndpointTest {
     // Prometheus text exposition marker in the metrics Content-Type; absent
@@ -57,6 +65,36 @@ public final class S3ProxyMetricsEndpointTest {
         return HttpClient.newHttpClient().send(
                 HttpRequest.newBuilder(URI.create(url)).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * The metrics, once {@code recorded} holds of them.  A request is
+     * counted after its response is complete -- the handler closes the
+     * writer, and the count follows in the servlet's finally -- so a scrape
+     * sent as soon as that response arrives can be answered before it.
+     */
+    private static String metricsOnce(String base,
+            Predicate<String> recorded) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
+            String metrics = get(base + "/metrics").body();
+            if (recorded.test(metrics) || System.nanoTime() > deadline) {
+                return metrics;
+            }
+            Thread.sleep(10);
+        }
+    }
+
+    /** How many requests of one S3 operation the metrics have counted. */
+    private static long count(String metrics, String operation) {
+        return metrics.lines()
+                .filter(line -> line.startsWith(
+                        "http_server_request_duration_seconds_count{"))
+                .filter(line -> line.contains(
+                        "s3_operation=\"" + operation + "\""))
+                .mapToLong(line -> Long.parseLong(
+                        line.substring(line.lastIndexOf(' ') + 1)))
+                .sum();
     }
 
     @Test
@@ -101,5 +139,140 @@ public final class S3ProxyMetricsEndpointTest {
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.headers().firstValue("Content-Type")
                 .orElse("")).contains(PROMETHEUS_CONTENT_TYPE);
+    }
+
+    /**
+     * On the S3 endpoint /metrics is also a bucket's name.  Every request
+     * for the path was answered with the metrics and 200: creating that
+     * bucket created nothing and said that it had.  Only a GET of the bare
+     * path is a scrape, as only one of /healthz asks after the proxy.
+     */
+    @Test
+    public void testOnlyBareGetIsAScrape() throws Exception {
+        s3Proxy = baseBuilder()
+                .metricsEnabled(true)
+                .build();
+        s3Proxy.start();
+        String base = "http://127.0.0.1:" + s3Proxy.getPort();
+        var client = HttpClient.newHttpClient();
+
+        assertThat(get(base + "/metrics?list-type=2").statusCode())
+                .isEqualTo(404);
+        assertThat(client.send(HttpRequest.newBuilder(
+                URI.create(base + "/metrics"))
+                .PUT(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode())
+                .isEqualTo(200);
+        HttpResponse<String> listing = get(base + "/metrics?list-type=2");
+        assertThat(listing.statusCode()).isEqualTo(200);
+        assertThat(listing.body()).contains("<ListBucketResult");
+        assertThat(get(base + "/metrics").headers().firstValue(
+                "Content-Type").orElse("")).contains(PROMETHEUS_CONTENT_TYPE);
+
+        assertThat(get(base + "/healthz").body()).contains("\"status\"");
+        HttpResponse<String> healthz = get(base + "/healthz?list-type=2");
+        assertThat(healthz.statusCode()).isEqualTo(404);
+        assertThat(healthz.body()).contains("NoSuchBucket");
+    }
+
+    /**
+     * The body size histograms sum to the bytes each operation received and
+     * sent: an upload counts toward the request sizes and a download toward
+     * the response sizes.
+     */
+    @Test
+    public void testBodySizesAreRecorded() throws Exception {
+        s3Proxy = baseBuilder()
+                .metricsEnabled(true)
+                .build();
+        s3Proxy.start();
+        String base = "http://127.0.0.1:" + s3Proxy.getPort();
+        var client = HttpClient.newHttpClient();
+        var content = new byte[1000];
+
+        assertThat(client.send(HttpRequest.newBuilder(
+                URI.create(base + "/bucket"))
+                .PUT(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode())
+                .isEqualTo(200);
+        assertThat(client.send(HttpRequest.newBuilder(
+                URI.create(base + "/bucket/key"))
+                .PUT(HttpRequest.BodyPublishers.ofByteArray(content)).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode())
+                .isEqualTo(200);
+        for (int i = 0; i < 2; ++i) {
+            assertThat(client.send(HttpRequest.newBuilder(
+                    URI.create(base + "/bucket/key")).build(),
+                    HttpResponse.BodyHandlers.ofByteArray()).body())
+                    .hasSize(content.length);
+        }
+
+        String metrics = metricsOnce(base, m ->
+                count(m, "PutObject") == 1 && count(m, "GetObject") == 2);
+        assertThat(sum(metrics, "http_server_request_body_size_bytes",
+                "PutObject")).isEqualTo(1000);
+        assertThat(sum(metrics, "http_server_response_body_size_bytes",
+                "PutObject")).isZero();
+        assertThat(sum(metrics, "http_server_request_body_size_bytes",
+                "GetObject")).isZero();
+        assertThat(sum(metrics, "http_server_response_body_size_bytes",
+                "GetObject")).isEqualTo(2000);
+    }
+
+    /** The _sum sample of one histogram for one S3 operation. */
+    private static double sum(String metrics, String name, String operation) {
+        return metrics.lines()
+                .filter(line -> line.startsWith(name + "_sum{"))
+                .filter(line -> line.contains(
+                        "s3_operation=\"" + operation + "\""))
+                .mapToDouble(line -> Double.parseDouble(
+                        line.substring(line.lastIndexOf(' ') + 1)))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                        "no " + name + " for " + operation + " in:\n" +
+                        metrics));
+    }
+
+    /**
+     * A raw socket, since HttpClient will not send a request line in
+     * absolute form, whose scheme Jetty reports as the request's.
+     */
+    @Test
+    public void testUnauthenticatedRequestDoesNotChooseLabels()
+            throws Exception {
+        s3Proxy = baseBuilder()
+                .awsAuthentication(AuthenticationType.AWS_V2_OR_V4,
+                        "local-identity", "local-credential")
+                .metricsEnabled(true)
+                .build();
+        s3Proxy.start();
+        blobStore.createContainer("public-bucket");
+        blobStore.setContainerAccess("public-bucket",
+                BucketCannedACL.PUBLIC_READ);
+
+        String response;
+        try (var socket = new Socket(InetAddress.getLoopbackAddress(),
+                s3Proxy.getPort())) {
+            socket.getOutputStream().write(("DELETE chosen-scheme:" +
+                    "//127.0.0.1/chosen-bucket/key HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1\r\n" +
+                    "Connection: close\r\n\r\n").getBytes(
+                            StandardCharsets.US_ASCII));
+            response = new String(socket.getInputStream().readAllBytes(),
+                    StandardCharsets.UTF_8);
+        }
+        assertThat(response).startsWith("HTTP/1.1 404 ");
+        // An anonymous request that is let through does name its bucket.
+        assertThat(get("http://127.0.0.1:" + s3Proxy.getPort() +
+                "/public-bucket").statusCode()).isEqualTo(200);
+
+        String metrics = metricsOnce("http://127.0.0.1:" +
+                s3Proxy.getPort(),
+                m -> m.contains("s3_bucket=\"public-bucket\""));
+        assertThat(metrics).contains("s3_operation=\"DeleteObject\"");
+        assertThat(metrics).contains("url_scheme=\"http\"");
+        assertThat(metrics).doesNotContain("chosen-scheme");
+        assertThat(metrics).doesNotContain("chosen-bucket");
+        assertThat(metrics).contains("s3_bucket=\"public-bucket\"");
     }
 }

@@ -18,26 +18,39 @@ package org.gaul.s3proxy;
 
 import java.util.Collection;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+import org.jspecify.annotations.Nullable;
+
 import tools.jackson.dataformat.xml.annotation.JacksonXmlElementWrapper;
 import tools.jackson.dataformat.xml.annotation.JacksonXmlProperty;
 
 public record CompleteMultipartUploadRequest(
         @JacksonXmlProperty(localName = "Part")
         @JacksonXmlElementWrapper(useWrapping = false)
-        Collection<Part> parts) {
+        @Nullable Collection<Part> parts) {
 
     public record Part(
+            // Required, so that a Part without one is refused as
+            // MalformedXML, as S3 does, rather than bound to zero.
+            @JsonProperty(required = true)
             @JacksonXmlProperty(localName = "PartNumber") int partNumber,
-            @JacksonXmlProperty(localName = "ETag") String eTag,
+            @JacksonXmlProperty(localName = "ETag") @Nullable String eTag,
             // Per-part flexible checksums, enforced in
             // handleCompleteMultipartUpload to form the composite checksum.
-            @JacksonXmlProperty(localName = "ChecksumCRC32") String checksumCRC32,
+            @JacksonXmlProperty(localName = "ChecksumCRC32")
+            @Nullable String checksumCRC32,
             @JacksonXmlProperty(localName = "ChecksumCRC32C")
-            String checksumCRC32C,
+            @Nullable String checksumCRC32C,
             @JacksonXmlProperty(localName = "ChecksumCRC64NVME")
-            String checksumCRC64NVME,
-            @JacksonXmlProperty(localName = "ChecksumSHA1") String checksumSHA1,
+            @Nullable String checksumCRC64NVME,
+            @JacksonXmlProperty(localName = "ChecksumSHA1")
+            @Nullable String checksumSHA1,
             @JacksonXmlProperty(localName = "ChecksumSHA256")
-            String checksumSHA256) {
+            @Nullable String checksumSHA256,
+            @JacksonXmlProperty(localName = "ChecksumSHA512")
+            @Nullable String checksumSHA512,
+            @JacksonXmlProperty(localName = "ChecksumMD5")
+            @Nullable String checksumMD5) {
     }
 }

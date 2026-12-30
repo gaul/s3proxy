@@ -25,11 +25,15 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Properties;
 
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.gaul.s3proxy.blobstore.BlobStore;
 import org.gaul.s3proxy.blobstore.MD5;
+import org.gaul.s3proxy.middleware.Middlewares;
 import org.gaul.s3proxy.nio2blob.FilesystemNio2BlobStore;
 import org.gaul.s3proxy.nio2blob.TransientNio2BlobStore;
 import org.junit.jupiter.api.AfterEach;
@@ -44,6 +48,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.ObjectAttributes;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryptionByDefault;
@@ -215,6 +220,59 @@ public final class ServerSideEncryptionTest {
         assertThat(source.serverSideEncryption())
                 .isEqualTo(ServerSideEncryption.AES256);
         assertThat(source.ssekmsKeyId()).isNull();
+    }
+
+    /**
+     * A copy of an object onto itself is refused unless it changes something,
+     * and naming the encryption is what S3 counts as a change: it is how a
+     * caller re-encrypts an object in place.  Verified against AWS, which
+     * accepts the copy even when it names the encryption the object has.
+     */
+    @Test
+    public void testCopyOntoItselfNamingEncryption() throws Exception {
+        startEncrypting();
+        client.putObject(b -> b.bucket(containerName).key("blob"),
+                RequestBody.fromString("payload"));
+
+        assertThatThrownBy(() -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("blob")
+                .destinationBucket(containerName).destinationKey("blob")))
+                .isInstanceOf(S3Exception.class)
+                .satisfies(thrown -> assertThat(
+                        ((S3Exception) thrown).awsErrorDetails().errorCode())
+                        .isEqualTo("InvalidRequest"));
+
+        var copy = client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("blob")
+                .destinationBucket(containerName).destinationKey("blob")
+                .serverSideEncryption(ServerSideEncryption.AWS_KMS)
+                .ssekmsKeyId(KMS_KEY_ID));
+        assertThat(copy.serverSideEncryption())
+                .isEqualTo(ServerSideEncryption.AWS_KMS);
+        var head = client.headObject(b -> b.bucket(containerName).key("blob"));
+        assertThat(head.serverSideEncryption())
+                .isEqualTo(ServerSideEncryption.AWS_KMS);
+
+        client.putObject(b -> b.bucket(containerName).key("customer")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                RequestBody.fromString("payload"));
+        client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey("customer")
+                .destinationBucket(containerName).destinationKey("customer")
+                .copySourceSSECustomerAlgorithm("AES256")
+                .copySourceSSECustomerKey(encodeKey(KEY_A))
+                .copySourceSSECustomerKeyMD5(keyMD5(KEY_A))
+                .sseCustomerAlgorithm("AES256")
+                .sseCustomerKey(encodeKey(KEY_A))
+                .sseCustomerKeyMD5(keyMD5(KEY_A)));
+        var get = client.getObjectAsBytes(b -> b.bucket(containerName)
+                .key("customer")
+                .sseCustomerAlgorithm("AES256")
+                .sseCustomerKey(encodeKey(KEY_A))
+                .sseCustomerKeyMD5(keyMD5(KEY_A)));
+        assertThat(get.asUtf8String()).isEqualTo("payload");
     }
 
     @Test
@@ -394,6 +452,54 @@ public final class ServerSideEncryptionTest {
         assertThat(get.asUtf8String()).isEqualTo("payload");
     }
 
+    /**
+     * A key ending in a slash is kept as a directory, written again in place
+     * rather than replaced, so a marker written a second time must take
+     * nothing over from the first -- nor from one deleted while keys below
+     * it kept the directory.  A customer key left behind made the owner's
+     * later marker answer 400 to every read without that key.
+     */
+    @Test
+    public void testDirectoryMarkerForgetsItsEncryption() throws Exception {
+        startEncrypting();
+
+        for (boolean deleted : new boolean[] {false, true}) {
+            String marker = "dir" + deleted + "/";
+            if (deleted) {
+                client.putObject(b -> b.bucket(containerName)
+                        .key(marker + "blob"), RequestBody.empty());
+            }
+            client.putObject(b -> b.bucket(containerName).key(marker)
+                            .sseCustomerAlgorithm("AES256")
+                            .sseCustomerKey(encodeKey(KEY_A))
+                            .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                    RequestBody.empty());
+            if (deleted) {
+                client.deleteObject(b -> b.bucket(containerName).key(marker));
+            }
+            client.putObject(b -> b.bucket(containerName).key(marker),
+                    RequestBody.empty());
+            var head = client.headObject(
+                    b -> b.bucket(containerName).key(marker));
+            assertThat(head.sseCustomerAlgorithm()).as(marker).isNull();
+
+            client.putObject(b -> b.bucket(containerName).key(marker)
+                            .serverSideEncryption(ServerSideEncryption.AWS_KMS)
+                            .ssekmsKeyId(KMS_KEY_ID),
+                    RequestBody.empty());
+            if (deleted) {
+                client.deleteObject(b -> b.bucket(containerName).key(marker));
+            }
+            client.putObject(b -> b.bucket(containerName).key(marker),
+                    RequestBody.empty());
+            head = client.headObject(
+                    b -> b.bucket(containerName).key(marker));
+            assertThat(head.serverSideEncryption()).as(marker)
+                    .isNotEqualTo(ServerSideEncryption.AWS_KMS);
+            assertThat(head.ssekmsKeyId()).as(marker).isNull();
+        }
+    }
+
     @Test
     public void testCustomerKeyAnswersOnlyToItself() throws Exception {
         startEncrypting();
@@ -415,6 +521,26 @@ public final class ServerSideEncryptionTest {
                         .sseCustomerKey(encodeKey(KEY_B))
                         .sseCustomerKeyMD5(keyMD5(KEY_B))));
 
+        // Its attributes are no more to be had without the key than its
+        // headers are.
+        assertStatus(400, () -> client.getObjectAttributes(
+                b -> b.bucket(containerName).key("blob")
+                        .objectAttributes(ObjectAttributes.E_TAG,
+                                ObjectAttributes.OBJECT_SIZE)));
+        assertStatus(400, () -> client.getObjectAttributes(
+                b -> b.bucket(containerName).key("blob")
+                        .objectAttributes(ObjectAttributes.E_TAG)
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_B))
+                        .sseCustomerKeyMD5(keyMD5(KEY_B))));
+        assertThat(client.getObjectAttributes(
+                b -> b.bucket(containerName).key("blob")
+                        .objectAttributes(ObjectAttributes.OBJECT_SIZE)
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A))).objectSize())
+                .isEqualTo(7);
+
         // An object resting under no key refuses any key offered.
         client.putObject(b -> b.bucket(containerName).key("plain"),
                 RequestBody.fromString("payload"));
@@ -423,6 +549,107 @@ public final class ServerSideEncryptionTest {
                         .sseCustomerAlgorithm("AES256")
                         .sseCustomerKey(encodeKey(KEY_A))
                         .sseCustomerKeyMD5(keyMD5(KEY_A))));
+    }
+
+    @Test
+    public void testCustomerKeyJudgedBeforeConditionsAndRange()
+            throws Exception {
+        startEncrypting();
+        client.putBucketVersioning(b -> b.bucket(containerName)
+                .versioningConfiguration(v -> v.status("Enabled")));
+        var put = client.putObject(b -> b.bucket(containerName).key("blob")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                RequestBody.fromString("payload"));
+        String eTag = put.eTag();
+
+        // What a condition or a range is refused with -- the ETag, the
+        // time, the size -- is the object's to tell, and only to its key:
+        // without it these answer what the unconditional read does.
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").ifNoneMatch("*")));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").ifNoneMatch(eTag)));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").ifMatch("other")));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob")
+                        .ifModifiedSince(Instant.now().plusSeconds(3600))));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob")
+                        .ifUnmodifiedSince(Instant.EPOCH)));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").range("bytes=7-")));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").partNumber(2)));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").ifNoneMatch("*")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_B))
+                        .sseCustomerKeyMD5(keyMD5(KEY_B))));
+
+        // With it they answer as they always did.
+        assertStatus(304, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").ifNoneMatch(eTag)
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A))));
+        assertStatus(412, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").ifMatch("other")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A))));
+        assertStatus(416, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").range("bytes=7-")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A))));
+        assertThat(client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").partNumber(1)
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A))).asUtf8String())
+                .isEqualTo("payload");
+
+        // The key judged is that of the version the read names, whatever
+        // the key's current version rests under.
+        var plain = client.putObject(
+                b -> b.bucket(containerName).key("blob"),
+                RequestBody.fromString("payload"));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob")
+                        .versionId(put.versionId()).ifNoneMatch("*")));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob")
+                        .versionId(put.versionId()).partNumber(2)));
+        assertStatus(304, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob")
+                        .versionId(plain.versionId()).ifNoneMatch("*")));
+        assertThat(client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob")
+                        .versionId(plain.versionId()).partNumber(1))
+                .asUtf8String()).isEqualTo("payload");
+
+        // A part copied from a range the source does not have is the same
+        // question asked of the source's size.
+        var create = client.createMultipartUpload(
+                b -> b.bucket(containerName).key("mpu"));
+        assertStatus(400, () -> client.uploadPartCopy(b -> b
+                .sourceBucket(containerName).sourceKey("blob")
+                .sourceVersionId(put.versionId())
+                .destinationBucket(containerName).destinationKey("mpu")
+                .uploadId(create.uploadId()).partNumber(1)
+                .copySourceRange("bytes=7-8")));
+        assertStatus(416, () -> client.uploadPartCopy(b -> b
+                .sourceBucket(containerName).sourceKey("blob")
+                .sourceVersionId(put.versionId())
+                .destinationBucket(containerName).destinationKey("mpu")
+                .uploadId(create.uploadId()).partNumber(1)
+                .copySourceRange("bytes=7-8")
+                .copySourceSSECustomerAlgorithm("AES256")
+                .copySourceSSECustomerKey(encodeKey(KEY_A))
+                .copySourceSSECustomerKeyMD5(keyMD5(KEY_A))));
     }
 
     @Test
@@ -599,6 +826,197 @@ public final class ServerSideEncryptionTest {
         assertThat(get.response().sseCustomerKeyMD5())
                 .isEqualTo(keyMD5(KEY_A));
         assertThat(get.asUtf8String()).isEqualTo("payload");
+    }
+
+    @Test
+    public void testCustomerKeyMultipartPartAnswersOnlyToItsKey()
+            throws Exception {
+        startEncrypting();
+
+        var create = client.createMultipartUpload(
+                b -> b.bucket(containerName).key("mpu")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)));
+        var part = client.uploadPart(
+                b -> b.bucket(containerName).key("mpu")
+                        .uploadId(create.uploadId()).partNumber(1)
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                RequestBody.fromString("payload"));
+
+        // The store keeps the part under a name of its own, which a request
+        // may read while the upload is in flight -- ListMultipartUploads
+        // hands out everything the name is made of.  The bytes are the ones
+        // the finished object will hold, and answer to the same key.
+        // as the nio2 stores name a part
+        var partKey = ".s3proxy-mpus/" + create.uploadId() + "-mpu-1";
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key(partKey)));
+        assertStatus(400, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key(partKey)
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_B))
+                        .sseCustomerKeyMD5(keyMD5(KEY_B))));
+        assertStatus(400, () -> client.headObject(
+                b -> b.bucket(containerName).key(partKey)));
+        assertStatus(400, () -> client.getObjectAttributes(
+                b -> b.bucket(containerName).key(partKey)
+                        .objectAttributes(ObjectAttributes.E_TAG,
+                                ObjectAttributes.OBJECT_SIZE)));
+
+        // Nor may a copy carry them out from under the key, whole or as a
+        // part of some other upload.
+        assertStatus(400, () -> client.copyObject(b -> b
+                .sourceBucket(containerName).sourceKey(partKey)
+                .destinationBucket(containerName).destinationKey("copy")));
+        var plain = client.createMultipartUpload(
+                b -> b.bucket(containerName).key("copy"));
+        assertStatus(400, () -> client.uploadPartCopy(b -> b
+                .sourceBucket(containerName).sourceKey(partKey)
+                .destinationBucket(containerName).destinationKey("copy")
+                .uploadId(plain.uploadId()).partNumber(1)));
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName))
+                .contents()).isEmpty();
+        assertThat(client.listParts(b -> b.bucket(containerName).key("copy")
+                .uploadId(plain.uploadId())).parts()).isEmpty();
+
+        // The upload itself is none the worse for its parts being held to
+        // the key: it completes, and the object holds what was uploaded.
+        client.completeMultipartUpload(
+                b -> b.bucket(containerName).key("mpu")
+                        .uploadId(create.uploadId())
+                        .multipartUpload(CompletedMultipartUpload.builder()
+                                .parts(CompletedPart.builder()
+                                        .partNumber(1)
+                                        .eTag(part.eTag())
+                                        .build())
+                                .build())
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)));
+        assertThat(client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("mpu")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A))).asUtf8String())
+                .isEqualTo("payload");
+    }
+
+    @Test
+    public void testCustomerKeyETagIsNoDigestOfTheData() throws Exception {
+        startEncrypting();
+        byte[] md5 = MD5.hash("payload".getBytes(StandardCharsets.UTF_8));
+        String md5ETag = "\"" + HexFormat.of().formatHex(md5) + "\"";
+
+        // A listing shows an object's ETag to callers who present no key,
+        // so under a customer key it is no MD5 of the data, as on S3: one
+        // would let them confirm any guess at what the object holds.
+        var put = client.putObject(b -> b.bucket(containerName).key("blob")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                RequestBody.fromString("payload"));
+        assertThat(put.eTag()).isNotEqualTo(md5ETag);
+        assertThat(client.listObjectsV2(b -> b.bucket(containerName))
+                .contents()).singleElement().satisfies(object ->
+                        assertThat(object.eTag()).isEqualTo(put.eTag()));
+
+        // The key's holder is told the ETag the listing shows.
+        assertThat(client.headObject(
+                b -> b.bucket(containerName).key("blob")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A))).eTag())
+                .isEqualTo(put.eTag());
+
+        // Nor does it tell that two objects hold the same data.
+        var twin = client.putObject(b -> b.bucket(containerName).key("twin")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                RequestBody.fromString("payload"));
+        assertThat(twin.eTag()).isNotEqualTo(put.eTag());
+
+        // A part is listed without the key as well, and the ETag of the
+        // object assembled from it digests the part's.
+        var create = client.createMultipartUpload(
+                b -> b.bucket(containerName).key("mpu")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)));
+        var part = client.uploadPart(
+                b -> b.bucket(containerName).key("mpu")
+                        .uploadId(create.uploadId()).partNumber(1)
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                RequestBody.fromString("payload"));
+        assertThat(part.eTag()).isNotEqualTo(md5ETag);
+        assertThat(client.listParts(b -> b.bucket(containerName).key("mpu")
+                .uploadId(create.uploadId())).parts()).singleElement()
+                .satisfies(listed ->
+                        assertThat(listed.eTag()).isEqualTo(part.eTag()));
+        var complete = client.completeMultipartUpload(
+                b -> b.bucket(containerName).key("mpu")
+                        .uploadId(create.uploadId())
+                        .multipartUpload(CompletedMultipartUpload.builder()
+                                .parts(CompletedPart.builder()
+                                        .partNumber(1)
+                                        .eTag(part.eTag())
+                                        .build())
+                                .build())
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)));
+        assertThat(complete.eTag()).isNotEqualTo(
+                "\"" + HexFormat.of().formatHex(MD5.hash(md5)) + "-1\"");
+
+        // An object under no key keeps the MD5 of its data.
+        var plain = client.putObject(
+                b -> b.bucket(containerName).key("plain"),
+                RequestBody.fromString("payload"));
+        assertThat(plain.eTag()).isEqualTo(md5ETag);
+    }
+
+    /**
+     * Behind the encrypting middleware an object is stored with padding
+     * after its plaintext.  A range starting between the two was served by
+     * the store and failed in decryption, a 500 where S3 answers 416.  An
+     * object under a customer key is not written there at all: the
+     * middleware reads its own objects with no key to present, so it could
+     * neither list, read nor delete one.
+     */
+    @Test
+    public void testRangePastPlaintextBehindEncryption()
+            throws Exception {
+        var properties = new Properties();
+        properties.setProperty(
+                S3ProxyConstants.PROPERTY_ENCRYPTED_BLOBSTORE, "true");
+        properties.setProperty(
+                S3ProxyConstants.PROPERTY_ENCRYPTED_BLOBSTORE_PASSWORD,
+                "password");
+        properties.setProperty(
+                S3ProxyConstants.PROPERTY_ENCRYPTED_BLOBSTORE_SALT, "salt");
+        start(Middlewares.wrap(new TransientNio2BlobStore(), properties,
+                unused -> {
+                    throw new AssertionError("no second backend");
+                }));
+        assertStatus(501, () -> client.putObject(
+                b -> b.bucket(containerName).key("keyed")
+                        .sseCustomerAlgorithm("AES256")
+                        .sseCustomerKey(encodeKey(KEY_A))
+                        .sseCustomerKeyMD5(keyMD5(KEY_A)),
+                RequestBody.fromString("payload")));
+
+        client.putObject(b -> b.bucket(containerName).key("blob"),
+                RequestBody.fromString("payload"));
+        assertStatus(416, () -> client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").range("bytes=8-")));
+        assertThat(client.getObjectAsBytes(
+                b -> b.bucket(containerName).key("blob").range("bytes=6-"))
+                .asUtf8String()).isEqualTo("d");
     }
 
     @Test

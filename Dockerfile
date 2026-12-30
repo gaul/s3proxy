@@ -5,11 +5,18 @@
 # runtime glibc identical.
 FROM docker.io/library/ubuntu:26.04 AS jre-build
 
-# binutils provides objcopy for jlink --strip-debug
+# binutils provides objcopy for jlink --strip-debug.  25.0.5.1 fixes
+# CVE-2026-114938; refusing an older JDK keeps a stale mirror from shipping it.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         openjdk-25-jdk-headless binutils && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    jdk_version="$(dpkg-query --show --showformat='${Version}' \
+        openjdk-25-jdk-headless)" && \
+    if ! dpkg --compare-versions "$jdk_version" ge 25.0.5.1; then \
+        echo "openjdk-25-jdk-headless $jdk_version lacks the fix for CVE-2026-114938" >&2; \
+        exit 1; \
+    fi
 
 COPY target/jdeps-modules.txt /tmp/jdeps-modules.txt
 
@@ -49,6 +56,8 @@ WORKDIR /opt/s3proxy
 
 # The same JAVA_HOME as the eclipse-temurin base images
 ENV JAVA_HOME=/opt/java/openjdk
+# Without a UTF-8 locale the JVM can't store keys with non-ASCII characters
+ENV LANG=C.UTF-8
 ENV PATH="${JAVA_HOME}/bin:${PATH}"
 COPY --from=jre-build /javaruntime $JAVA_HOME
 
@@ -59,11 +68,12 @@ COPY \
 
 ENV \
     LOG_LEVEL="info" \
-    S3PROXY_AUTHORIZATION="aws-v2-or-v4" \
+    S3PROXY_AUTHORIZATION="aws-v4" \
     S3PROXY_ENDPOINT="http://0.0.0.0:80" \
     S3PROXY_IDENTITY="local-identity" \
     S3PROXY_CREDENTIAL="local-credential" \
     S3PROXY_VIRTUALHOST="" \
+    S3PROXY_ALLOWED_HOSTS="" \
     S3PROXY_KEYSTORE_PATH="keystore.jks" \
     S3PROXY_KEYSTORE_PASSWORD="password" \
     S3PROXY_CORS_ALLOW_ALL="false" \
@@ -77,6 +87,7 @@ ENV \
     S3PROXY_ENCRYPTED_BLOBSTORE_PASSWORD="" \
     S3PROXY_ENCRYPTED_BLOBSTORE_SALT="" \
     S3PROXY_READ_ONLY_BLOBSTORE="false" \
+    S3PROXY_ACCESS_LOG="false" \
     S3PROXY_METRICS_ENABLED="false" \
     S3PROXY_METRICS_PORT="9090" \
     S3PROXY_METRICS_HOST="0.0.0.0" \

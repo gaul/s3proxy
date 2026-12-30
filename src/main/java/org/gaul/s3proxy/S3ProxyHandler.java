@@ -19,13 +19,17 @@ package org.gaul.s3proxy;
 import static java.util.Objects.requireNonNull;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
-import java.io.PushbackInputStream;
 import java.io.Writer;
 import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
@@ -35,11 +39,13 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -68,9 +74,11 @@ import javax.xml.stream.XMLOutputFactory;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamWriter;
 
+import com.ctc.wstx.api.WstxInputProperties;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.escape.Escaper;
@@ -81,10 +89,15 @@ import com.google.common.net.HttpHeaders;
 import com.google.common.net.PercentEscaper;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
 import jakarta.servlet.http.HttpServletResponse;
 
+import org.eclipse.jetty.ee10.servlet.ServletContextResponse;
+import org.eclipse.jetty.http.HttpDateTime;
+import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.MultiPartFormData;
 import org.eclipse.jetty.io.ByteBufferPool;
+import org.eclipse.jetty.io.Content;
 import org.eclipse.jetty.io.content.InputStreamContentSource;
 import org.eclipse.jetty.util.Promise;
 import org.gaul.s3proxy.auth.AuthenticationType;
@@ -92,18 +105,29 @@ import org.gaul.s3proxy.auth.AwsSignature;
 import org.gaul.s3proxy.auth.PostPolicy;
 import org.gaul.s3proxy.auth.S3AuthorizationHeader;
 import org.gaul.s3proxy.blobstore.BlobStore;
+import org.gaul.s3proxy.blobstore.ConditionalWrite;
 import org.gaul.s3proxy.blobstore.Constants;
 import org.gaul.s3proxy.blobstore.ContentMetadata;
 import org.gaul.s3proxy.blobstore.CustomerKeys;
+import org.gaul.s3proxy.blobstore.ForwardingBlobStore;
 import org.gaul.s3proxy.blobstore.MD5;
+import org.gaul.s3proxy.blobstore.ReservedNames;
 import org.gaul.s3proxy.blobstore.S3Exceptions;
+import org.gaul.s3proxy.blobstore.SdkRequests;
 import org.gaul.s3proxy.blobstore.SdkResponses;
+import org.gaul.s3proxy.blobstore.UploadListings;
+import org.gaul.s3proxy.blobstore.domain.MultipartListing;
 import org.gaul.s3proxy.blobstore.domain.MultipartUpload;
 import org.gaul.s3proxy.checksum.BodyLimitInputStream;
 import org.gaul.s3proxy.checksum.ChecksumValidatingInputStream;
 import org.gaul.s3proxy.checksum.ChunkedInputStream;
 import org.gaul.s3proxy.checksum.FlexChecksum;
 import org.gaul.s3proxy.checksum.MpuChecksums;
+import org.gaul.s3proxy.checksum.TrailingChecksumInputStream;
+import org.gaul.s3proxy.sts.Session;
+import org.gaul.s3proxy.sts.SessionPolicy;
+import org.gaul.s3proxy.sts.SessionToken;
+import org.gaul.s3proxy.sts.StsHandler;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -125,24 +149,36 @@ import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.DefaultRetention;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteBucketEncryptionRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteBucketTaggingRequest;
 import software.amazon.awssdk.services.s3.model.DeleteMarkerEntry;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
+import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
+import software.amazon.awssdk.services.s3.model.DeletePublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.DeletedObject;
 import software.amazon.awssdk.services.s3.model.GetBucketAclRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketAclResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketEncryptionRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketLocationRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.GetBucketTaggingRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectAclRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectAclResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectLegalHoldRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectLockConfigurationRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.GetObjectRetentionRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.GetPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.Grant;
 import software.amazon.awssdk.services.s3.model.Grantee;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -150,12 +186,16 @@ import software.amazon.awssdk.services.s3.model.HeadBucketResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListBucketsRequest;
+import software.amazon.awssdk.services.s3.model.ListBucketsResponse;
+import software.amazon.awssdk.services.s3.model.ListMultipartUploadsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ListPartsRequest;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.MFADelete;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.NoSuchBucketException;
@@ -163,13 +203,28 @@ import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.NoSuchUploadException;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
+import software.amazon.awssdk.services.s3.model.ObjectLockConfiguration;
+import software.amazon.awssdk.services.s3.model.ObjectLockLegalHold;
+import software.amazon.awssdk.services.s3.model.ObjectLockRetention;
+import software.amazon.awssdk.services.s3.model.ObjectLockRule;
 import software.amazon.awssdk.services.s3.model.ObjectVersion;
 import software.amazon.awssdk.services.s3.model.Owner;
+import software.amazon.awssdk.services.s3.model.OwnershipControls;
+import software.amazon.awssdk.services.s3.model.OwnershipControlsRule;
 import software.amazon.awssdk.services.s3.model.Part;
+import software.amazon.awssdk.services.s3.model.Permission;
+import software.amazon.awssdk.services.s3.model.PublicAccessBlockConfiguration;
 import software.amazon.awssdk.services.s3.model.PutBucketEncryptionRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketOwnershipControlsRequest;
+import software.amazon.awssdk.services.s3.model.PutBucketTaggingRequest;
 import software.amazon.awssdk.services.s3.model.PutBucketVersioningRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectLegalHoldRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectLockConfigurationRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRetentionRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.PutPublicAccessBlockRequest;
 import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -177,6 +232,9 @@ import software.amazon.awssdk.services.s3.model.ServerSideEncryptionByDefault;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryptionConfiguration;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryptionRule;
 import software.amazon.awssdk.services.s3.model.StorageClass;
+import software.amazon.awssdk.services.s3.model.Tag;
+import software.amazon.awssdk.services.s3.model.Tagging;
+import software.amazon.awssdk.services.s3.model.Type;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyRequest;
 import software.amazon.awssdk.services.s3.model.UploadPartCopyResponse;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
@@ -192,6 +250,13 @@ import tools.jackson.dataformat.xml.XmlReadFeature;
 
 /** HTTP server-independent handler for S3 requests. */
 public class S3ProxyHandler {
+    /**
+     * The request attribute holding the {@link RequestBodyInputStream} the
+     * servlet hands the operation, so that what answers the request knows
+     * whether the operation asked for the body and how much of it it read.
+     */
+    static final String REQUEST_BODY = S3ProxyHandler.class.getName() +
+            ".requestBody";
     private static final Logger logger = LoggerFactory.getLogger(
             S3ProxyHandler.class);
 
@@ -238,8 +303,8 @@ public class S3ProxyHandler {
                     .or(CharMatcher.is('.'))
                     .or(CharMatcher.is('_'))
                     .or(CharMatcher.is('-'));
-    private static final long MAX_MULTIPART_COPY_SIZE =
-            5L * 1024L * 1024L * 1024L;
+    /** The largest part S3 takes, uploaded or copied: 5 GiB. */
+    private static final long MAX_PART_SIZE = 5L * 1024L * 1024L * 1024L;
     /**
      * The largest body read into a single array, whatever
      * v4MaxNonChunkedRequestSize is configured to: the JVM will not allocate
@@ -247,30 +312,79 @@ public class S3ProxyHandler {
      * this side of that limit has other problems.
      */
     private static final long MAX_BUFFERED_PAYLOAD = Integer.MAX_VALUE - 8;
+    /**
+     * The largest STS request body read.  A GetFederationToken form is a
+     * policy of at most 2048 UTF-8 bytes, each at most three characters once
+     * percent-encoded, and a few short parameters.
+     */
+    private static final int MAX_STS_REQUEST_SIZE = 16 * 1024;
+    /** Marks a request answered in the STS error format. */
+    private static final String STS_REQUEST_ATTRIBUTE =
+            S3ProxyHandler.class.getName() + ".sts";
+    /** The session of a request made with temporary credentials. */
+    private static final String SESSION_ATTRIBUTE =
+            S3ProxyHandler.class.getName() + ".session";
+    /**
+     * The most S3 accepts in the fields of a form other than its file.  Some
+     * of them are stored with the object -- its key, its user metadata, its
+     * content type -- and what a PUT stores there has to fit the request's
+     * headers.
+     */
+    private static final long MAX_FORM_FIELDS_LENGTH = 20 * 1024;
+    /** The longest key S3 allows, in bytes of its UTF-8 encoding. */
+    private static final int MAX_BLOB_NAME_LENGTH = 1024;
+    /**
+     * The longest multipart boundary RFC 2046 allows.  Jetty searches a form
+     * for its boundary at a worst-case cost of the boundary's length for every
+     * byte of the body, and the form is parsed before anything authorizes it.
+     */
+    private static final int MAX_FORM_BOUNDARY_LENGTH = 70;
     /** The most buckets ListBuckets returns, and its max-buckets ceiling. */
     private static final int MAX_BUCKETS = 10_000;
+    /** A SHA-256 as x-amz-content-sha256 spells it. */
+    private static final Pattern SHA256_HEX = Pattern.compile(
+            "[0-9a-fA-F]{64}");
+    /**
+     * The most parts a form POST may have and the most bytes of headers each
+     * may carry; what Jetty's own MultiPartConfig defaults to.
+     */
+    private static final int MAX_POST_PARTS = 100;
+    private static final int MAX_POST_PART_HEADERS_LENGTH = 8 * 1024;
     /** An S3 composite ETag: the parts' MD5s hashed, then the part count. */
     private static final Pattern COMPOSITE_ETAG = Pattern.compile(
             "[0-9a-fA-F]{32}-([0-9]+)");
+    /**
+     * The subresources S3 names an operation with that S3Proxy does not
+     * implement, refused by {@link #checkSupportedParameters}.  One missing
+     * here is not refused but read as the plain operation on the object or
+     * bucket beside it: a PutObjectAnnotation replaced the object with the
+     * annotation and a DeleteObjectAnnotation deleted it.  So every name in
+     * S3's API that S3Proxy does not dispatch on belongs here.
+     */
     private static final Set<String> UNSUPPORTED_PARAMETERS = Set.of(
+            "abac",
             "accelerate",
             "analytics",
+            "annotation",
             "cors",
+            "intelligent-tiering",
             "inventory",
-            "legal-hold",
             "lifecycle",
             "logging",
+            "metadataAnnotationTable",
+            "metadataConfiguration",
+            "metadataInventoryTable",
+            "metadataJournalTable",
+            "metadataTable",
             "metrics",
             "notification",
-            "object-lock",
-            "ownershipControls",
             "policyStatus",
-            "publicAccessBlock",
+            "renameObject",
             "replication",
             "requestPayment",
             "restore",
-            "retention",
-            "tagging",
+            "select",
+            "session",
             "torrent",
             "website"
     );
@@ -282,6 +396,22 @@ public class S3ProxyHandler {
     private static final Set<String> UNSUPPORTED_WRITE_PARAMETERS = Set.of(
             "policy"
     );
+    /**
+     * The query parameters each write dispatches on, by its method and by
+     * whether it names a bucket or an object; see checkWriteParameters.
+     */
+    private static final Map<String, Set<String>> WRITE_PARAMETERS = Map.of(
+            "PUT bucket", Set.of("acl", "encryption", "object-lock",
+                    "ownershipControls", "publicAccessBlock", "tagging",
+                    "versioning"),
+            "PUT object", Set.of("acl", "legal-hold", "partNumber",
+                    "retention", "tagging", "uploadId", "versionId"),
+            // A bucket's uploads are refused there with 405, as S3 does.
+            "POST bucket", Set.of("delete", "uploadId", "uploads"),
+            "POST object", Set.of("uploadId", "uploads"),
+            "DELETE bucket", Set.of("encryption", "ownershipControls",
+                    "publicAccessBlock", "tagging"),
+            "DELETE object", Set.of("tagging", "uploadId", "versionId"));
     /** The parameters that replace response headers on a read. */
     private static final Set<String> RESPONSE_HEADER_OVERRIDES = Set.of(
             "response-cache-control",
@@ -296,13 +426,17 @@ public class S3ProxyHandler {
             AwsHttpHeaders.ACL,
             AwsHttpHeaders.API_VERSION,
             AwsHttpHeaders.BUCKET_OBJECT_LOCK_ENABLED,
+            AwsHttpHeaders.BUCKET_OBJECT_LOCK_TOKEN,
+            AwsHttpHeaders.BYPASS_GOVERNANCE_RETENTION,
             AwsHttpHeaders.CHECKSUM_ALGORITHM,
             AwsHttpHeaders.CHECKSUM_CRC32,
             AwsHttpHeaders.CHECKSUM_CRC32C,
             AwsHttpHeaders.CHECKSUM_CRC64NVME,
+            AwsHttpHeaders.CHECKSUM_MD5,
             AwsHttpHeaders.CHECKSUM_MODE,
             AwsHttpHeaders.CHECKSUM_SHA1,
             AwsHttpHeaders.CHECKSUM_SHA256,
+            AwsHttpHeaders.CHECKSUM_SHA512,
             AwsHttpHeaders.CHECKSUM_TYPE,
             AwsHttpHeaders.CONTENT_SHA256,
             AwsHttpHeaders.COPY_SOURCE,
@@ -322,7 +456,13 @@ public class S3ProxyHandler {
             AwsHttpHeaders.IF_MATCH_SIZE,
             AwsHttpHeaders.METADATA_DIRECTIVE,
             AwsHttpHeaders.MFA,
+            AwsHttpHeaders.MP_OBJECT_SIZE,
+            AwsHttpHeaders.OBJECT_ANNOTATION_DIRECTIVE,
             AwsHttpHeaders.OBJECT_ATTRIBUTES,
+            AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD,
+            AwsHttpHeaders.OBJECT_LOCK_MODE,
+            AwsHttpHeaders.OBJECT_LOCK_RETAIN_UNTIL_DATE,
+            AwsHttpHeaders.OBJECT_OWNERSHIP,
             AwsHttpHeaders.SDK_CHECKSUM_ALGORITHM,  // TODO: ignoring header
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION,
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_AWS_KMS_KEY_ID,
@@ -332,9 +472,63 @@ public class S3ProxyHandler {
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY,
             AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5,
             AwsHttpHeaders.STORAGE_CLASS,
+            AwsHttpHeaders.TAGGING,
+            AwsHttpHeaders.TAGGING_DIRECTIVE,
             AwsHttpHeaders.TRAILER,
             AwsHttpHeaders.TRANSFER_ENCODING,  // TODO: ignoring header
             AwsHttpHeaders.USER_AGENT
+    );
+    /** The values S3 takes for x-amz-tagging-directive on a copy. */
+    private static final Pattern COPY_SOURCE_RANGE = Pattern.compile(
+            "bytes=[0-9]+-[0-9]+");
+    private static final Set<String> METADATA_DIRECTIVES = Set.of(
+            "COPY", "REPLACE");
+    private static final Set<String> TAGGING_DIRECTIVES = Set.of(
+            "COPY", "REPLACE");
+    /** The values S3 takes for x-amz-object-annotation-directive. */
+    private static final Set<String> ANNOTATION_DIRECTIVES = Set.of(
+            "COPY", "EXCLUDE");
+    /** The bucket subresources S3 gates ACLs behind. */
+    private static final Set<String> BUCKET_ACCESS_CONTROL_PARAMETERS = Set.of(
+            "ownershipControls",
+            "publicAccessBlock"
+    );
+    /** The values S3 has for a bucket's object ownership. */
+    private static final Set<String> OBJECT_OWNERSHIPS = Set.of(
+            "BucketOwnerEnforced",
+            "BucketOwnerPreferred",
+            "ObjectWriter"
+    );
+    /** The object lock subresources: one of a bucket, two of an object. */
+    private static final Set<String> OBJECT_LOCK_PARAMETERS = Set.of(
+            "legal-hold",
+            "object-lock",
+            "retention"
+    );
+    /** The request headers that set, or get around, an object lock. */
+    private static final List<String> OBJECT_LOCK_HEADERS = List.of(
+            AwsHttpHeaders.BUCKET_OBJECT_LOCK_TOKEN,
+            AwsHttpHeaders.BYPASS_GOVERNANCE_RETENTION,
+            AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD,
+            AwsHttpHeaders.OBJECT_LOCK_MODE,
+            AwsHttpHeaders.OBJECT_LOCK_RETAIN_UNTIL_DATE
+    );
+    /** The form S3 writes a retain-until date in: 2030-01-01T00:00:00Z. */
+    private static final DateTimeFormatter RETAIN_UNTIL_FORMAT =
+            DateTimeFormatter.ISO_INSTANT;
+    /**
+     * The x-amz-* query parameters that are a V4 presigned URL's signature,
+     * as opposed to a header its signer moved into the query string.
+     */
+    private static final Set<String> PRESIGNED_SIGNING_PARAMETERS = Set.of(
+            "x-amz-algorithm",
+            "x-amz-content-sha256",
+            "x-amz-credential",
+            "x-amz-date",
+            "x-amz-expires",
+            "x-amz-security-token",
+            "x-amz-signature",
+            "x-amz-signedheaders"
     );
     /** The request family checkServerSideEncryption vets, whole. */
     private static final List<String> SERVER_SIDE_ENCRYPTION_HEADERS =
@@ -363,13 +557,16 @@ public class S3ProxyHandler {
     );
     private static final String XML_CONTENT_TYPE = "application/xml";
     private static final String UTF_8 = "UTF-8";
-    // Reserved prefix for the stub blob that carries object metadata between
-    // initiate and complete multipart upload for MULTIPART_REQUIRES_STUB
-    // backends.  These stubs are hidden from list() to match S3 semantics
-    // where multipart internals are not exposed.  Using a dedicated prefix
-    // rather than matching the UUID-shaped upload id avoids hiding legitimate
-    // user objects whose keys happen to look like a UUID.
-    private static final String MULTIPART_STUB_PREFIX = ".s3proxy-mpu-stub-";
+    /** The largest offset a range forwards, with room to add one to it. */
+    private static final String MAX_RANGE_OFFSET = "999999999999999999";
+    /** How long it waits for more of that body once none is arriving. */
+    private static final long DRAIN_IDLE_NANOS =
+            TimeUnit.SECONDS.toNanos(1);
+    /** How long it waits in all, however the body trickles in. */
+    private static final long DRAIN_TOTAL_NANOS =
+            TimeUnit.SECONDS.toNanos(5);
+    private static final String MULTIPART_STUB_PREFIX =
+            Constants.MULTIPART_STUB_PREFIX;
     /** URLEncoder escapes / which we do not want. */
     private static final Escaper urlEscaper = new PercentEscaper(
             "*-./_", /*plusForSpace=*/ false);
@@ -404,6 +601,9 @@ public class S3ProxyHandler {
     private final XMLOutputFactory xmlOutputFactory =
             XMLOutputFactory.newInstance();
     private BlobStoreLocator blobStoreLocator;
+    private PreAuthBodyBudget preAuthBodyBudget =
+            PreAuthBodyBudget.unlimited();
+    @Nullable private final StsHandler stsHandler;
     // TODO: hack to allow per-request anonymous access
     private final BlobStore defaultBlobStore;
 
@@ -415,7 +615,19 @@ public class S3ProxyHandler {
             int v4MaxChunkSize,
             boolean ignoreUnknownHeaders,
             @Nullable CrossOriginResourceSharing corsRules,
-            @Nullable final String servicePath, int maximumTimeSkew) {
+            @Nullable final String servicePath, int maximumTimeSkew,
+            @Nullable StsHandler stsHandler) {
+        if (stsHandler != null &&
+                authenticationType != AuthenticationType.AWS_V4 &&
+                authenticationType != AuthenticationType.AWS_V2_OR_V4) {
+            // A temporary credential narrows the access of the identity that
+            // minted it; with authorization off there is no identity to mint
+            // one and no signature to bind it to a request, and both STS and
+            // temporary credentials sign with V4 only.
+            throw new IllegalArgumentException(
+                    "STS requires aws-v4 or aws-v2-or-v4 authorization");
+        }
+        this.stsHandler = stsHandler;
         if (corsRules != null) {
             this.corsRules = corsRules;
         } else {
@@ -439,6 +651,11 @@ public class S3ProxyHandler {
                     }
                     return new AccessGrant(localCredential, blobStore);
                 }
+
+                @Override
+                public boolean scopesBuckets() {
+                    return false;
+                }
             };
         } else {
             anonymousIdentity = true;
@@ -450,6 +667,11 @@ public class S3ProxyHandler {
                         @Nullable String identityArg,
                         @Nullable String container, @Nullable String blob) {
                     return anonymousGrant;
+                }
+
+                @Override
+                public boolean scopesBuckets() {
+                    return false;
                 }
             };
         }
@@ -470,6 +692,20 @@ public class S3ProxyHandler {
         inputFactory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         inputFactory.setProperty(
                 XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        // Woodstox resolves the prefix of a name by walking every namespace
+        // declaration in scope, so a body costs the product of its
+        // declarations and its names: half a minute of CPU for 8 MB.  Bound
+        // how many can be in scope.  Declarations count as attributes, and
+        // both limits default to 1000, while the deepest S3 request, an
+        // access control policy, nests five elements and puts two
+        // attributes on one.
+        for (String limit : List.of(
+                WstxInputProperties.P_MAX_ATTRIBUTES_PER_ELEMENT,
+                WstxInputProperties.P_MAX_ELEMENT_DEPTH)) {
+            if (inputFactory.isPropertySupported(limit)) {
+                inputFactory.setProperty(limit, 16);
+            }
+        }
         return XmlMapper.builder(new XmlFactory(inputFactory))
                 .configure(
                         DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
@@ -505,97 +741,69 @@ public class S3ProxyHandler {
     }
 
     // A few request headers carry secrets that must not reach the logs: the
-    // SSE-C customer keys are the object's encryption key and Authorization
-    // carries the request signature.  Their -md5 companions are not secret --
-    // S3 echoes them back -- so only the keys and the signature are held out
-    // of the header trace.
+    // SSE-C customer keys are the object's encryption key, Authorization
+    // carries the request signature, and x-amz-security-token is half of a
+    // temporary credential.  The keys' -md5 companions are not secret -- S3
+    // echoes them back -- so only the keys, the signature and the token are
+    // held out of the header trace.
     private static boolean isSensitiveHeader(String headerName) {
         return headerName.equalsIgnoreCase(HttpHeaders.AUTHORIZATION) ||
+                headerName.equalsIgnoreCase(AwsHttpHeaders.SECURITY_TOKEN) ||
                 headerName.equalsIgnoreCase(
                         AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY) ||
                 headerName.equalsIgnoreCase(AwsHttpHeaders
                         .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY);
     }
 
-    private static String getBlobStoreType(BlobStore blobStore) {
-        BlobStore inner = blobStore;
-        while (inner instanceof org.gaul.s3proxy.blobstore.ForwardingBlobStore fbs) {
-            inner = fbs.delegate();
-        }
-        String name = inner.getClass().getName();
-        if (name.contains(".azureblob.")) {
-            return "azureblob";
-        }
-        if (name.contains(".gcloudsdk.")) {
-            return "google-cloud-storage";
-        }
-        if (name.contains(".awssdk.")) {
-            return "aws-s3";
-        }
-        if (name.contains(".openstackswift.")) {
-            return "openstack-swift";
-        }
-        if (name.contains(".sftp.")) {
-            return "sftp";
-        }
-        if (name.contains(".nio2blob.")) {
-            return name.endsWith(".TransientNio2BlobStore") ?
-                    "transient" : "filesystem";
-        }
-        return "";
-    }
-
     /**
-     * Name of the stub blob holding multipart-upload metadata for an upload id
-     * on MULTIPART_REQUIRES_STUB backends.  The returned name is filtered from
-     * list() so the stub is not exposed as a user-visible object.
-     */
-    private static String multipartStubName(String uploadId) {
-        return MULTIPART_STUB_PREFIX + uploadId;
-    }
-
-    /**
-     * Removes the stub outright.  On a versioning store an ordinary delete
-     * would leave the stub's version under a delete marker, which is right
-     * for an object a client wrote and wrong for bookkeeping: nothing would
-     * ever remove either, and a bucket carrying them could not be deleted.
-     * The stub is written once and never overwritten, so its one version is
-     * the whole of it.
-     */
-    private static void removeMultipartStub(BlobStore blobStore,
-            String containerName, String uploadId) {
-        String stubName = multipartStubName(uploadId);
-        if (!blobStore.supportsVersioning()) {
-            blobStore.removeBlob(containerName, stubName);
-            return;
-        }
-        HeadObjectResponse stub = blobStore.blobMetadataIfPresent(
-                containerName, stubName);
-        if (stub == null) {
-            return;
-        }
-        blobStore.removeBlob(containerName, stubName, stub.versionId());
-    }
-
-    /**
-     * Refuse a key naming the multipart stub.  That object carries the
-     * Content-Type, user metadata, checksum and ACL that
-     * CompleteMultipartUpload hands the finished object, so a client able to
-     * write another upload's stub -- upload ids are not secret, being what
-     * ListMultipartUploads returns -- decides what that upload publishes; and
-     * since the stub is hidden from list(), whatever it leaves behind cannot
-     * be seen or removed by the bucket's owner.  S3Proxy writes these names
-     * itself, never from a request, so no legitimate request carries one.
+     * Refuse a key naming the multipart stub that S3Proxy once wrote beside
+     * an upload on the nio2 stores.  That object carried the Content-Type,
+     * user metadata, checksum and ACL that CompleteMultipartUpload handed the
+     * finished object, so a client able to write another upload's stub --
+     * upload ids are not secret, being what ListMultipartUploads returns --
+     * decided what that upload published.  The stores keep that record
+     * themselves now, but stubs left behind are still hidden from list(),
+     * and whatever a client wrote there could be neither seen nor removed by
+     * the bucket's owner.  No legitimate request carries one of these names.
+     *
+     * <p>Nor one with a later segment of the name: the prefix middleware
+     * puts its own in front of the stub's, so a prefixed bucket's stubs rest
+     * at "&lt;prefix&gt;.s3proxy-mpu-stub-...", which a client of the
+     * backend bucket reached through another configuration -- an alias, say
+     * -- could otherwise write.  A store over a filesystem that ignores case
+     * finds the stub under {@code .S3PROXY-MPU-STUB-} as well, so the key is
+     * folded first.
+     *
+     * <p>Refuse as well a key longer than S3 allows.  Only the request line
+     * bounds the key of a URI, and nothing short of the body's own limit
+     * bounds one arriving in a body -- the key field of a form POST, a key
+     * of a multi-object delete.  A store must not be left to find out what
+     * megabytes of key cost it: the nio2 stores make a directory for every
+     * slash, and the in-memory filesystem of the transient one, which has no
+     * path limit of its own, takes time quadratic in their number to do so.
      */
     private static void checkReservedBlobName(@Nullable String blobName) {
-        if (blobName != null && blobName.startsWith(MULTIPART_STUB_PREFIX)) {
+        if (blobName == null) {
+            return;
+        }
+        // Every char encodes to at least one byte, so a key of more chars
+        // than this is refused without encoding all of it.
+        if (blobName.length() > MAX_BLOB_NAME_LENGTH ||
+                blobName.getBytes(StandardCharsets.UTF_8).length >
+                        MAX_BLOB_NAME_LENGTH) {
+            throw new S3ProxyException(S3ErrorCode.KEY_TOO_LONG_ERROR);
+        }
+        if (ReservedNames.fold(blobName).startsWith(MULTIPART_STUB_PREFIX) ||
+                blobName.toLowerCase(Locale.ROOT)
+                        .contains("/" + MULTIPART_STUB_PREFIX)) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "The key " + MULTIPART_STUB_PREFIX +
                     "... is reserved by S3Proxy.");
         }
     }
 
-    private static boolean isValidContainer(String containerName) {
+    private static boolean isValidContainer(
+            @Nullable String containerName) {
         if (containerName == null ||
                 containerName.length() < 3 || containerName.length() > 255 ||
                 containerName.startsWith(".") || containerName.endsWith(".") ||
@@ -605,6 +813,24 @@ public class S3ProxyHandler {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Refuse what the service root does not answer.  "/" names no bucket and
+     * is exempt from {@link #isValidContainer} so that ListBuckets can be
+     * asked of it, but every other operation reads its bucket from the path
+     * and finds the empty name there.  No bucket locator scopes that name to
+     * an identity, and a store that keeps its buckets as directories may take
+     * it for the directory holding all of them, where another identity's
+     * bucket/key is just a key: DeleteObjects and a form POST sent to "/"
+     * removed and replaced objects in buckets the caller was never given.
+     * GET is ListBuckets, and OPTIONS a preflight that both paths refuse
+     * where they dispatch it.
+     */
+    private static void checkServiceRootMethod(String method) {
+        if (!method.equals("GET") && !method.equals("OPTIONS")) {
+            throw new S3ProxyException(S3ErrorCode.METHOD_NOT_ALLOWED);
+        }
     }
 
     public final void doHandle(HttpServletRequest baseRequest,
@@ -617,7 +843,12 @@ public class S3ProxyHandler {
 
         String healthzUri = servicePath.isEmpty() ? "/healthz" :
                 servicePath + "/healthz";
-        if (healthzUri.equals(uri) && "GET".equalsIgnoreCase(method)) {
+        // Only a GET of the bare path asks after the proxy's health.  With
+        // a query it is a request of the bucket by that name, and under a
+        // bucket's subdomain one for the key: both were answered with the
+        // status instead.
+        if (healthzUri.equals(uri) && MetricsHandler.isOwnRequest(request,
+                virtualHost.map(host -> "." + host).orElse(null))) {
             handleStatuszRequest(response);
             return;
         }
@@ -628,10 +859,15 @@ public class S3ProxyHandler {
             }
         }
 
-        logger.debug("request: {}", request);
+        // The path alone: the query string of a presigned URL carries the
+        // access key and the signature.
+        logger.debug("request: {} {}", method, request.getRequestURI());
         String hostHeader = request.getHeader(HttpHeaders.HOST);
         if (hostHeader != null && virtualHost.isPresent()) {
-            hostHeader = HostAndPort.fromString(hostHeader).getHost();
+            // host names compare without regard to case, and the virtual
+            // host is kept in lower case
+            hostHeader = HostAndPort.fromString(hostHeader).getHost()
+                    .toLowerCase(Locale.ROOT);
             String virtualHostSuffix = "." + virtualHost.orElseThrow();
             if (!hostHeader.equals(virtualHost.orElseThrow())) {
                 if (hostHeader.endsWith(virtualHostSuffix)) {
@@ -639,8 +875,7 @@ public class S3ProxyHandler {
                             hostHeader.length() - virtualHostSuffix.length());
                     uri = "/" + bucket + uri;
                 } else {
-                    String bucket = hostHeader.toLowerCase();
-                    uri = "/" + bucket + uri;
+                    uri = "/" + hostHeader + uri;
                 }
             }
         }
@@ -691,10 +926,29 @@ public class S3ProxyHandler {
                 request.getHeader(HttpHeaders.AUTHORIZATION) == null &&
                 // v2 or /v4
                 request.getParameter("X-Amz-Algorithm") == null && // v4 query
-                request.getParameter("AWSAccessKeyId") == null &&  // v2 query
-                defaultBlobStore != null) {
+                request.getParameter("AWSAccessKeyId") == null) {  // v2 query
+            // Which store holds a bucket is the locator's to say, for an
+            // unsigned request as for a signed one: a bucket assigned to a
+            // store is served through that store's middlewares -- a
+            // read-only one, say -- whoever is asking.
+            AccessGrant anonymousGrant =
+                    blobStoreLocator.locateAnonymousBlobStore(
+                            path.length > 1 ? path[1] : null,
+                            path.length > 2 ? path[2] : null);
             doHandleAnonymous(request, response, is, uri, path,
-                    defaultBlobStore, ctx);
+                    anonymousGrant != null ? anonymousGrant.blobStore() :
+                            defaultBlobStore, ctx);
+            // The bucket becomes a metrics label only now, and only if the
+            // request was not refused, be it by an exception or by a status
+            // alone.  Until then it is a
+            // name that a client without credentials chose and that need
+            // not exist, and every distinct label is kept for the life of
+            // the process.
+            if (ctx != null && path.length > 1 && !path[1].isEmpty() &&
+                    response.getStatus() <
+                            HttpServletResponse.SC_BAD_REQUEST) {
+                ctx.setBucket(path[1]);
+            }
             return;
         }
 
@@ -713,6 +967,12 @@ public class S3ProxyHandler {
                 HttpHeaders.AUTHORIZATION);
         S3AuthorizationHeader authHeader = null;
         boolean presignedUrl = false;
+        // A request signed with temporary credentials carries their session
+        // token; one signed for the sts service asks for such credentials.
+        String sessionToken = null;
+        boolean stsRequest = false;
+        byte[] stsBody = null;
+        Session session = null;
 
         if (!anonymousIdentity) {
             // An Authorization header naming a scheme that is not ours belongs
@@ -729,6 +989,20 @@ public class S3ProxyHandler {
                     //whether v2 or v4 (normal header and query)
                 } catch (IllegalArgumentException iae) {
                     throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, iae);
+                }
+                // A request signed in its header that also says its query
+                // string is signed was taken for both: authenticated by the
+                // header, then read as a presigned URL, whose body goes
+                // unhashed -- which left an STS request without the form it
+                // had posted, and a NullPointerException for an answer.  S3
+                // refuses the request.
+                if (request.getParameter("X-Amz-Algorithm") != null ||
+                        request.getParameter("Signature") != null) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                            "Only one auth mechanism allowed; only the" +
+                            " X-Amz-Algorithm query parameter, Signature" +
+                            " query string parameter or the Authorization" +
+                            " header should be specified");
                 }
             }
             if (authHeader == null) {
@@ -758,8 +1032,13 @@ public class S3ProxyHandler {
                             ", Signature=" + signature;
                     presignedUrl = true;
                 } else {
-                    throw new IllegalArgumentException("unknown algorithm: " +
-                            algorithm);
+                    // The client's to correct, and S3 says which one it
+                    // signs with; an IllegalArgumentException answered a
+                    // bare InvalidRequest.
+                    throw new S3ProxyException(
+                            S3ErrorCode.AUTHORIZATION_QUERY_PARAMETERS_ERROR,
+                            "X-Amz-Algorithm only supports" +
+                            " \"AWS4-HMAC-SHA256\"");
                 }
 
                 try {
@@ -770,6 +1049,15 @@ public class S3ProxyHandler {
                 }
             }
             requestIdentity = authHeader.getIdentity();
+            if (stsHandler != null) {
+                sessionToken = sessionToken(request);
+                stsRequest = StsHandler.SERVICE.equals(
+                        authHeader.getService());
+                if (stsRequest) {
+                    request.setAttribute(STS_REQUEST_ATTRIBUTE, true);
+                    checkStsRequest(request, uri, presignedUrl, sessionToken);
+                }
+            }
         }
 
         long dateSkew = 0; //date for timeskew check
@@ -835,6 +1123,16 @@ public class S3ProxyHandler {
                         throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, iae);
                     }
                 }
+            } else if (!presignedUrl) {
+                // Only a query signature states its time in the query,
+                // where its expiry bounds it.  A header signature whose
+                // date came as a parameter passed the check above for
+                // want of a header and was then compared against no
+                // clock at all, so that it stayed good for as long as its
+                // credential did.
+                throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
+                        "AWS authentication requires a valid Date or" +
+                        " x-amz-date header");
             } else {
                 haveDate = false;
             }
@@ -843,39 +1141,38 @@ public class S3ProxyHandler {
             }
         }
 
-        boolean writeMethod = method.equals("PUT") || method.equals("DELETE");
-        for (String parameter : Collections.list(
-                request.getParameterNames())) {
-            if (UNSUPPORTED_PARAMETERS.contains(parameter) ||
-                    (writeMethod &&
-                            UNSUPPORTED_WRITE_PARAMETERS.contains(parameter))) {
-                logger.error("Unknown parameters {} with URI {}",
-                        parameter, request.getRequestURI());
-                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
-            }
+        // A V4 signature covers the whole query string, and a presigner may
+        // put there what would otherwise be an x-amz-* header: the AWS SDK
+        // for JavaScript moves all but a few.  Everything below looks for
+        // them among the headers, so a URL signed to copy an object, its
+        // x-amz-copy-source in the query string, verified and then ran as the
+        // PutObject it is without one, storing whatever body its bearer sent.
+        // Read such parameters as the headers they stand for from here on,
+        // whenever the query string says it is signed this way -- save on a
+        // request a V2 Authorization header authenticates: that signature
+        // covers only the subresources, so it has signed none of them.  The
+        // signature itself is still checked against baseRequest, which keeps
+        // the headers and the query string apart as the signer did.
+        if (request.getParameter("X-Amz-Algorithm") != null &&
+                (authHeader == null || authHeader.getAuthenticationType() ==
+                        AuthenticationType.AWS_V4)) {
+            request = new QueryHeadersRequest(request);
         }
 
-        // emit NotImplemented for unknown x-amz- headers
-        for (String headerName : Collections.list(request.getHeaderNames())) {
-            headerName = headerName.toLowerCase();
-            if (ignoreUnknownHeaders) {
-                continue;
-            }
-            if (!headerName.startsWith("x-amz-")) {
-                continue;
-            }
-            if (headerName.startsWith(USER_METADATA_PREFIX)) {
-                continue;
-            }
-            if (!SUPPORTED_X_AMZ_HEADERS.contains(headerName)) {
-                logger.error("Unknown header {} with URI {}",
-                        headerName, request.getRequestURI());
-                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+        checkSupportedParameters(request);
+
+        // Temporary credentials act for the identity that minted them, so the
+        // blob store and the secret to verify against are that identity's.
+        String locatorIdentity = requestIdentity;
+        if (sessionToken != null) {
+            try {
+                locatorIdentity = SessionToken.parentAccessKeyId(sessionToken);
+            } catch (IllegalArgumentException iae) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_TOKEN, iae);
             }
         }
-
         AccessGrant grant = blobStoreLocator.locateBlobStore(
-                requestIdentity, path.length > 1 ? path[1] : null,
+                locatorIdentity, path.length > 1 ? path[1] : null,
                 path.length > 2 ? path[2] : null);
         if (anonymousIdentity) {
             if (grant == null) {
@@ -896,7 +1193,11 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
         } else {
             if (grant == null) {
-                throw new S3ProxyException(S3ErrorCode.INVALID_ACCESS_KEY_ID);
+                // STS names an unknown access key differently from S3.
+                throw new S3ProxyException(sessionToken != null ?
+                        S3ErrorCode.INVALID_TOKEN : stsRequest ?
+                        S3ErrorCode.INVALID_CLIENT_TOKEN_ID :
+                        S3ErrorCode.INVALID_ACCESS_KEY_ID);
             }
             // non-anonymous requests always parse an Authorization header
             requireNonNull(authHeader);
@@ -904,6 +1205,19 @@ public class S3ProxyHandler {
             String credential = grant.credential().orElseThrow(
                     () -> new S3ProxyException(S3ErrorCode.INVALID_ACCESS_KEY_ID));
             blobStore = grant.blobStore();
+            if (sessionToken != null) {
+                session = openSession(sessionToken, credential, authHeader);
+                request.setAttribute(SESSION_ATTRIBUTE, session);
+                // The signature is made with the temporary secret, which the
+                // parent's secret and the temporary access key id determine.
+                credential = SessionToken.secretAccessKey(
+                        session.token().parentAccessKeyId(),
+                        session.token().accessKeyId(), credential);
+                // From here on the request acts as the parent: the bucket
+                // listing and copy-source checks ask the locator what that
+                // identity may reach, before the policy narrows it further.
+                requestIdentity = requireNonNull(locatorIdentity);
+            }
 
             checkPresignedExpiry(request);
             // The aim ?
@@ -921,7 +1235,10 @@ public class S3ProxyHandler {
                 }
             }
             case NONE -> { }
-            default -> throw new IllegalArgumentException("Unhandled type: " +
+            // A parsed header is V2 or V4 and nothing else, so reaching
+            // here is S3Proxy's fault, a 500, not the client's, the 400 an
+            // IllegalArgumentException answers.
+            default -> throw new AssertionError("Unhandled type: " +
                     authHeader.getAuthenticationType());
             }
 
@@ -933,26 +1250,56 @@ public class S3ProxyHandler {
                 // service path
                 String uriForSigning = presignedUrl ? uri : this.servicePath +
                         uri;
-                signatureDetail = AwsSignature.createAuthorizationSignature(
-                        request, uriForSigning, credential, presignedUrl,
-                        haveBothDateHeader);
-                expectedSignature = signatureDetail.signature();
                 // The canonicalized resource of a bucket-level request is
                 // "/bucket/": the request URI relative to the bucket is "/",
                 // which a virtual-host-style request line carries literally
                 // while a path-style one carries only "/bucket".  Clients sign
                 // the former in both cases, so accept it alongside the URI as
                 // sent.
-                if (!constantTimeEquals(expectedSignature,
-                        authHeader.getSignature()) &&
-                        isBucketRootUri(uri)) {
-                    signatureDetail =
-                            AwsSignature.createAuthorizationSignature(
-                                    request, uriForSigning + "/", credential,
-                                    presignedUrl, haveBothDateHeader);
-                    expectedSignature = signatureDetail.signature();
+                List<String> urisForSigning = isBucketRootUri(uri) ?
+                        List.of(uriForSigning, uriForSigning + "/") :
+                        List.of(uriForSigning);
+                // A request with both Date and x-amz-date signs an empty
+                // date and x-amz-date among the headers, by the
+                // specification.  Its DELETE example instead signs the
+                // x-amz-date value as the date, which is all this accepted;
+                // that form is kept for the clients written to the example.
+                List<Boolean> dateForms = haveBothDateHeader ?
+                        List.of(false, true) : List.of(false);
+                // the first form is the one a mismatch is reported against
+                AwsSignature.SignatureDetail matched = null;
+                for (boolean exampleDateForm : dateForms) {
+                    for (String candidate : urisForSigning) {
+                        var detail = AwsSignature.createAuthorizationSignature(
+                                request, candidate, credential, presignedUrl,
+                                exampleDateForm);
+                        if (signatureDetail == null) {
+                            signatureDetail = detail;
+                        }
+                        if (matched == null && constantTimeEquals(
+                                detail.signature(),
+                                authHeader.getSignature())) {
+                            matched = detail;
+                        }
+                    }
                 }
+                if (matched != null) {
+                    signatureDetail = matched;
+                }
+                expectedSignature = requireNonNull(signatureDetail)
+                        .signature();
             } else {
+                // The signature names the service it was made for, and a
+                // signature made for one service must not authorize a
+                // request to the other.
+                String service = stsRequest ? StsHandler.SERVICE : "s3";
+                if (!method.equals("OPTIONS") &&
+                        !service.equals(authHeader.getService())) {
+                    throw new S3ProxyException(
+                            S3ErrorCode.SIGNATURE_DOES_NOT_MATCH,
+                            "Credential should be scoped to correct" +
+                            " service: '" + service + "'.");
+                }
                 String contentSha256 = request.getHeader(
                         AwsHttpHeaders.CONTENT_SHA256);
                 // The header value once the buffered payload has hashed to
@@ -988,40 +1335,58 @@ public class S3ProxyHandler {
                         // read a length that will fit into a buffer of
                         // exactly that size, since growing one of unknown
                         // size ends up holding twice the body it keeps.
+                        long maxLength = stsRequest ? MAX_STS_REQUEST_SIZE :
+                                v4MaxNonChunkedRequestSize;
                         long declaredLength = request.getContentLengthLong();
-                        if (declaredLength > v4MaxNonChunkedRequestSize) {
+                        if (declaredLength > maxLength) {
                             throw new S3ProxyException(
                                     S3ErrorCode.MAX_MESSAGE_LENGTH_EXCEEDED);
                         }
+                        // held before anything has said who sent it
+                        is = preAuthBodyBudget.track(request, is);
                         if (declaredLength >= 0 &&
                                 declaredLength <= MAX_BUFFERED_PAYLOAD) {
                             payload = is.readNBytes((int) declaredLength);
+                            // On to the end, which Jetty has already found:
+                            // a body read only to its length is not finished
+                            // in its eyes, and the drain after the response
+                            // then waited a second for more of it, delaying
+                            // the next request on the connection.
+                            if (payload.length == declaredLength) {
+                                is.read();
+                            }
                         } else {
                             // A body of unannounced length, e.g. one framed
                             // by Transfer-Encoding: chunked.
-                            payload = ByteStreams.limit(is,
-                                    v4MaxNonChunkedRequestSize + 1)
+                            payload = ByteStreams.limit(is, maxLength + 1)
                                     .readAllBytes();
-                            if (payload.length ==
-                                    v4MaxNonChunkedRequestSize + 1) {
+                            if (payload.length == maxLength + 1) {
                                 throw new S3ProxyException(
                                         S3ErrorCode
                                         .MAX_MESSAGE_LENGTH_EXCEEDED);
                             }
                         }
 
-                        // maybe we should check this when signing,
-                        // a lot of dup code with aws sign code.
-                        MessageDigest md = MessageDigest.getInstance(
-                            authHeader.getHashAlgorithm());
-                        byte[] hash = md.digest(payload);
-                        if (!HexFormat.of().formatHex(hash)
-                                .equals(contentSha256)) {
-                            throw new S3ProxyException(
-                                    S3ErrorCode
-                                    .X_AMZ_CONTENT_S_H_A_256_MISMATCH);
+                        // An STS client sends no x-amz-content-sha256: the
+                        // payload hash goes into the canonical request
+                        // instead, computed from the body itself.
+                        if (!(stsRequest && contentSha256 == null)) {
+                            // maybe we should check this when signing,
+                            // a lot of dup code with aws sign code.
+                            MessageDigest md = MessageDigest.getInstance(
+                                requireNonNull(authHeader.getHashAlgorithm()));
+                            byte[] hash = md.digest(payload);
+                            if (!HexFormat.of().formatHex(hash)
+                                    .equals(contentSha256)) {
+                                throw new S3ProxyException(
+                                        S3ErrorCode
+                                        .X_AMZ_CONTENT_S_H_A_256_MISMATCH);
+                            }
+                            verifiedContentSha256 = contentSha256;
                         }
-                        verifiedContentSha256 = contentSha256;
+                        if (stsRequest) {
+                            stsBody = payload;
+                        }
                         is = new ByteArrayInputStream(payload);
                     }
 
@@ -1060,14 +1425,15 @@ public class S3ProxyHandler {
                         String scope = authHeader.getDate() + "/" +
                                 authHeader.getRegion() + "/" +
                                 authHeader.getService() + "/aws4_request";
-                        String timestamp = request.getHeader(
-                                AwsHttpHeaders.DATE);
-                        if (timestamp == null) {
-                            timestamp = request.getParameter("X-Amz-Date");
-                        }
+                        String timestamp = requireNonNull(
+                                AwsSignature.requestTimestampV4(request));
+                        // empty rather than null without the header: the
+                        // payload type says trailing headers follow, and
+                        // their signature is checked whatever they are
                         String trailer = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
                                 .equals(contentSha256) ?
-                                request.getHeader(AwsHttpHeaders.TRAILER) :
+                                Strings.nullToEmpty(request.getHeader(
+                                        AwsHttpHeaders.TRAILER)) :
                                 null;
                         is = new ChunkedInputStream(is, v4MaxChunkSize,
                                 expectedSignature, signingKey,
@@ -1110,6 +1476,21 @@ public class S3ProxyHandler {
                 }
             }
 
+            // S3 takes a body in unsigned chunks only from a request whose
+            // signature is in its headers, and refuses one sent to a
+            // presigned URL.  Nothing here decodes one either, so its
+            // framing would be stored as part of the object.
+            if (presignedUrl && authHeader.getHmacAlgorithm() != null &&
+                    (method.equals("PUT") || method.equals("POST")) &&
+                    "STREAMING-UNSIGNED-PAYLOAD-TRAILER".equals(
+                            baseRequest.getHeader(
+                                    AwsHttpHeaders.CONTENT_SHA256))) {
+                checkDecodedContentLength(baseRequest);
+                throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                        "A presigned URL does not accept a body in unsigned" +
+                        " chunks.");
+            }
+
             // A presigned URL that signed x-amz-content-sha256 pins the body
             // it may upload, which is the point of signing it: the URL becomes
             // usable for one payload rather than any.  Enforce that as the
@@ -1123,10 +1504,28 @@ public class S3ProxyHandler {
                         request.getContentLengthLong(),
                         S3ErrorCode.X_AMZ_CONTENT_S_H_A_256_MISMATCH);
             }
+
+            if (stsRequest) {
+                setOperation(ctx, S3Operation.GET_FEDERATION_TOKEN);
+                requireNonNull(stsHandler).handle(requireNonNull(stsBody),
+                        response, requestIdentity, credential,
+                        Strings.nullToEmpty(response.getHeader(
+                                AwsHttpHeaders.REQUEST_ID)),
+                        Instant.now());
+                return;
+            }
         }
 
+        // Emit NotImplemented for unknown x-amz- headers.  This comes after
+        // authentication so that a header the request did not sign is
+        // refused as that, 403, the way S3 refuses it, rather than as a
+        // feature the proxy lacks.
+        checkUnknownHeaders(request);
+
         // Validate container name
-        if (!uri.equals("/") && !isValidContainer(path[1])) {
+        if (uri.equals("/")) {
+            checkServiceRootMethod(method);
+        } else if (!isValidContainer(path[1])) {
             if (method.equals("PUT") &&
                     (path.length <= 2 || path[2].isEmpty()) &&
                     !"".equals(request.getParameter("acl")))  {
@@ -1138,6 +1537,11 @@ public class S3ProxyHandler {
 
         checkVersionId(request, blobStore);
         checkServerSideEncryption(request, blobStore);
+        checkObjectLock(request, blobStore, path, /*anonymous=*/ false);
+        checkTagging(request, blobStore, /*anonymous=*/ false);
+        checkBucketAccessControls(request, blobStore, path,
+                /*anonymous=*/ false);
+        checkWriteParameters(request, path);
 
         if (path.length > 2) {
             checkReservedBlobName(path[2]);
@@ -1153,28 +1557,66 @@ public class S3ProxyHandler {
         case "DELETE" -> {
             if (path.length <= 2 || path[2].isEmpty()) {
                 if (request.getParameter("encryption") != null) {
-                    setOperation(ctx, S3Operation.DELETE_BUCKET_ENCRYPTION);
+                    authorize(ctx, session, request, path,
+                            S3Operation.DELETE_BUCKET_ENCRYPTION);
                     handleDeleteBucketEncryption(request, response, blobStore,
                             path[1]);
                     return;
                 }
-                // Bucket subresources that cannot be deleted must not fall
-                // through to DeleteBucket, which ignores the parameter and
-                // would remove the bucket itself.
-                if (request.getParameter("versioning") != null ||
-                        request.getParameter("versions") != null) {
-                    throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+                if (request.getParameter("ownershipControls") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.DELETE_BUCKET_OWNERSHIP_CONTROLS);
+                    var unused = blobStore.deleteBucketOwnershipControls(
+                            DeleteBucketOwnershipControlsRequest.builder()
+                                    .bucket(path[1])
+                                    .build());
+                    addCorsResponseHeader(request, response);
+                    response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+                    return;
                 }
-                setOperation(ctx, S3Operation.DELETE_BUCKET);
+                if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.DELETE_BUCKET_TAGGING);
+                    var unused = blobStore.deleteBucketTagging(
+                            DeleteBucketTaggingRequest.builder()
+                                    .bucket(path[1])
+                                    .build());
+                    addCorsResponseHeader(request, response);
+                    response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+                    return;
+                }
+                if (request.getParameter("publicAccessBlock") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.DELETE_PUBLIC_ACCESS_BLOCK);
+                    var unused = blobStore.deletePublicAccessBlock(
+                            DeletePublicAccessBlockRequest.builder()
+                                    .bucket(path[1])
+                                    .build());
+                    addCorsResponseHeader(request, response);
+                    response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+                    return;
+                }
+                // Anything else in the query was refused by
+                // checkWriteParameters, so this is DeleteBucket.
+                authorize(ctx, session, request, path,
+                        S3Operation.DELETE_BUCKET);
                 handleContainerDelete(request, response, blobStore, path[1]);
                 return;
+            } else if (request.getParameter("tagging") != null) {
+                authorize(ctx, session, request, path,
+                        S3Operation.DELETE_OBJECT_TAGGING);
+                handleDeleteObjectTagging(request, response, blobStore,
+                        path[1], path[2]);
+                return;
             } else if (uploadId != null) {
-                setOperation(ctx, S3Operation.ABORT_MULTIPART_UPLOAD);
+                authorize(ctx, session, request, path,
+                        S3Operation.ABORT_MULTIPART_UPLOAD);
                 handleAbortMultipartUpload(request, response, blobStore,
                         path[1], path[2], uploadId);
                 return;
             } else {
-                setOperation(ctx, S3Operation.DELETE_OBJECT);
+                authorize(ctx, session, request, path,
+                        S3Operation.DELETE_OBJECT);
                 handleBlobRemove(request, response, blobStore, path[1],
                         path[2]);
                 return;
@@ -1182,98 +1624,165 @@ public class S3ProxyHandler {
         }
         case "GET" -> {
             if (uri.equals("/")) {
-                setOperation(ctx, S3Operation.LIST_BUCKETS);
+                authorize(ctx, session, request, path,
+                        S3Operation.LIST_BUCKETS);
                 handleContainerList(request, response, blobStore,
                         requestIdentity);
                 return;
             } else if (path.length <= 2 || path[2].isEmpty()) {
                 if (request.getParameter("acl") != null) {
-                    setOperation(ctx, S3Operation.GET_BUCKET_ACL);
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_ACL);
                     handleGetContainerAcl(request, response, blobStore,
                             path[1]);
                     return;
                 } else if (request.getParameter("encryption") != null) {
-                    setOperation(ctx, S3Operation.GET_BUCKET_ENCRYPTION);
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_ENCRYPTION);
                     handleGetBucketEncryption(request, response, blobStore,
                             path[1]);
                     return;
                 } else if (request.getParameter("location") != null) {
-                    setOperation(ctx, S3Operation.GET_BUCKET_LOCATION);
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_LOCATION);
                     handleContainerLocation(request, response, blobStore,
                             path[1]);
                     return;
+                } else if (request.getParameter("ownershipControls") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_OWNERSHIP_CONTROLS);
+                    handleGetBucketOwnershipControls(request, response,
+                            blobStore, path[1]);
+                    return;
+                } else if (request.getParameter("publicAccessBlock") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_PUBLIC_ACCESS_BLOCK);
+                    handleGetPublicAccessBlock(request, response, blobStore,
+                            path[1]);
+                    return;
+                } else if (request.getParameter("object-lock") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_OBJECT_LOCK_CONFIGURATION);
+                    handleGetObjectLockConfiguration(request, response,
+                            blobStore, path[1]);
+                    return;
                 } else if (request.getParameter("policy") != null) {
-                    setOperation(ctx, S3Operation.GET_BUCKET_POLICY);
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_POLICY);
                     handleBucketPolicy(blobStore, path[1]);
                     return;
+                } else if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_TAGGING);
+                    handleGetBucketTagging(request, response, blobStore,
+                            path[1]);
+                    return;
                 } else if (request.getParameter("uploads") != null) {
-                    setOperation(ctx, S3Operation.LIST_MULTIPART_UPLOADS);
+                    authorize(ctx, session, request, path,
+                            S3Operation.LIST_MULTIPART_UPLOADS);
                     handleListMultipartUploads(request, response, blobStore,
                             path[1]);
                     return;
                 } else if (request.getParameter("versioning") != null) {
-                    setOperation(ctx, S3Operation.GET_BUCKET_VERSIONING);
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_BUCKET_VERSIONING);
                     handleGetBucketVersioning(request, response, blobStore,
                             path[1]);
                     return;
                 } else if (request.getParameter("versions") != null) {
-                    setOperation(ctx, S3Operation.LIST_OBJECT_VERSIONS);
+                    authorize(ctx, session, request, path,
+                            S3Operation.LIST_OBJECT_VERSIONS);
                     handleListObjectVersions(request, response, blobStore,
                             path[1]);
                     return;
                 }
-                setOperation(ctx, S3Operation.LIST_OBJECTS_V2);
+                authorize(ctx, session, request, path,
+                        S3Operation.LIST_OBJECTS_V2);
                 handleBlobList(request, response, blobStore, path[1]);
                 return;
             } else {
                 if (request.getParameter("acl") != null) {
-                    setOperation(ctx, S3Operation.GET_OBJECT_ACL);
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_OBJECT_ACL);
                     handleGetBlobAcl(request, response, blobStore, path[1],
                             path[2]);
                     return;
                 } else if (request.getParameter("attributes") != null) {
-                    setOperation(ctx, S3Operation.GET_OBJECT_ATTRIBUTES);
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_OBJECT_ATTRIBUTES);
                     handleGetObjectAttributes(request, response, blobStore,
                             path[1], path[2]);
                     return;
+                } else if (request.getParameter("legal-hold") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_OBJECT_LEGAL_HOLD);
+                    handleGetObjectLegalHold(request, response, blobStore,
+                            path[1], path[2]);
+                    return;
+                } else if (request.getParameter("retention") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_OBJECT_RETENTION);
+                    handleGetObjectRetention(request, response, blobStore,
+                            path[1], path[2]);
+                    return;
+                } else if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.GET_OBJECT_TAGGING);
+                    handleGetObjectTagging(request, response, blobStore,
+                            path[1], path[2]);
+                    return;
                 } else if (uploadId != null) {
-                    setOperation(ctx, S3Operation.LIST_PARTS);
+                    authorize(ctx, session, request, path,
+                            S3Operation.LIST_PARTS);
                     handleListParts(request, response, blobStore, path[1],
                             path[2], uploadId);
                     return;
                 }
-                setOperation(ctx, S3Operation.GET_OBJECT);
+                authorize(ctx, session, request, path,
+                        S3Operation.GET_OBJECT);
                 handleGetBlob(request, response, blobStore, path[1],
-                        path[2]);
+                        path[2], /*onlyIfPublicRead=*/ false);
                 return;
             }
         }
         case "HEAD" -> {
             if (path.length <= 2 || path[2].isEmpty()) {
-                setOperation(ctx, S3Operation.HEAD_BUCKET);
+                authorize(ctx, session, request, path,
+                        S3Operation.HEAD_BUCKET);
                 handleContainerExists(request, response, blobStore, path[1]);
                 return;
             } else {
-                setOperation(ctx, S3Operation.HEAD_OBJECT);
+                authorize(ctx, session, request, path,
+                        S3Operation.HEAD_OBJECT);
                 handleBlobMetadata(request, response, blobStore, path[1],
-                        path[2]);
+                        path[2], /*onlyIfPublicRead=*/ false);
                 return;
             }
         }
         case "POST" -> {
             if (request.getParameter("delete") != null) {
-                setOperation(ctx, S3Operation.DELETE_OBJECTS);
+                authorize(ctx, session, request, path,
+                        S3Operation.DELETE_OBJECTS);
                 handleMultiBlobRemove(request, response, is, blobStore,
-                        path[1]);
+                        requestIdentity, path[1]);
                 return;
+            } else if ((path.length <= 2 || path[2].isEmpty()) &&
+                    (request.getParameter("uploads") != null ||
+                    uploadId != null)) {
+                // Creating and completing an upload are an object's
+                // operations, and a POST that names only the bucket has no
+                // key to give them.
+                throw new S3ProxyException(S3ErrorCode.METHOD_NOT_ALLOWED);
             } else if (request.getParameter("uploads") != null) {
-                setOperation(ctx, S3Operation.CREATE_MULTIPART_UPLOAD);
+                authorize(ctx, session, request, path,
+                        S3Operation.CREATE_MULTIPART_UPLOAD);
                 handleInitiateMultipartUpload(request, response, blobStore,
                         path[1], path[2]);
                 return;
             } else if (uploadId != null &&
                     request.getParameter("partNumber") == null) {
-                setOperation(ctx, S3Operation.COMPLETE_MULTIPART_UPLOAD);
+                authorize(ctx, session, request, path,
+                        S3Operation.COMPLETE_MULTIPART_UPLOAD);
                 handleCompleteMultipartUpload(request, response, is, blobStore,
                         path[1], path[2], uploadId);
                 return;
@@ -1282,58 +1791,134 @@ public class S3ProxyHandler {
         case "PUT" -> {
             if (path.length <= 2 || path[2].isEmpty()) {
                 if (request.getParameter("acl") != null) {
-                    setOperation(ctx, S3Operation.PUT_BUCKET_ACL);
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_BUCKET_ACL);
                     handleSetContainerAcl(request, response, is, blobStore,
                             path[1]);
                     return;
                 }
                 if (request.getParameter("encryption") != null) {
-                    setOperation(ctx, S3Operation.PUT_BUCKET_ENCRYPTION);
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_BUCKET_ENCRYPTION);
                     handleSetBucketEncryption(request, response, is, blobStore,
                             path[1]);
                     return;
                 }
+                if (request.getParameter("tagging") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_BUCKET_TAGGING);
+                    handlePutBucketTagging(request, response, is, blobStore,
+                            path[1]);
+                    return;
+                }
+                if (request.getParameter("ownershipControls") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_BUCKET_OWNERSHIP_CONTROLS);
+                    handlePutBucketOwnershipControls(request, response, is,
+                            blobStore, path[1]);
+                    return;
+                }
+                if (request.getParameter("publicAccessBlock") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_PUBLIC_ACCESS_BLOCK);
+                    handlePutPublicAccessBlock(request, response, is,
+                            blobStore, path[1]);
+                    return;
+                }
+                if (request.getParameter("object-lock") != null) {
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_OBJECT_LOCK_CONFIGURATION);
+                    handlePutObjectLockConfiguration(request, response, is,
+                            blobStore, path[1]);
+                    return;
+                }
                 if (request.getParameter("versioning") != null) {
-                    setOperation(ctx, S3Operation.PUT_BUCKET_VERSIONING);
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_BUCKET_VERSIONING);
                     handleSetBucketVersioning(request, response, is, blobStore,
                             path[1]);
                     return;
                 }
-                setOperation(ctx, S3Operation.CREATE_BUCKET);
+                authorize(ctx, session, request, path,
+                        S3Operation.CREATE_BUCKET);
                 handleContainerCreate(request, response, is, blobStore,
                         path[1]);
                 return;
+            } else if (request.getParameter("tagging") != null) {
+                authorize(ctx, session, request, path,
+                        S3Operation.PUT_OBJECT_TAGGING);
+                handlePutObjectTagging(request, response, is, blobStore,
+                        path[1], path[2]);
+                return;
+            } else if (request.getParameter("legal-hold") != null) {
+                authorize(ctx, session, request, path,
+                        S3Operation.PUT_OBJECT_LEGAL_HOLD);
+                handlePutObjectLegalHold(request, response, is, blobStore,
+                        path[1], path[2]);
+                return;
+            } else if (request.getParameter("retention") != null) {
+                authorize(ctx, session, request, path,
+                        S3Operation.PUT_OBJECT_RETENTION);
+                handlePutObjectRetention(request, response, is, blobStore,
+                        path[1], path[2]);
+                return;
+            } else if (request.getParameter("acl") != null &&
+                    uploadId != null) {
+                // nor is a part of an upload an ACL: this stored the part
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "Conflicting query string parameters: acl, " +
+                        (request.getParameter("partNumber") != null ?
+                                "partNumber, " : "") + "uploadId");
+            } else if (request.getParameter("acl") != null &&
+                    request.getHeader(AwsHttpHeaders.COPY_SOURCE) != null) {
+                // A request for the ACL that also names a copy source was
+                // dispatched as the copy, which replaced the object and
+                // never looked at the ACL.  S3 refuses it.
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "You can only specify a copy source header for" +
+                        " copy requests.");
             } else if (uploadId != null) {
                 if (request.getHeader(AwsHttpHeaders.COPY_SOURCE) != null) {
-                    setOperation(ctx, S3Operation.UPLOAD_PART_COPY);
+                    authorize(ctx, session, request, path,
+                            S3Operation.UPLOAD_PART_COPY);
                     handleCopyPart(request, response, blobStore,
                             requestIdentity, path[1], path[2], uploadId);
                 } else {
-                    setOperation(ctx, S3Operation.UPLOAD_PART);
+                    authorize(ctx, session, request, path,
+                            S3Operation.UPLOAD_PART);
                     handleUploadPart(request, response, is, blobStore, path[1],
                             path[2], uploadId);
                 }
                 return;
             } else if (request.getHeader(AwsHttpHeaders.COPY_SOURCE) != null) {
-                setOperation(ctx, S3Operation.COPY_OBJECT);
+                authorize(ctx, session, request, path,
+                        S3Operation.COPY_OBJECT);
                 handleCopyBlob(request, response, blobStore,
                         requestIdentity, path[1], path[2]);
                 return;
             } else {
                 if (request.getParameter("acl") != null) {
-                    setOperation(ctx, S3Operation.PUT_OBJECT_ACL);
+                    authorize(ctx, session, request, path,
+                            S3Operation.PUT_OBJECT_ACL);
                     handleSetBlobAcl(request, response, is, blobStore, path[1],
                             path[2]);
                     return;
                 }
-                setOperation(ctx, S3Operation.PUT_OBJECT);
+                authorize(ctx, session, request, path,
+                        S3Operation.PUT_OBJECT);
                 handlePutBlob(request, response, is, blobStore, path[1],
                         path[2]);
                 return;
             }
         }
         case "OPTIONS" -> {
-            setOperation(ctx, S3Operation.OPTIONS_OBJECT);
+            authorize(ctx, session, request, path,
+                    S3Operation.OPTIONS_OBJECT);
+            if (uri.equals("/")) {
+                // A preflight is answered for a bucket and the service root
+                // is none, which is how the anonymous path answers it too.
+                throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+            }
             handleOptionsBlob(request, response, blobStore, path[1]);
             return;
         }
@@ -1369,6 +1954,108 @@ public class S3ProxyHandler {
     }
 
     /**
+     * Record the operation a request performs and, for a request made with
+     * temporary credentials, refuse it unless the session policy allows it.
+     * Every operation an authenticated request can reach passes through here
+     * before its handler runs.
+     */
+    private static void authorize(@Nullable RequestContext ctx,
+            @Nullable Session session, HttpServletRequest request,
+            String[] path, S3Operation operation) {
+        setOperation(ctx, operation);
+        if (session != null) {
+            session.authorize(operation, request,
+                    path.length > 1 ? path[1] : null,
+                    path.length > 2 ? path[2] : null);
+        }
+    }
+
+    /**
+     * The session token a request carries, in the header a signed request
+     * sends it in or the query parameter a presigned URL does.  Either way it
+     * is signed: a V4 signature refuses an unsigned x-amz-* header, and the
+     * query string is part of what it signs.  A request carrying more than
+     * one is refused rather than read one way or the other.
+     */
+    private static @Nullable String sessionToken(HttpServletRequest request) {
+        List<String> headers = Collections.list(request.getHeaders(
+                AwsHttpHeaders.SECURITY_TOKEN));
+        String[] params = request.getParameterValues("X-Amz-Security-Token");
+        int count = headers.size() + (params == null ? 0 : params.length);
+        if (count == 0) {
+            return null;
+        } else if (count > 1) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_TOKEN,
+                    "The request carries more than one session token.");
+        }
+        return headers.isEmpty() ? requireNonNull(params)[0] : headers.get(0);
+    }
+
+    /**
+     * Refuse an STS request this proxy cannot answer before reading it.  The
+     * query protocol posts a form to the service root, and its body is
+     * signed by hash, so a presigned URL or an unsigned or streamed payload
+     * cannot carry one.  Temporary credentials may not mint more, which would
+     * let a session renew itself past the expiry it was given.
+     */
+    private static void checkStsRequest(HttpServletRequest request,
+            String uri, boolean presignedUrl, @Nullable String sessionToken) {
+        if (!request.getMethod().equals("POST") || !uri.equals("/")) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ACTION,
+                    "STS requests are POSTed to /.");
+        }
+        if (presignedUrl) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
+                    "STS requests must be signed in the Authorization" +
+                    " header.");
+        }
+        if (sessionToken != null) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
+                    "Cannot call GetFederationToken with session" +
+                    " credentials.");
+        }
+        String contentSha256 = request.getHeader(AwsHttpHeaders.CONTENT_SHA256);
+        if (contentSha256 != null &&
+                !SHA256_HEX.matcher(contentSha256).matches()) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                    "STS requests must sign their payload.");
+        }
+    }
+
+    /**
+     * Verify a session token against the secret of the identity it names
+     * and open the session it describes.  The token is authenticated
+     * encryption under a key only that secret yields, so a token that
+     * decodes was minted by this proxy for that identity and has not been
+     * altered since.
+     */
+    private static Session openSession(String sessionToken,
+            String parentCredential, S3AuthorizationHeader authHeader) {
+        if (authHeader.getAuthenticationType() != AuthenticationType.AWS_V4) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                    "Temporary credentials require AWS Signature Version 4.");
+        }
+        SessionToken token;
+        try {
+            token = SessionToken.decode(sessionToken, parentCredential);
+        } catch (IllegalArgumentException iae) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_TOKEN, iae);
+        }
+        if (!token.accessKeyId().equals(authHeader.getIdentity())) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_TOKEN,
+                    "The session token does not belong to this access key.");
+        }
+        if (!Instant.now().isBefore(token.expiration())) {
+            throw new S3ProxyException(S3ErrorCode.EXPIRED_TOKEN);
+        }
+        try {
+            return new Session(token, SessionPolicy.parse(token.policy()));
+        } catch (IllegalArgumentException iae) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_TOKEN, iae);
+        }
+    }
+
+    /**
      * Refuse the parameters that replace response headers on a read, which S3
      * honours only for a request it can attribute to a caller.  They let the
      * URL decide what the response says it contains -- text/html for an object
@@ -1391,40 +2078,392 @@ public class S3ProxyHandler {
         }
     }
 
-    private static boolean checkPublicAccess(BlobStore blobStore,
-            String containerName, String blobName) {
-        String blobStoreType = getBlobStoreType(blobStore);
+    /**
+     * Refuse a response-* override that no header can carry, before any
+     * header is written: the error that refuses it would otherwise go out
+     * with the object's headers already on it.
+     */
+    private static void checkResponseHeaderOverrides(
+            HttpServletRequest request) {
+        for (String parameter : RESPONSE_HEADER_OVERRIDES) {
+            String value = request.getParameter(parameter);
+            if (value != null) {
+                HeaderValues.override(value);
+            }
+        }
+    }
+
+    /**
+     * Whether anyone may read the object an unsigned GET or HEAD names.
+     * Access is kept per version, so the version asked after is the one the
+     * read that follows serves: the one handleGetBlob and handleBlobMetadata
+     * take from the versionId parameter, on the same condition.  Asking
+     * after the current version instead answered a private version to
+     * anyone who named it, once a later version of the key was public-read.
+     */
+    private static boolean checkPublicAccess(HttpServletRequest request,
+            BlobStore blobStore, String containerName, String blobName) {
+        String versionId = blobStore.supportsVersioning() ?
+                request.getParameter("versionId") : null;
         try {
-            if (Quirks.NO_BLOB_ACCESS_CONTROL.contains(blobStoreType)) {
+            if (!blobStore.supportsBlobAccessControls()) {
                 BucketCannedACL access = blobStore.getContainerAccess(
                         containerName);
                 return access == BucketCannedACL.PUBLIC_READ ||
                         access == BucketCannedACL.PUBLIC_READ_WRITE;
             }
-            ObjectCannedACL access = blobStore.getBlobAccess(containerName,
-                    blobName);
-            return access == ObjectCannedACL.PUBLIC_READ;
-        } catch (NoSuchBucketException e) {
-            throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET, e);
-        } catch (NoSuchKeyException e) {
-            throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY, e);
+            ObjectCannedACL access = versionId == null ?
+                    blobStore.getBlobAccess(containerName, blobName) :
+                    blobStore.getBlobAccess(containerName, blobName,
+                            versionId);
+            if (access == ObjectCannedACL.PUBLIC_READ) {
+                return true;
+            }
+            // The key is there and is private.  A missing key is refused
+            // below only once the store was asked for the bucket's ACL,
+            // which is a round trip to a remote one, so ask for it here too
+            // and make no use of the answer: returning without it refused a
+            // private key that much sooner than a missing one, and the time
+            // the same AccessDenied took told anyone which keys a private
+            // bucket holds.
+            var unused = checkPublicListAccess(blobStore, containerName);
+            return false;
+        } catch (S3Exception | UnsupportedOperationException e) {
+            refuseAnonymousRead(e, blobStore, containerName, versionId);
+            return false;
         }
     }
 
     /**
-     * Refuse an anonymous write unless the bucket grants AllUsers WRITE --
-     * the one grant S3 answers an unsigned write from.
+     * Whether the store is left to judge an unsigned GET or HEAD of an
+     * object by itself, which it does as it reads, instead of being asked
+     * for the object's ACL first -- the request the store makes again to
+     * judge the object it then opens.  Not for a subresource, which an ACL
+     * grant never reaches and is refused whatever the object's ACL.
      */
-    private static void checkPublicWriteAccess(BlobStore blobStore,
+    private static boolean judgesPublicReadOf(HttpServletRequest request,
+            BlobStore blobStore) {
+        return blobStore.judgesPublicRead() &&
+                request.getParameter("acl") == null &&
+                request.getParameter("attributes") == null &&
+                request.getParameter("tagging") == null &&
+                request.getParameter("uploadId") == null;
+    }
+
+    /** An anonymous read, which may fail as a store fails one. */
+    @FunctionalInterface
+    private interface AnonymousRead {
+        void run() throws IOException;
+    }
+
+    /**
+     * Runs an anonymous read that the store judges, and answers its
+     * failures as checkPublicAccess answers them.  A private object costs
+     * the store a request to find it and one for its ACL, as a missing one
+     * costs it the first and this the bucket's ACL, so the two refusals
+     * take the same time.
+     */
+    private static void readAnonymously(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, AnonymousRead read) throws IOException {
+        String versionId = blobStore.supportsVersioning() ?
+                request.getParameter("versionId") : null;
+        try {
+            read.run();
+        } catch (S3Exception | UnsupportedOperationException e) {
+            if (response.isCommitted()) {
+                // too late to answer otherwise: what was sent stands
+                throw e;
+            }
+            refuseAnonymousRead(e, blobStore, containerName, versionId);
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, e);
+        }
+    }
+
+    /**
+     * Rethrows a failure to read the object an anonymous GET or HEAD names
+     * the way S3 answers such a caller, or returns where it says no more
+     * than that the object is not public to read.
+     */
+    private static void refuseAnonymousRead(RuntimeException e,
+            BlobStore blobStore, String containerName,
+            @Nullable String versionId) {
+        if (e instanceof NoSuchBucketException) {
+            throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET, e);
+        }
+        if (e instanceof NoSuchKeyException) {
+            // S3 answers a missing key NoSuchKey only to a caller who may
+            // list the bucket, and AccessDenied to anyone else, so that
+            // asking for a key does not tell such a caller what listing would
+            // not.  An anonymous caller may list a bucket whose ACL grants
+            // AllUsers READ; any other bucket answered 404 here, letting
+            // anyone probe a private bucket for which keys it holds.
+            if (checkPublicListAccess(blobStore, containerName)) {
+                throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY, e);
+            }
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, e);
+        }
+        // The backend holds the store's own credentials to the same rule:
+        // where they may not list the bucket, S3 refuses them the ACL of a
+        // missing key and shows them that of a present one.  The refusal is
+        // addressed to the store, naming its identity and its bucket, and
+        // relaying it told the missing key from the private one.  An ACL the
+        // store is not shown makes nothing public.
+        if (e instanceof S3Exception se &&
+                se.statusCode() == HttpServletResponse.SC_FORBIDDEN) {
+            return;
+        }
+        // Likewise for a version that cannot be read: one the key does not
+        // have (404), one that is a delete marker (405), or any at all in a
+        // bucket that keeps none (unsupported).  The read would say which,
+        // and does to a caller who may list the versions.
+        boolean noSuchVersion = !(e instanceof S3Exception se) ||
+                se.statusCode() == HttpServletResponse.SC_NOT_FOUND ||
+                se.statusCode() == HttpServletResponse.SC_METHOD_NOT_ALLOWED;
+        if (versionId == null || !noSuchVersion ||
+                checkPublicListAccess(blobStore, containerName)) {
+            throw e;
+        }
+        throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED, e);
+    }
+
+    /** Whether the bucket's ACL grants AllUsers READ, which is to list it. */
+    private static boolean checkPublicListAccess(BlobStore blobStore,
             String containerName) {
         BucketCannedACL access;
         try {
             access = blobStore.getContainerAccess(containerName);
         } catch (NoSuchBucketException e) {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET, e);
+        } catch (S3Exception e) {
+            // As in checkPublicAccess: asked about a missing key, relaying
+            // the store's refusal would set it apart from a private one.
+            if (e.statusCode() != HttpServletResponse.SC_FORBIDDEN) {
+                throw e;
+            }
+            return false;
+        } catch (UnsupportedOperationException e) {
+            // A store that cannot say, the sharded middleware for a sharded
+            // bucket, grants nothing; relayed, its 501 answered a missing key
+            // differently from a private one, which is AccessDenied.
+            return false;
         }
-        if (access != BucketCannedACL.PUBLIC_READ_WRITE) {
-            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+        return access == BucketCannedACL.PUBLIC_READ ||
+                access == BucketCannedACL.PUBLIC_READ_WRITE;
+    }
+
+    /**
+     * Refuse an anonymous write unless the bucket grants AllUsers WRITE --
+     * the one grant S3 answers an unsigned write from.  The grants are asked
+     * for rather than the canned access: a store that keeps real grants may
+     * hold WRITE without READ, which no canned ACL names and which
+     * getContainerAccess therefore reports as private.
+     */
+    private static void checkPublicWriteAccess(BlobStore blobStore,
+            String containerName) {
+        GetBucketAclResponse acl;
+        try {
+            acl = blobStore.getContainerAcl(GetBucketAclRequest.builder()
+                    .bucket(containerName)
+                    .build());
+        } catch (NoSuchBucketException e) {
+            throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET, e);
+        }
+        for (Grant grant : acl.grants()) {
+            Grantee grantee = grant.grantee();
+            if ((grant.permission() == Permission.WRITE ||
+                    grant.permission() == Permission.FULL_CONTROL) &&
+                    grantee != null && grantee.type() == Type.GROUP &&
+                    Constants.ALL_USERS_URI.equals(grantee.uri())) {
+                return;
+            }
+        }
+        throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+    }
+
+    /**
+     * A modification time as a conditional date header can express it.  An
+     * HTTP date carries whole seconds, and Last-Modified is sent as one, so
+     * a store that keeps finer times -- the nio2 ones keep milliseconds --
+     * must be compared at that grain: otherwise an object is newer than its
+     * own Last-Modified, and a request echoing that date back in
+     * If-Unmodified-Since is refused.
+     */
+    private static long httpDateMillis(Instant lastModified) {
+        return lastModified.getEpochSecond() * 1000;
+    }
+
+    /**
+     * Refuse a request naming a subresource S3Proxy does not implement.
+     * Nothing dispatches on those names, so a request left to carry one is
+     * handled as the plain operation on the bucket or object beside it:
+     * DELETE of an object's tagging would delete the object.
+     */
+    private static void checkSupportedParameters(HttpServletRequest request)
+            throws S3ProxyException {
+        String method = request.getMethod();
+        boolean writeMethod = method.equals("PUT") || method.equals("DELETE");
+        for (String parameter : Collections.list(
+                request.getParameterNames())) {
+            if (UNSUPPORTED_PARAMETERS.contains(parameter) ||
+                    (writeMethod &&
+                            UNSUPPORTED_WRITE_PARAMETERS.contains(parameter))) {
+                logger.error("Unknown parameters {} with URI {}",
+                        parameter, request.getRequestURI());
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+            }
+        }
+    }
+
+    /**
+     * Whether a query parameter belongs to the request's signature and not
+     * to what it asks for: the presigned forms of both signature versions,
+     * and the operation name the AWS SDKs add beside them.
+     */
+    private static boolean isSigningParameter(String parameter) {
+        String lower = parameter.toLowerCase(Locale.ROOT);
+        return lower.startsWith("x-amz-") || lower.equals("awsaccesskeyid") ||
+                lower.equals("expires") || lower.equals("signature") ||
+                lower.equals("x-id");
+    }
+
+    /**
+     * Whether a query parameter is a request header the AWS SDK for
+     * JavaScript v2 copies into every presigned URL it makes: Content-Type,
+     * which it leaves unsigned and sends nowhere else, and Content-MD5 and
+     * Cache-Control, which it also signs as headers.  S3 reads none of them
+     * there and takes the write, with the request's headers alone deciding
+     * the object's type, cache control and digest.
+     */
+    private static boolean isIgnoredQueryHeader(String parameter) {
+        String lower = parameter.toLowerCase(Locale.ROOT);
+        return lower.equals("content-type") || lower.equals("content-md5") ||
+                lower.equals("cache-control");
+    }
+
+    /**
+     * Whether S3 leaves an x-amz-* query parameter of a presigned URL
+     * unread: the checksum family.  S3 neither checks nor stores a checksum
+     * given there -- a wrong or malformed value, or an algorithm or type
+     * alone, is accepted on PutObject and UploadPart -- and holds a body to
+     * one only when it is signed as a header; x-amz-checksum-mode there
+     * returns no checksums on GET or HEAD.  The AWS SDK for JavaScript v3
+     * puts the CRC32 of an empty body there in every presigned PutObject URL
+     * it makes by default, which S3 accepts with any body.
+     */
+    private static boolean isIgnoredQueryChecksum(String name) {
+        return name.startsWith("x-amz-checksum-") ||
+                name.equals(AwsHttpHeaders.SDK_CHECKSUM_ALGORITHM);
+    }
+
+    /**
+     * A V4 presigned request whose x-amz-* query parameters, other than those
+     * that are its signature and the checksums S3 ignores there, read as
+     * request headers too.  The signer meant each as the header of the same
+     * name, placed where signing it does not oblige the URL's bearer to send
+     * it.  A header sent alongside keeps its place and the parameter follows
+     * it, the way a repeated header would.
+     */
+    private static final class QueryHeadersRequest
+            extends HttpServletRequestWrapper {
+        /** Lower-cased header name to the values the query gives it. */
+        private final Map<String, List<String>> queryHeaders =
+                new LinkedHashMap<>();
+
+        QueryHeadersRequest(HttpServletRequest request) {
+            super(request);
+            for (var parameter : request.getParameterMap().entrySet()) {
+                String name = parameter.getKey().toLowerCase(Locale.ROOT);
+                if (!name.startsWith("x-amz-") ||
+                        PRESIGNED_SIGNING_PARAMETERS.contains(name) ||
+                        isIgnoredQueryChecksum(name)) {
+                    continue;
+                }
+                queryHeaders.computeIfAbsent(name, key -> new ArrayList<>())
+                        .addAll(Arrays.asList(parameter.getValue()));
+            }
+            // The handlers read one value of a header, so a parameter given
+            // twice, in any case, would leave it to them which of the two
+            // the signer meant.
+            for (var entry : queryHeaders.entrySet()) {
+                if (entry.getValue().size() != 1) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                            "The " + entry.getKey() + " parameter may be" +
+                            " specified only once.");
+                }
+            }
+        }
+
+        private List<String> queryValues(String name) {
+            return queryHeaders.getOrDefault(name.toLowerCase(Locale.ROOT),
+                    List.of());
+        }
+
+        @Override
+        @Nullable
+        public String getHeader(String name) {
+            String value = super.getHeader(name);
+            if (value != null || queryValues(name).isEmpty()) {
+                return value;
+            }
+            return queryValues(name).get(0);
+        }
+
+        @Override
+        public Enumeration<String> getHeaders(String name) {
+            List<String> values = Collections.list(super.getHeaders(name));
+            values.addAll(queryValues(name));
+            return Collections.enumeration(values);
+        }
+
+        @Override
+        public Enumeration<String> getHeaderNames() {
+            List<String> names = Collections.list(super.getHeaderNames());
+            for (String name : queryHeaders.keySet()) {
+                if (super.getHeader(name) == null) {
+                    names.add(name);
+                }
+            }
+            return Collections.enumeration(names);
+        }
+
+        @Override
+        public long getDateHeader(String name) {
+            if (super.getHeader(name) != null || queryValues(name).isEmpty()) {
+                return super.getDateHeader(name);
+            }
+            // as the servlet container answers for a header
+            String value = queryValues(name).get(0);
+            long date = HttpDateTime.parseToEpoch(value);
+            if (date == -1) {
+                throw new IllegalArgumentException("Cannot convert date: " +
+                        value);
+            }
+            return date;
+        }
+    }
+
+    /**
+     * Refuses an x-amz- header the proxy does not know, which asks for
+     * something the request would otherwise be answered success without.
+     */
+    private void checkUnknownHeaders(HttpServletRequest request) {
+        if (ignoreUnknownHeaders) {
+            return;
+        }
+        for (String headerName : Collections.list(request.getHeaderNames())) {
+            headerName = headerName.toLowerCase(Locale.ROOT);
+            if (!headerName.startsWith("x-amz-") ||
+                    headerName.startsWith(USER_METADATA_PREFIX)) {
+                continue;
+            }
+            if (!SUPPORTED_X_AMZ_HEADERS.contains(headerName) &&
+                    !(stsHandler != null && headerName.equals(
+                            AwsHttpHeaders.SECURITY_TOKEN))) {
+                logger.error("Unknown header {} with URI {}",
+                        headerName, request.getRequestURI());
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+            }
         }
     }
 
@@ -1434,29 +2473,33 @@ public class S3ProxyHandler {
             throws IOException {
         String method = request.getMethod();
 
-        // An unsigned request encodes its body the same way a signed one
-        // does, so it is decoded the same way: this path answers before the
-        // authenticated one gets to, and a body left in its aws-chunked
-        // frames is stored with the frames in it.
-        is = maybeDecodeChunked(request, is);
-
-        if (ctx != null && path.length > 1 && !path[1].isEmpty()) {
-            ctx.setBucket(path[1]);
-        }
-
         // The authenticated path refuses a name no bucket can have rather
         // than asking a backend about it, and so does this one: the two
         // disagreeing about what a bucket is called is how a request comes to
         // be answered differently depending on who is asking.
-        if (!uri.equals("/") &&
-                (path.length <= 1 || !isValidContainer(path[1]))) {
+        if (uri.equals("/")) {
+            // Nor does either take the service root for a bucket.  A form
+            // POST arrives here whether it is signed or not, and one sent to
+            // the root was stored in the bucket "", under a key of its
+            // choosing.
+            checkServiceRootMethod(method);
+        } else if (path.length <= 1 || !isValidContainer(path[1])) {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET);
         }
+
+        // As the authenticated path does, and for more reason: here the
+        // plain operation such a request falls back to is one anyone may
+        // ask for.
+        checkSupportedParameters(request);
 
         if (method.equals("GET") || method.equals("HEAD")) {
             checkNoResponseHeaderOverrides(request);
         }
 
+        // A header left unread is a request half answered whoever sent it: an
+        // append, x-amz-write-offset-bytes, was carried out as an ordinary
+        // PUT and replaced the object it was to add to.
+        checkUnknownHeaders(request);
         checkVersionId(request, blobStore);
         // Asked of an unsigned request for the reason it is asked of a signed
         // one: the store either performs the encryption these headers name or
@@ -1466,6 +2509,11 @@ public class S3ProxyHandler {
         // and be answered success, the plaintext stored, which is what this
         // refusal exists to prevent.
         checkServerSideEncryption(request, blobStore);
+        checkObjectLock(request, blobStore, path, /*anonymous=*/ true);
+        checkTagging(request, blobStore, /*anonymous=*/ true);
+        checkBucketAccessControls(request, blobStore, path,
+                /*anonymous=*/ true);
+        checkWriteParameters(request, path);
 
         if (path.length > 2) {
             checkReservedBlobName(path[2]);
@@ -1516,6 +2564,10 @@ public class S3ProxyHandler {
                     setOperation(ctx, S3Operation.GET_BUCKET_POLICY);
                     throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
                 }
+                if (request.getParameter("tagging") != null) {
+                    setOperation(ctx, S3Operation.GET_BUCKET_TAGGING);
+                    throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+                }
                 if (request.getParameter("uploads") != null) {
                     setOperation(ctx, S3Operation.LIST_MULTIPART_UPLOADS);
                     handleListMultipartUploads(request, response, blobStore,
@@ -1538,7 +2590,16 @@ public class S3ProxyHandler {
             } else {
                 String containerName = path[1];
                 String blobName = path[2];
-                if (!checkPublicAccess(blobStore, containerName, blobName)) {
+                if (judgesPublicReadOf(request, blobStore)) {
+                    setOperation(ctx, S3Operation.GET_OBJECT);
+                    readAnonymously(request, response, blobStore,
+                            containerName, () -> handleGetBlob(request,
+                                    response, blobStore, containerName,
+                                    blobName, /*onlyIfPublicRead=*/ true));
+                    return;
+                }
+                if (!checkPublicAccess(request, blobStore, containerName,
+                        blobName)) {
                     setOperation(ctx, S3Operation.GET_OBJECT);
                     throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
                 }
@@ -1546,11 +2607,11 @@ public class S3ProxyHandler {
                 // GetObjectVersion, and public-read grants nothing else.
                 // Each subresource below answers to a permission beyond
                 // those -- the ACL to READ_ACP, the attributes to
-                // s3:GetObjectAttributes, the parts to
-                // s3:ListMultipartUploadParts, none of which an ACL grant
-                // carries -- so each is refused rather than left to fall
-                // through, which answered the object itself to a request
-                // that asked about it instead.  Ordered as the
+                // s3:GetObjectAttributes, the tags to s3:GetObjectTagging,
+                // the parts to s3:ListMultipartUploadParts, none of which
+                // an ACL grant carries -- so each is refused rather than
+                // left to fall through, which answered the object itself to
+                // a request that asked about it instead.  Ordered as the
                 // authenticated path orders them.
                 if (request.getParameter("acl") != null) {
                     setOperation(ctx, S3Operation.GET_OBJECT_ACL);
@@ -1560,13 +2621,23 @@ public class S3ProxyHandler {
                     setOperation(ctx, S3Operation.GET_OBJECT_ATTRIBUTES);
                     throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
                 }
+                if (request.getParameter("tagging") != null) {
+                    setOperation(ctx, S3Operation.GET_OBJECT_TAGGING);
+                    throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+                }
                 if (request.getParameter("uploadId") != null) {
                     setOperation(ctx, S3Operation.LIST_PARTS);
                     throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
                 }
                 setOperation(ctx, S3Operation.GET_OBJECT);
+                // The check above answered for the object the key named
+                // then, and the read below opens the one it names by then:
+                // a write landing in between replaces a public object with
+                // a private one, which this would go on to serve.  So the
+                // read says that only a public-read object may answer it,
+                // and a store able to judge the object it opens does.
                 handleGetBlob(request, response, blobStore, containerName,
-                        blobName);
+                        blobName, /*onlyIfPublicRead=*/ true);
                 return;
             }
         }
@@ -1585,13 +2656,23 @@ public class S3ProxyHandler {
             } else {
                 String containerName = path[1];
                 String blobName = path[2];
-                if (!checkPublicAccess(blobStore, containerName, blobName)) {
+                if (judgesPublicReadOf(request, blobStore)) {
+                    setOperation(ctx, S3Operation.HEAD_OBJECT);
+                    readAnonymously(request, response, blobStore,
+                            containerName, () -> handleBlobMetadata(request,
+                                    response, blobStore, containerName,
+                                    blobName, /*onlyIfPublicRead=*/ true));
+                    return;
+                }
+                if (!checkPublicAccess(request, blobStore, containerName,
+                        blobName)) {
                     setOperation(ctx, S3Operation.HEAD_OBJECT);
                     throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
                 }
                 setOperation(ctx, S3Operation.HEAD_OBJECT);
+                // marked for the reason the GET above is
                 handleBlobMetadata(request, response, blobStore, containerName,
-                        blobName);
+                        blobName, /*onlyIfPublicRead=*/ true);
             }
             return;
         }
@@ -1618,16 +2699,25 @@ public class S3ProxyHandler {
                 String blobName = path[2];
                 setOperation(ctx, S3Operation.PUT_OBJECT);
                 checkPublicWriteAccess(blobStore, containerName);
-                handlePutBlob(request, response, is, blobStore, containerName,
-                        blobName);
+                // An unsigned request encodes its body the same way a signed
+                // one does, so it is decoded the same way: this path answers
+                // before the authenticated one gets to, and a body left in
+                // its aws-chunked frames is stored with the frames in it.
+                handlePutBlob(request, response,
+                        maybeDecodeChunked(request, is), blobStore,
+                        containerName, blobName);
                 return;
             }
             setOperation(ctx, S3Operation.PUT_OBJECT);
             throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
         }
         case "DELETE" -> {
+            // Only the plain delete, as for PUT: bucket WRITE lets a caller
+            // delete an object, which on a versioned bucket lays a marker
+            // over it, and not remove a version for good.
             if (path.length > 2 && !path[2].isEmpty() &&
-                    request.getParameter("uploadId") == null) {
+                    request.getParameter("uploadId") == null &&
+                    request.getParameter("versionId") == null) {
                 String containerName = path[1];
                 String blobName = path[2];
                 setOperation(ctx, S3Operation.DELETE_OBJECT);
@@ -1689,16 +2779,27 @@ public class S3ProxyHandler {
         } else if (CANNED_ACLS.contains(cannedAcl)) {
             throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
         } else {
-            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
-            return;
+            throw invalidCannedAcl(cannedAcl);
         }
 
-        var pis = new PushbackInputStream(is);
-        int ch = pis.read();
-        if (ch != -1) {
-            pis.unread(ch);
+        byte[] body = readXmlRequestBody(request, is);
+        if (body.length == 0 && cannedAcl == null) {
+            // Neither way of stating an ACL was used.  Taken for private,
+            // a request that had lost its header or its body made a public
+            // bucket private and answered 200; S3 answers this.
+            throw new S3ProxyException(S3ErrorCode.MISSING_SECURITY_HEADER);
+        }
+        if (body.length != 0) {
+            // A request states its ACL one way or the other, and S3
+            // refuses both.  The signature covers x-amz-acl, but neither a
+            // presigned URL nor V2 covers the body, so a document that won
+            // let the bearer of a URL signed for private publish the object
+            // or open the bucket to writes.
+            if (cannedAcl != null) {
+                throw new S3ProxyException(S3ErrorCode.UNEXPECTED_CONTENT);
+            }
             AccessControlPolicy policy = readXmlBody(
-                    pis, AccessControlPolicy.class);
+                    body, AccessControlPolicy.class);
             String accessString = mapXmlAclsToCannedPolicy(policy);
             if (accessString.equals("private")) {
                 access = BucketCannedACL.PRIVATE;
@@ -1839,16 +2940,27 @@ public class S3ProxyHandler {
         } else if (CANNED_ACLS.contains(cannedAcl)) {
             throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
         } else {
-            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
-            return;
+            throw invalidCannedAcl(cannedAcl);
         }
 
-        var pis = new PushbackInputStream(is);
-        int ch = pis.read();
-        if (ch != -1) {
-            pis.unread(ch);
+        byte[] body = readXmlRequestBody(request, is);
+        if (body.length == 0 && cannedAcl == null) {
+            // Neither way of stating an ACL was used.  Taken for private,
+            // a request that had lost its header or its body made a public
+            // object private and answered 200; S3 answers this.
+            throw new S3ProxyException(S3ErrorCode.MISSING_SECURITY_HEADER);
+        }
+        if (body.length != 0) {
+            // A request states its ACL one way or the other, and S3
+            // refuses both.  The signature covers x-amz-acl, but neither a
+            // presigned URL nor V2 covers the body, so a document that won
+            // let the bearer of a URL signed for private publish the object
+            // or open the bucket to writes.
+            if (cannedAcl != null) {
+                throw new S3ProxyException(S3ErrorCode.UNEXPECTED_CONTENT);
+            }
             AccessControlPolicy policy = readXmlBody(
-                    pis, AccessControlPolicy.class);
+                    body, AccessControlPolicy.class);
             String accessString = mapXmlAclsToCannedPolicy(policy);
             if (accessString.equals("private")) {
                 access = ObjectCannedACL.PRIVATE;
@@ -1877,7 +2989,14 @@ public class S3ProxyHandler {
      */
     private static String mapXmlAclsToCannedPolicy(
             AccessControlPolicy policy) {
-        String ownerId = policy.owner().id();
+        // S3 answers MalformedACLError for a policy without an owner ID,
+        // and for a grant without a grantee, its type, the ID or URI that
+        // type names, or a permission.
+        var owner = policy.owner();
+        if (owner == null || owner.id() == null) {
+            throw new S3ProxyException(S3ErrorCode.MALFORMED_A_C_L_ERROR);
+        }
+        String ownerId = owner.id();
 
         boolean ownerFullControl = false;
         boolean allUsersRead = false;
@@ -1889,19 +3008,31 @@ public class S3ProxyHandler {
         if (policy.aclList() != null && policy.aclList().grants() != null) {
             for (AccessControlPolicy.AccessControlList.Grant grant :
                     policy.aclList().grants()) {
-                if (grant.grantee().type().equals("CanonicalUser") &&
-                        grant.grantee().id().equals(ownerId) &&
-                        grant.permission().equals("FULL_CONTROL")) {
+                var grantee = grant.grantee();
+                String permission = grant.permission();
+                if (grantee == null || permission == null) {
+                    throw new S3ProxyException(
+                            S3ErrorCode.MALFORMED_A_C_L_ERROR);
+                }
+                String type = grantee.type();
+                if (type == null ||
+                        (type.equals("CanonicalUser") &&
+                                grantee.id() == null) ||
+                        (type.equals("Group") && grantee.uri() == null)) {
+                    throw new S3ProxyException(
+                            S3ErrorCode.MALFORMED_A_C_L_ERROR);
+                }
+                if (type.equals("CanonicalUser") &&
+                        ownerId.equals(grantee.id()) &&
+                        permission.equals("FULL_CONTROL")) {
                     ownerFullControl = true;
-                } else if (grant.grantee().type().equals("Group") &&
-                        grant.grantee().uri().equals(
-                                Constants.ALL_USERS_URI) &&
-                        grant.permission().equals("READ")) {
+                } else if (type.equals("Group") &&
+                        Constants.ALL_USERS_URI.equals(grantee.uri()) &&
+                        permission.equals("READ")) {
                     allUsersRead = true;
-                } else if (grant.grantee().type().equals("Group") &&
-                        grant.grantee().uri().equals(
-                                Constants.ALL_USERS_URI) &&
-                        grant.permission().equals("WRITE")) {
+                } else if (type.equals("Group") &&
+                        Constants.ALL_USERS_URI.equals(grantee.uri()) &&
+                        permission.equals("WRITE")) {
                     allUsersWrite = true;
                 } else {
                     throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
@@ -1939,15 +3070,17 @@ public class S3ProxyHandler {
      * bucket, the way {@link #authorizeCopySource} asks it for a source named
      * in a header.
      *
-     * <p>The backend has already paged the listing by the time it arrives
-     * here, so filtering shortens a page rather than refilling it, and the
-     * continuation token still counts in unfiltered buckets.  A client that
-     * follows the token to the end still sees every bucket it may address;
-     * only the size of each page it sees along the way varies.
+     * <p>This has to happen before the listing is paged, not after.  A
+     * continuation token may name a bucket -- the emulated paging's is the
+     * last one of its page -- so the token of a page the backend cut from
+     * all of its buckets can spell out one that was then filtered from it,
+     * and at one bucket to a page spells out nearly all of them.
+     * handleContainerList therefore pages over the filtered listing.
      *
      * <p>Deployments with a single blob store are unaffected: their locators
-     * ignore the bucket entirely and answer for the identity alone, so every
-     * bucket survives.
+     * ignore the bucket entirely and answer for the identity alone, which
+     * {@link BlobStoreLocator#scopesBuckets} says, so nothing is filtered
+     * and the backend pages the listing itself.
      */
     private List<Bucket> authorizedBuckets(List<Bucket> buckets,
             @Nullable String requestIdentity) {
@@ -1979,7 +3112,24 @@ public class S3ProxyHandler {
         }
         String prefix = request.getParameter("prefix");
 
-        var result = blobStore.list(ListBucketsRequest.builder()
+        BlobStore listingStore = blobStore;
+        if (blobStoreLocator.scopesBuckets()) {
+            // A wrapper inherits the emulated paging, which cuts its pages
+            // from the wrapper's own list(): every page is full while
+            // buckets this identity may address remain, and a token names
+            // one of those and is issued only while another follows.
+            listingStore = new ForwardingBlobStore(blobStore) {
+                @Override
+                public ListBucketsResponse list() {
+                    var all = super.list();
+                    return all.toBuilder()
+                            .buckets(authorizedBuckets(all.buckets(),
+                                    requestIdentity))
+                            .build();
+                }
+            };
+        }
+        var result = listingStore.list(ListBucketsRequest.builder()
                 .maxBuckets(maxBuckets)
                 // S3 treats an empty continuation-token as absent rather
                 // than refusing it; a native store would reject the empty
@@ -1988,8 +3138,7 @@ public class S3ProxyHandler {
                         request.getParameter("continuation-token")))
                 .prefix(prefix)
                 .build());
-        List<Bucket> page = authorizedBuckets(result.buckets(),
-                requestIdentity);
+        List<Bucket> page = result.buckets();
         String nextContinuationToken = result.continuationToken();
 
         response.setCharacterEncoding(UTF_8);
@@ -2073,6 +3222,143 @@ public class S3ProxyHandler {
         }
     }
 
+    /** GetBucketTagging, whose 404 the store must answer before any XML. */
+    private void handleGetBucketTagging(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName) throws IOException {
+        var tagging = blobStore.getBucketTagging(
+                GetBucketTaggingRequest.builder()
+                        .bucket(containerName)
+                        .build());
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        writeTagging(response, tagging.tagSet());
+    }
+
+    /**
+     * GetObjectTagging.  A store that keeps no tags answers the empty set,
+     * as S3 does for an object never tagged; see issue #1279.
+     */
+    private void handleGetObjectTagging(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        // Ignoring a versionId would answer with the wrong version's tags,
+        // so a store that cannot resolve one refuses the request instead.
+        checkVersionId(request, blobStore);
+        var taggingRequest = GetObjectTaggingRequest.builder()
+                .bucket(containerName)
+                .key(blobName);
+        if (blobStore.supportsVersioning()) {
+            taggingRequest.versionId(request.getParameter("versionId"));
+        }
+        var tagging = blobStore.getObjectTagging(taggingRequest.build());
+        if (tagging.versionId() != null) {
+            response.addHeader(AwsHttpHeaders.VERSION_ID,
+                    tagging.versionId());
+        }
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        writeTagging(response, tagging.tagSet());
+    }
+
+    private void writeTagging(HttpServletResponse response, List<Tag> tagSet)
+            throws IOException {
+        try (Writer writer = response.getWriter()) {
+            response.setContentType(XML_CONTENT_TYPE);
+            XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
+                    writer);
+            xml.writeStartDocument();
+            xml.writeStartElement("Tagging");
+            xml.writeDefaultNamespace(AWS_XMLNS);
+            xml.writeStartElement("TagSet");
+            for (Tag tag : tagSet) {
+                xml.writeStartElement("Tag");
+                writeSimpleElement(xml, "Key", tag.key());
+                writeSimpleElement(xml, "Value", tag.value());
+                xml.writeEndElement();
+            }
+            xml.writeEndElement();
+            xml.writeEndElement();
+            xml.flush();
+        } catch (XMLStreamException xse) {
+            throw new IOException(xse);
+        }
+    }
+
+    /**
+     * A PutObjectTagging or PutBucketTagging body.  The store's service
+     * judges the tags themselves, keys and values alike, as only a store
+     * that keeps tags is handed one.
+     */
+    private Tagging readTagging(HttpServletRequest request, InputStream is)
+            throws IOException {
+        var parsed = readXmlBody(readXmlRequestBody(request, is),
+                TaggingRequest.class);
+        var tagSet = parsed.tagSet();
+        if (tagSet == null) {
+            throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+        }
+        var tags = new ArrayList<Tag>();
+        if (tagSet.tags() != null) {
+            for (var tag : tagSet.tags()) {
+                if (tag.key() == null) {
+                    throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+                }
+                tags.add(Tag.builder()
+                        .key(tag.key())
+                        .value(Strings.nullToEmpty(tag.value()))
+                        .build());
+            }
+        }
+        return Tagging.builder().tagSet(tags).build();
+    }
+
+    private void handlePutBucketTagging(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName) throws IOException {
+        var unused = blobStore.putBucketTagging(PutBucketTaggingRequest
+                .builder()
+                .bucket(containerName)
+                .tagging(readTagging(request, is))
+                .build());
+        addCorsResponseHeader(request, response);
+        response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+    }
+
+    private void handlePutObjectTagging(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        var taggingRequest = PutObjectTaggingRequest.builder()
+                .bucket(containerName)
+                .key(blobName)
+                .tagging(readTagging(request, is));
+        if (blobStore.supportsVersioning()) {
+            taggingRequest.versionId(request.getParameter("versionId"));
+        }
+        var result = blobStore.putObjectTagging(taggingRequest.build());
+        if (result.versionId() != null) {
+            response.addHeader(AwsHttpHeaders.VERSION_ID, result.versionId());
+        }
+        addCorsResponseHeader(request, response);
+    }
+
+    private void handleDeleteObjectTagging(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, String blobName) {
+        var taggingRequest = DeleteObjectTaggingRequest.builder()
+                .bucket(containerName)
+                .key(blobName);
+        if (blobStore.supportsVersioning()) {
+            taggingRequest.versionId(request.getParameter("versionId"));
+        }
+        var result = blobStore.deleteObjectTagging(taggingRequest.build());
+        if (result.versionId() != null) {
+            response.addHeader(AwsHttpHeaders.VERSION_ID, result.versionId());
+        }
+        addCorsResponseHeader(request, response);
+        response.setStatus(HttpServletResponse.SC_NO_CONTENT);
+    }
+
     private static void handleBucketPolicy(BlobStore blobStore,
             String containerName) {
         if (!blobStore.containerExists(containerName)) {
@@ -2135,13 +3421,7 @@ public class S3ProxyHandler {
                     "Versioning is not supported.");
         }
 
-        // Bound the buffered body: the configuration is a few elements, but
-        // the request is otherwise attacker-controlled.
-        byte[] body = ByteStreams.limit(is, v4MaxNonChunkedRequestSize + 1)
-                .readAllBytes();
-        if (body.length == v4MaxNonChunkedRequestSize + 1) {
-            throw new S3ProxyException(S3ErrorCode.MAX_MESSAGE_LENGTH_EXCEEDED);
-        }
+        byte[] body = readXmlRequestBody(request, is);
         VersioningConfigurationRequest vcr = readXmlBody(body,
                 VersioningConfigurationRequest.class);
         // Disabled is what S3 answers for a bucket that has never asked for
@@ -2244,13 +3524,7 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
                     "Bucket default encryption is not supported.");
         }
-        // Bound the buffered body: the configuration is a few elements, but
-        // the request is otherwise attacker-controlled.
-        byte[] body = ByteStreams.limit(is, v4MaxNonChunkedRequestSize + 1)
-                .readAllBytes();
-        if (body.length == v4MaxNonChunkedRequestSize + 1) {
-            throw new S3ProxyException(S3ErrorCode.MAX_MESSAGE_LENGTH_EXCEEDED);
-        }
+        byte[] body = readXmlRequestBody(request, is);
         var configuration = readXmlBody(body,
                 ServerSideEncryptionConfigurationRequest.class);
         // S3's schema requires the rule, nothing in S3 produces more than
@@ -2344,17 +3618,28 @@ public class S3ProxyHandler {
                     /*size=*/ null, /*storageClass=*/ null);
         }
 
-        /** S3 listing order: keys ascending, then newest first. */
-        static int compareOrder(VersionEntry left, VersionEntry right) {
-            int compare = left.name().compareTo(right.name());
+        /**
+         * Listing order: keys ascending in the order the store lists
+         * them, which is S3's or its own, then newest first.  Times are
+         * compared whole, not to the millisecond, since a store may know
+         * them more finely than it reports them; and of two stamped alike,
+         * the latest goes first, as nothing written after it can be.
+         */
+        static int compareOrder(Comparator<String> keyOrder,
+                VersionEntry left, VersionEntry right) {
+            int compare = keyOrder.compare(left.name(), right.name());
             if (compare != 0) {
                 return compare;
             }
             var leftModified = left.lastModified();
             var rightModified = right.lastModified();
-            return Long.compare(
-                    rightModified == null ? 0 : rightModified.toEpochMilli(),
-                    leftModified == null ? 0 : leftModified.toEpochMilli());
+            compare = (rightModified == null ? Instant.EPOCH : rightModified)
+                    .compareTo(leftModified == null ? Instant.EPOCH :
+                            leftModified);
+            if (compare != 0) {
+                return compare;
+            }
+            return Boolean.compare(right.latest(), left.latest());
         }
     }
 
@@ -2405,27 +3690,26 @@ public class S3ProxyHandler {
 
         ListObjectVersionsResponse page = blobStore.listVersions(
                 versionsRequest.build());
+        checkMarkerEncodable(encodingType, page.nextKeyMarker());
 
-        // The multipart stub is hidden from ListObjects, so it has to be
-        // hidden here too: a client that empties a bucket by listing it and
-        // deleting what it finds would otherwise be handed a key it is not
-        // allowed to name.
-        boolean filterStub = Quirks.MULTIPART_REQUIRES_STUB.contains(
-                getBlobStoreType(blobStore));
+        // A multipart stub an earlier S3Proxy left behind is hidden from
+        // ListObjects, so it has to be hidden here too: a client that
+        // empties a bucket by listing it and deleting what it finds would
+        // otherwise be handed a key it is not allowed to name.
 
         // The service interleaves Version and DeleteMarker elements in one
         // ordered document, but the SDK models them as two lists, each still
-        // in that order.  Merge them back by S3's order -- keys ascending,
+        // in that order.  Merge them back by that order -- keys ascending,
         // then newest first -- which recovers the original sequence except
-        // for a version and a marker of the same key stamped in the same
-        // millisecond.
+        // for a non-latest version and marker of the same key stamped at the
+        // same instant.
         var versionEntries = page.versions().stream()
-                .filter(version -> !filterStub || !version.key().startsWith(
+                .filter(version -> !version.key().startsWith(
                         MULTIPART_STUB_PREFIX))
                 .map(VersionEntry::of)
                 .toList();
         var markerEntries = page.deleteMarkers().stream()
-                .filter(marker -> !filterStub || !marker.key().startsWith(
+                .filter(marker -> !marker.key().startsWith(
                         MULTIPART_STUB_PREFIX))
                 .map(VersionEntry::of)
                 .toList();
@@ -2440,8 +3724,8 @@ public class S3ProxyHandler {
             } else if (mi == markerEntries.size()) {
                 takeVersion = true;
             } else {
-                takeVersion = VersionEntry.compareOrder(versionEntries.get(vi),
-                        markerEntries.get(mi)) <= 0;
+                takeVersion = VersionEntry.compareOrder(blobStore.keyOrder(),
+                        versionEntries.get(vi), markerEntries.get(mi)) <= 0;
             }
             merged.add(takeVersion ?
                     versionEntries.get(vi++) : markerEntries.get(mi++));
@@ -2558,10 +3842,6 @@ public class S3ProxyHandler {
             HttpServletResponse response, BlobStore blobStore,
             String container) throws IOException {
         String delimiter = request.getParameter("delimiter");
-        if (delimiter != null && !delimiter.isEmpty() &&
-                !delimiter.equals("/")) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
-        }
         String keyMarker = request.getParameter("key-marker");
         String uploadIdMarker = request.getParameter("upload-id-marker");
 
@@ -2584,35 +3864,23 @@ public class S3ProxyHandler {
         String encodingType = request.getParameter("encoding-type");
         String prefix = request.getParameter("prefix");
 
-        var uploads = blobStore.listMultipartUploads(
-                container);
-
-        var filtered = uploads.stream()
-                .filter(u -> prefix == null || u.key().startsWith(prefix))
-                .filter(u -> {
-                    if (keyMarker == null) {
-                        return true;
-                    }
-                    int cmp = u.key().compareTo(keyMarker);
-                    if (cmp > 0) {
-                        return true;
-                    }
-                    if (cmp == 0 && uploadIdMarker != null) {
-                        return u.uploadId().compareTo(uploadIdMarker) > 0;
-                    }
-                    return false;
-                })
-                .sorted(Comparator.comparing(
-                        software.amazon.awssdk.services.s3.model
-                                .MultipartUpload::key)
-                        .thenComparing(software.amazon.awssdk.services.s3
-                                .model.MultipartUpload::uploadId))
-                .collect(Collectors.toList());
-
-        boolean isTruncated = filtered.size() > maxUploads;
-        var page = isTruncated ?
-                filtered.subList(0, maxUploads) :
-                filtered;
+        // The store cuts the page: one that pages its uploads itself does
+        // so natively, and the others from every upload they have.
+        var listing = blobStore.listMultipartUploads(
+                ListMultipartUploadsRequest.builder()
+                        .bucket(container)
+                        .prefix(prefix)
+                        .delimiter(Strings.emptyToNull(delimiter))
+                        .keyMarker(Strings.emptyToNull(keyMarker))
+                        .uploadIdMarker(Strings.emptyToNull(uploadIdMarker))
+                        .maxUploads(maxUploads)
+                        .build());
+        var page = listing.uploads();
+        boolean isTruncated = Boolean.TRUE.equals(listing.isTruncated());
+        String nextKeyMarker = isTruncated ? listing.nextKeyMarker() : null;
+        if (nextKeyMarker != null) {
+            checkMarkerEncodable(encodingType, nextKeyMarker);
+        }
 
         response.setCharacterEncoding(UTF_8);
         addCorsResponseHeader(request, response);
@@ -2637,14 +3905,19 @@ public class S3ProxyHandler {
             } else {
                 writeSimpleElement(xml, "UploadIdMarker", uploadIdMarker);
             }
-            if (isTruncated && !page.isEmpty()) {
-                var last = page.get(page.size() - 1);
+            if (nextKeyMarker != null) {
                 writeSimpleElement(xml, "NextKeyMarker", encodeBlob(
-                        encodingType, last.key()));
-                writeSimpleElement(xml, "NextUploadIdMarker",
-                        last.uploadId());
+                        encodingType, nextKeyMarker));
             } else {
                 xml.writeEmptyElement("NextKeyMarker");
+            }
+            // none after a page that ends in a common prefix
+            String nextUploadIdMarker = isTruncated ?
+                    listing.nextUploadIdMarker() : null;
+            if (!Strings.isNullOrEmpty(nextUploadIdMarker)) {
+                writeSimpleElement(xml, "NextUploadIdMarker",
+                        nextUploadIdMarker);
+            } else {
                 xml.writeEmptyElement("NextUploadIdMarker");
             }
             if (Strings.isNullOrEmpty(delimiter)) {
@@ -2694,7 +3967,12 @@ public class S3ProxyHandler {
                 xml.writeEndElement();
             }
 
-            // TODO: CommonPrefixes
+            for (var commonPrefix : listing.commonPrefixes()) {
+                xml.writeStartElement("CommonPrefixes");
+                writeSimpleElement(xml, "Prefix", encodeBlob(encodingType,
+                        commonPrefix.prefix()));
+                xml.writeEndElement();
+            }
 
             xml.writeEndElement();
 
@@ -2711,9 +3989,6 @@ public class S3ProxyHandler {
                 HeadBucketRequest.builder()
                         .bucket(containerName)
                         .build());
-        if (result == null) {
-            throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET);
-        }
         if (result.bucketRegion() != null) {
             response.addHeader(AwsHttpHeaders.BUCKET_REGION,
                     result.bucketRegion());
@@ -2730,14 +4005,14 @@ public class S3ProxyHandler {
 
         // Some clients send this header on every bucket they create, rclone
         // among them, so refusing it outright leaves them unable to create a
-        // bucket at all.  Only a bucket that asks for object lock has to be
-        // refused: it needs versioning, which S3Proxy does not implement, and
-        // creating an ordinary bucket instead would quietly give the caller
-        // less than it asked for.
-        String objectLock = request.getHeader(
-                AwsHttpHeaders.BUCKET_OBJECT_LOCK_ENABLED);
-        if (Boolean.parseBoolean(objectLock)) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+        // bucket at all.  Only a bucket that asks for object lock on a
+        // store without it has to be refused: creating an ordinary bucket
+        // instead would quietly give the caller less than it asked for.
+        boolean objectLock = Boolean.parseBoolean(request.getHeader(
+                AwsHttpHeaders.BUCKET_OBJECT_LOCK_ENABLED));
+        if (objectLock && !blobStore.supportsObjectLock()) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                    "Object lock is not supported.");
         }
 
         String contentLengthString = request.getHeader(
@@ -2755,17 +4030,13 @@ public class S3ProxyHandler {
         }
 
         String locationString;
-        try (PushbackInputStream pis = new PushbackInputStream(is)) {
-            int ch = pis.read();
-            if (ch == -1) {
-                // handle empty bodies
-                locationString = null;
-            } else {
-                pis.unread(ch);
-                org.gaul.s3proxy.CreateBucketRequest cbr = readXmlBody(
-                        pis, org.gaul.s3proxy.CreateBucketRequest.class);
-                locationString = cbr.locationConstraint();
-            }
+        byte[] body = readXmlRequestBody(request, is);
+        if (body.length == 0) {
+            locationString = null;
+        } else {
+            org.gaul.s3proxy.CreateBucketRequest cbr = readXmlBody(
+                    body, org.gaul.s3proxy.CreateBucketRequest.class);
+            locationString = cbr.locationConstraint();
         }
 
         // The backend determines the region; clients sending a
@@ -2781,10 +4052,36 @@ public class S3ProxyHandler {
         String acl = request.getHeader(AwsHttpHeaders.ACL);
         var createRequest = CreateBucketRequest.builder()
                 .bucket(containerName);
-        if ("public-read".equalsIgnoreCase(acl)) {
-            createRequest.acl(BucketCannedACL.PUBLIC_READ);
-        } else if ("public-read-write".equalsIgnoreCase(acl)) {
-            createRequest.acl(BucketCannedACL.PUBLIC_READ_WRITE);
+        if (objectLock) {
+            createRequest.objectLockEnabledForBucket(true);
+        }
+        // Whether the bucket takes ACLs at all, which S3 decides at
+        // creation unless told otherwise: a bucket created without this
+        // refuses them.  checkBucketAccessControls has already refused the
+        // header on a store that keeps no such setting.
+        String objectOwnership = request.getHeader(
+                AwsHttpHeaders.OBJECT_OWNERSHIP);
+        if (objectOwnership != null) {
+            if (!OBJECT_OWNERSHIPS.contains(objectOwnership)) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "Invalid x-amz-object-ownership header: " +
+                        objectOwnership);
+            }
+            createRequest.objectOwnership(objectOwnership);
+        }
+        // As PutBucketAcl takes the header.  Any other value created a
+        // private bucket: one S3 refuses, or one granting what the store
+        // cannot, created without saying so.
+        if (acl != null && !"private".equalsIgnoreCase(acl)) {
+            if ("public-read".equalsIgnoreCase(acl)) {
+                createRequest.acl(BucketCannedACL.PUBLIC_READ);
+            } else if ("public-read-write".equalsIgnoreCase(acl)) {
+                createRequest.acl(BucketCannedACL.PUBLIC_READ_WRITE);
+            } else if (CANNED_ACLS.contains(acl)) {
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+            } else {
+                throw invalidCannedAcl(acl);
+            }
         }
 
         blobStore.createContainer(createRequest.build());
@@ -2800,7 +4097,8 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET);
         }
 
-        blobStore.deleteBucket(containerName);
+        var unused = blobStore.deleteBucket(
+                SdkRequests.deleteBucketRequest(containerName));
 
         addCorsResponseHeader(request, response);
         response.setStatus(HttpServletResponse.SC_NO_CONTENT);
@@ -2809,7 +4107,6 @@ public class S3ProxyHandler {
     private void handleBlobList(HttpServletRequest request,
             HttpServletResponse response, BlobStore blobStore,
             String containerName) throws IOException {
-        String blobStoreType = getBlobStoreType(blobStore);
         String encodingType = request.getParameter("encoding-type");
         String delimiter = request.getParameter("delimiter");
         String prefix = request.getParameter("prefix");
@@ -2837,8 +4134,18 @@ public class S3ProxyHandler {
             // Refusing it turned an ordinary paging loop -- a client that
             // names start-after once and then adds the token for each page
             // after -- into a 400 on the second request.
-            marker = continuationToken != null ? continuationToken :
-                    startAfter;
+            if (continuationToken != null) {
+                // the mirror of how NextContinuationToken is written below
+                try {
+                    marker = percentDecode(continuationToken);
+                } catch (IllegalArgumentException iae) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                            "The continuation token provided is incorrect",
+                            iae);
+                }
+            } else {
+                marker = startAfter;
+            }
         } else {
             throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
         }
@@ -2900,14 +4207,17 @@ public class S3ProxyHandler {
                     !contents.isEmpty()) {
                 nextToken = contents.get(contents.size() - 1).key();
             }
+            checkMarkerEncodable(encodingType, nextToken);
         }
 
-        boolean filterStub = Quirks.MULTIPART_REQUIRES_STUB.contains(
-                blobStoreType);
+        // An earlier S3Proxy kept the record of an upload beside the
+        // objects, under a name no client may use; one left behind by an
+        // upload nobody finished is not listed.  Only the nio2 stores were
+        // given one, but a name refused everywhere is hidden everywhere,
+        // whatever store, or middleware renaming keys, sits beneath.
         int filteredCount = prefixList.size();
         for (S3Object object : contents) {
-            if (!filterStub ||
-                    !object.key().startsWith(MULTIPART_STUB_PREFIX)) {
+            if (!object.key().startsWith(MULTIPART_STUB_PREFIX)) {
                 filteredCount++;
             }
         }
@@ -2977,9 +4287,14 @@ public class S3ProxyHandler {
                 writeSimpleElement(xml, "IsTruncated", "true");
                 if (isListV2) {
                     // opaque, so never encoding-type encoded: a client sends
-                    // it back exactly as written
+                    // it back exactly as written.  That leaves it without the
+                    // means a key has of crossing XML intact, and a store
+                    // without tokens of its own hands out the last key, so
+                    // escape it always: a token that came back changed would
+                    // resume the listing somewhere else, skipping keys or
+                    // serving the same page again.
                     writeSimpleElement(xml, "NextContinuationToken",
-                            nextMarker);
+                            urlEscaper.escape(nextMarker));
                 } else {
                     writeSimpleElement(xml, "NextMarker",
                             encodeBlob(encodingType, nextMarker));
@@ -2989,8 +4304,7 @@ public class S3ProxyHandler {
             }
 
             for (S3Object object : contents) {
-                if (filterStub && object.key().startsWith(
-                        MULTIPART_STUB_PREFIX)) {
+                if (object.key().startsWith(MULTIPART_STUB_PREFIX)) {
                     continue;
                 }
 
@@ -3054,50 +4368,23 @@ public class S3ProxyHandler {
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         Long ifMatchSize = parseIfMatchSize(request);
         Instant ifMatchTime = parseIfMatchLastModifiedTime(request);
-        boolean hasCondition = ifMatch != null || ifMatchSize != null ||
-                ifMatchTime != null;
-        String blobStoreType = getBlobStoreType(blobStore);
-        if (hasCondition) {
-            checkConditionalDeleteSupport(blobStoreType, ifMatch, ifMatchSize,
-                    ifMatchTime);
-        }
-        if (hasCondition &&
-                Quirks.NATIVE_CONDITIONAL_DELETE.contains(blobStoreType)) {
-            // The backend evaluates the conditions atomically and decides
-            // which it honors: Amazon general purpose buckets take only
-            // If-Match, directory buckets all three.
-            DeleteObjectResponse result = blobStore.removeBlob(
-                    DeleteObjectRequest.builder()
-                            .bucket(containerName)
-                            .key(blobName)
-                            .versionId(request.getParameter("versionId"))
-                            .ifMatch(ifMatch)
-                            .ifMatchSize(ifMatchSize)
-                            .ifMatchLastModifiedTime(ifMatchTime)
-                            .build());
-            addDeleteResultHeaders(response, result);
-        } else if (hasCondition) {
-            // The nio2 stores compare against their own metadata, bounded
-            // by this process like their emulated If-Match put.
-            DeleteObjectResponse result = conditionalDelete(blobStore,
-                    containerName, blobName,
-                    request.getParameter("versionId"), ifMatch, ifMatchSize,
-                    ifMatchTime);
-            if (result != null) {
-                addDeleteResultHeaders(response, result);
-            }
-        } else {
-            // The store honors the versionId or refuses it as versioning
-            // it does not support, the way the batch delete already
-            // refuses a VersionId element.
-            DeleteObjectResponse result = blobStore.removeBlob(
-                    DeleteObjectRequest.builder()
-                            .bucket(containerName)
-                            .key(blobName)
-                            .versionId(request.getParameter("versionId"))
-                            .build());
-            addDeleteResultHeaders(response, result);
-        }
+        // The store judges the conditions as it deletes, and refuses
+        // those it cannot.  It honors the versionId or refuses it as
+        // versioning it does not support, the way the batch delete
+        // already refuses a VersionId element.
+        blobStore.checkDeleteConditions(ifMatch, ifMatchSize, ifMatchTime);
+        DeleteObjectResponse result = blobStore.removeBlob(
+                DeleteObjectRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(request.getParameter("versionId"))
+                        .ifMatch(ifMatch)
+                        .ifMatchSize(ifMatchSize)
+                        .ifMatchLastModifiedTime(ifMatchTime)
+                        .bypassGovernanceRetention(
+                                parseBypassGovernance(request))
+                        .build());
+        addDeleteResultHeaders(response, result);
         addCorsResponseHeader(request, response);
         response.setStatus(HttpServletResponse.SC_NO_CONTENT);
     }
@@ -3114,53 +4401,84 @@ public class S3ProxyHandler {
     }
 
     /**
-     * Validate the request body against Content-MD5 (legacy) or any
-     * x-amz-checksum-* header (modern AWS SDKs).  Throws if no checksum is
-     * present or if validation fails.
+     * Hold a body to its Content-MD5, when the request names one, answering
+     * InvalidDigest for a value that is not an MD5 and BadDigest for one
+     * that does not match.  Whether it named one is the result.
      */
-    private static void validateMultiBlobRemoveChecksum(
-            HttpServletRequest request, byte[] body) {
+    private static boolean validateContentMD5(HttpServletRequest request,
+            byte[] body) {
         String contentMD5 = request.getHeader(HttpHeaders.CONTENT_MD5);
-        if (contentMD5 != null) {
-            byte[] expected;
-            try {
-                expected = Base64.getDecoder().decode(contentMD5);
-            } catch (IllegalArgumentException iae) {
-                throw new S3ProxyException(S3ErrorCode.INVALID_DIGEST, iae);
-            }
-            if (expected.length != MD5.LENGTH) {
-                throw new S3ProxyException(S3ErrorCode.INVALID_DIGEST);
-            }
-            if (!MessageDigest.isEqual(expected, MD5.hash(body))) {
-                throw new S3ProxyException(S3ErrorCode.BAD_DIGEST);
-            }
-            return;
+        if (contentMD5 == null) {
+            return false;
         }
-        // Match modern AWS SDKs that send a flexible checksum header in
-        // place of Content-MD5.  Try each algorithm we recognise; the SDK
-        // sends only one.
-        for (FlexChecksum checksum : FlexChecksum.values()) {
-            if (checksum.validateHeader(request, body)) {
-                return;
-            }
+        byte[] expected;
+        try {
+            expected = Base64.getDecoder().decode(contentMD5);
+        } catch (IllegalArgumentException iae) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_DIGEST, iae);
         }
-        throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
-                "Missing required header for this request: Content-Md5");
+        if (expected.length != MD5.LENGTH) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_DIGEST);
+        }
+        if (!MessageDigest.isEqual(expected, MD5.hash(body))) {
+            throw new S3ProxyException(S3ErrorCode.BAD_DIGEST);
+        }
+        return true;
     }
 
-    private void handleMultiBlobRemove(HttpServletRequest request,
-            HttpServletResponse response, InputStream is,
-            BlobStore blobStore, String containerName)
-            throws IOException {
-        // Bound the buffered body: a MultiObjectDelete is limited to 1000
-        // keys, but the request is otherwise attacker-controlled, so read at
-        // most one byte past the limit and reject rather than exhaust the heap.
+    /**
+     * Hold a body to every digest of it the request names, Content-MD5 and
+     * each x-amz-checksum-* alike, and say whether it named any.  Every one
+     * is checked: Content-MD5 need not be signed, so stopping at the first
+     * that matched let a bearer add one for a body of their own and keep a
+     * signed checksum from being looked at.
+     */
+    private static boolean validateBodyDigests(HttpServletRequest request,
+            byte[] body) {
+        boolean named = validateContentMD5(request, body);
+        for (FlexChecksum checksum : FlexChecksum.values()) {
+            named |= checksum.validateHeader(request, body);
+        }
+        return named;
+    }
+
+    /**
+     * Read a body the proxy parses rather than stores, bounded since the
+     * request is otherwise attacker-controlled, and hold it to the digests
+     * the request names.  Stored bodies are checked as they stream; these
+     * were not checked at all, so a presigned URL or a V2 signature, which
+     * cover a digest header but not the body, accepted any body next to a
+     * digest signed for another -- an ACL that published what the signer
+     * meant to keep private.
+     */
+    private byte[] readXmlRequestBody(HttpServletRequest request,
+            InputStream is) throws IOException {
+        byte[] body = readBoundedBody(is);
+        validateBodyDigests(request, body);
+        return body;
+    }
+
+    private byte[] readBoundedBody(InputStream is) throws IOException {
         byte[] body = ByteStreams.limit(is, v4MaxNonChunkedRequestSize + 1)
                 .readAllBytes();
         if (body.length == v4MaxNonChunkedRequestSize + 1) {
             throw new S3ProxyException(S3ErrorCode.MAX_MESSAGE_LENGTH_EXCEEDED);
         }
-        validateMultiBlobRemoveChecksum(request, body);
+        return body;
+    }
+
+    private void handleMultiBlobRemove(HttpServletRequest request,
+            HttpServletResponse response, InputStream is,
+            BlobStore blobStore, @Nullable String requestIdentity,
+            String containerName)
+            throws IOException {
+        // S3 requires a digest of the key list, Content-MD5 or one of the
+        // flexible checksums modern AWS SDKs send in its place.
+        byte[] body = readBoundedBody(is);
+        if (!validateBodyDigests(request, body)) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                    "Missing required header for this request: Content-Md5");
+        }
         DeleteMultipleObjectsRequest dmor = readXmlBody(
                 body, DeleteMultipleObjectsRequest.class);
         if (dmor.objects() == null) {
@@ -3171,9 +4489,30 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT);
         }
 
-        boolean supportsVersioning = blobStore.supportsVersioning();
-        String blobStoreType = getBlobStoreType(blobStore);
+        // The keys are in the body rather than the URI, so a session's policy
+        // is checked here, for each of them, before any is deleted.  One key
+        // the policy refuses refuses the request: reporting it in the result
+        // alongside the others, as S3 does, would need both delete paths
+        // below to skip it.
+        Session session = session(request);
+        if (session != null) {
+            for (DeleteMultipleObjectsRequest.S3Object s3Object :
+                    dmor.objects()) {
+                String key = Strings.nullToEmpty(s3Object.key());
+                session.authorizeObject(s3Object.versionId() != null ?
+                        "s3:DeleteObjectVersion" : "s3:DeleteObject",
+                        containerName, key);
+                if (Boolean.TRUE.equals(parseBypassGovernance(request))) {
+                    session.authorizeObject("s3:BypassGovernanceRetention",
+                            containerName, key);
+                }
+            }
+        }
+
         boolean anyCondition = false;
+        // The store the locator names for each key, in the body's order.
+        var keyStores = new ArrayList<BlobStore>(dmor.objects().size());
+        boolean anyOtherStore = false;
         var objects = new ImmutableList.Builder<ObjectIdentifier>();
         for (DeleteMultipleObjectsRequest.S3Object s3Object :
                 dmor.objects()) {
@@ -3183,8 +4522,23 @@ public class S3ProxyHandler {
             // These keys arrive in the body, not the URI, so they have not
             // passed the check in doHandle.
             checkReservedBlobName(s3Object.key());
+            // Nor has the BlobStoreLocator been asked about them: doHandle
+            // located the bucket and whichever key the URI named, if any.  A
+            // locator which decides by key would otherwise refuse a key to
+            // DELETE and hand it over here, so ask about each one, the way
+            // authorizeCopySource asks about a source named in a header.
+            // Its answer also names the store which holds the key, as it
+            // does for the key of a DELETE.
+            AccessGrant keyGrant = blobStoreLocator.locateBlobStore(
+                    requestIdentity, containerName, s3Object.key());
+            if (keyGrant == null) {
+                throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+            }
+            BlobStore keyStore = keyGrant.blobStore();
+            keyStores.add(keyStore);
+            anyOtherStore |= !keyStore.equals(blobStore);
             if (s3Object.hasCondition()) {
-                checkConditionalDeleteSupport(blobStoreType, s3Object.eTag(),
+                keyStore.checkDeleteConditions(s3Object.eTag(),
                         s3Object.parsedSize(),
                         s3Object.parsedLastModifiedTime());
                 // Parse eagerly so a malformed value fails the request
@@ -3196,8 +4550,17 @@ public class S3ProxyHandler {
             // On a versioning store even the literal "null" names a version
             // -- the one written while the bucket was unversioned -- so any
             // VersionId element rides along to the store.
-            if (!(s3Object.versionId() != null && supportsVersioning) &&
+            if (!(s3Object.versionId() != null &&
+                    keyStore.supportsVersioning()) &&
                     s3Object.hasVersion()) {
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                        "Versioning is not supported.");
+            }
+            // Nor is "null" the current object where a middleware hides the
+            // versions its backend keeps; see checkVersionId.
+            if (s3Object.versionId() != null &&
+                    !keyStore.supportsVersioning() &&
+                    keyStore.keepsVersions()) {
                 throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
                         "Versioning is not supported.");
             }
@@ -3209,52 +4572,41 @@ public class S3ProxyHandler {
 
         // A request naming conditions deletes key by key.  A batch delete
         // carries no precondition that every store answers alike -- LocalStack
-        // ignores one and deletes the object anyway -- so both the emulation
-        // and the aws-s3 passthrough stay here, one key at a time.  Every
+        // ignores one and deletes the object anyway -- so each key goes to
+        // its store's own delete, which judges the key's conditions.  Every
         // other request goes to the store's batch delete, which answers for
         // each key and lets a store with a bulk delete of its own spend one
-        // round trip rather than a thousand.
+        // round trip rather than a thousand.  That is the store the request
+        // was located in, so a key the locator places in another one also
+        // sends the request key by key, each to its own store.
         DeleteObjectsResponse deleteResponse;
-        if (anyCondition) {
+        if (anyCondition || anyOtherStore) {
             var deleted = new ImmutableList.Builder<DeletedObject>();
             var errors = new ImmutableList.Builder<S3Error>();
+            var keyStoreIterator = keyStores.iterator();
             for (DeleteMultipleObjectsRequest.S3Object s3Object :
                     dmor.objects()) {
-                String key = s3Object.key();
+                // the loop above refused a missing key
+                String key = requireNonNull(s3Object.key());
                 String versionId = s3Object.versionId();
+                BlobStore keyStore = keyStoreIterator.next();
                 try {
-                    DeleteObjectResponse result = null;
-                    if (s3Object.hasCondition() &&
-                            !Quirks.NATIVE_CONDITIONAL_DELETE.contains(
-                                    blobStoreType)) {
-                        result = conditionalDelete(blobStore, containerName,
-                                key, versionId, s3Object.eTag(),
-                                s3Object.parsedSize(),
-                                s3Object.parsedLastModifiedTime());
-                    } else if (s3Object.hasCondition()) {
-                        result = blobStore.removeBlob(
-                                DeleteObjectRequest.builder()
-                                        .bucket(containerName)
-                                        .key(key)
-                                        .versionId(versionId)
-                                        .ifMatch(s3Object.eTag())
-                                        .ifMatchSize(s3Object.parsedSize())
-                                        .ifMatchLastModifiedTime(s3Object
-                                                .parsedLastModifiedTime())
-                                        .build());
-                    } else {
-                        result = blobStore.removeBlob(
-                                DeleteObjectRequest.builder()
-                                        .bucket(containerName)
-                                        .key(key)
-                                        .versionId(versionId)
-                                        .build());
-                    }
+                    DeleteObjectResponse result = keyStore.removeBlob(
+                            DeleteObjectRequest.builder()
+                                    .bucket(containerName)
+                                    .key(key)
+                                    .versionId(versionId)
+                                    .ifMatch(s3Object.eTag())
+                                    .ifMatchSize(s3Object.parsedSize())
+                                    .ifMatchLastModifiedTime(
+                                            s3Object.parsedLastModifiedTime())
+                                    .bypassGovernanceRetention(
+                                            parseBypassGovernance(request))
+                                    .build());
                     var builder = DeletedObject.builder()
                             .key(key)
                             .versionId(versionId);
-                    if (result != null &&
-                            Boolean.TRUE.equals(result.deleteMarker())) {
+                    if (Boolean.TRUE.equals(result.deleteMarker())) {
                         builder.deleteMarker(true)
                                 .deleteMarkerVersionId(result.versionId());
                     }
@@ -3277,9 +4629,23 @@ public class S3ProxyHandler {
                     errors.add(S3Error.builder()
                             .key(key)
                             .versionId(versionId)
-                            .code(S3Exceptions.errorCode(e))
+                            .code(S3Exceptions.errorCodeOrStatus(e))
                             .message(details == null ? null :
                                     details.errorMessage())
+                            .build());
+                } catch (UnsupportedOperationException e) {
+                    // the request's, as NotImplemented is
+                    throw e;
+                } catch (RuntimeException e) {
+                    // A failure that is not S3's, an I/O error on one file
+                    // say, is still only this key's: its InternalError.
+                    logger.warn("DeleteObjects failed to delete {} from {}",
+                            key, containerName, e);
+                    errors.add(S3Error.builder()
+                            .key(key)
+                            .versionId(versionId)
+                            .code(S3ErrorCode.INTERNAL_ERROR.getErrorCode())
+                            .message(S3ErrorCode.INTERNAL_ERROR.getMessage())
                             .build());
                 }
             }
@@ -3291,6 +4657,8 @@ public class S3ProxyHandler {
             deleteResponse = blobStore.removeBlobs(
                     DeleteObjectsRequest.builder()
                             .bucket(containerName)
+                            .bypassGovernanceRetention(
+                                    parseBypassGovernance(request))
                             .delete(Delete.builder()
                                     .objects(objects.build())
                                     .build())
@@ -3360,21 +4728,34 @@ public class S3ProxyHandler {
 
     /** The message for that code, naming S3's own where it has one. */
     private static String errorMessageOf(S3Error error) {
-        String code = error.code();
+        return errorMessageOf(error.code(), error.message());
+    }
+
+    /**
+     * The message for a code, naming S3's own where it has one, and for a
+     * store that named only a status, the one for the code S3 gives it.
+     */
+    private static String errorMessageOf(@Nullable String code,
+            @Nullable String message) {
         if ("NoSuchVersion".equals(code)) {
             return "The specified version does not exist.";
         } else if ("PreconditionFailed".equals(code)) {
             return S3ErrorCode.PRECONDITION_FAILED.getMessage();
         }
-        return error.message() == null ?
-                S3ErrorCode.INTERNAL_ERROR.getMessage() : error.message();
+        if (message != null) {
+            return message;
+        }
+        S3ErrorCode named = S3ErrorCode.fromErrorCode(code);
+        return named != null ? named.getMessage() :
+                S3ErrorCode.INTERNAL_ERROR.getMessage();
     }
 
     private void handleBlobMetadata(HttpServletRequest request,
             HttpServletResponse response,
             BlobStore blobStore, String containerName,
-            String blobName) throws IOException {
+            String blobName, boolean onlyIfPublicRead) throws IOException {
         checkNoWriteEncryptionHeaders(request);
+        checkResponseHeaderOverrides(request);
         var headRequest = HeadObjectRequest.builder()
                 .bucket(containerName)
                 .key(blobName)
@@ -3390,6 +4771,9 @@ public class S3ProxyHandler {
         if (checksumModeEnabled(request)) {
             headRequest.checksumMode(ChecksumMode.ENABLED);
         }
+        if (onlyIfPublicRead) {
+            headRequest.overrideConfiguration(SdkRequests.ONLY_IF_PUBLIC_READ);
+        }
         HeadObjectResponse metadata = blobStore.blobMetadata(
                 headRequest.build());
         // Judged here rather than in the store, whose blobMetadata also
@@ -3401,28 +4785,33 @@ public class S3ProxyHandler {
             return;
         }
 
-        response.setStatus(HttpServletResponse.SC_OK);
-        addMetadataToResponse(request, response, metadata,
-                /*partialContent=*/ false);
-        addCorsResponseHeader(request, response);
-    }
+        // S3 answers a HEAD of a range as it does a GET of it, less the bytes.
+        SdkRequests.ByteRange served = null;
+        Long size = metadata.contentLength();
+        String range = requestedRange(request);
+        if (range != null && size != null &&
+                (request.getHeader(HttpHeaders.IF_RANGE) == null ||
+                ifRangeHolds(request, metadata.eTag(),
+                        metadata.lastModified()))) {
+            served = requireNonNull(SdkRequests.parseRange(range))
+                    .within(size);
+        }
+        if (served != null) {
+            metadata = metadata.toBuilder()
+                    .contentLength(requireNonNull(served.last()) -
+                            requireNonNull(served.first()) + 1)
+                    .build();
+            response.addHeader(HttpHeaders.CONTENT_RANGE,
+                    served.contentRange(requireNonNull(size)));
+            response.addHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+        }
 
-    /**
-     * The multipart carrier's view of a stub blob's HEAD: the create-time
-     * request reconstructed from what the stub persisted, so a store that
-     * assembles the final object itself can write its metadata.
-     */
-    private static CreateMultipartUploadRequest.Builder toCarrierRequest(
-            String containerName, String blobName, HeadObjectResponse head) {
-        return CreateMultipartUploadRequest.builder()
-                .bucket(containerName)
-                .key(blobName)
-                .metadata(head.metadata())
-                .cacheControl(head.cacheControl())
-                .contentDisposition(head.contentDisposition())
-                .contentEncoding(head.contentEncoding())
-                .contentLanguage(head.contentLanguage())
-                .contentType(head.contentType());
+        response.setStatus(served != null ?
+                HttpServletResponse.SC_PARTIAL_CONTENT :
+                HttpServletResponse.SC_OK);
+        addMetadataToResponse(request, response, metadata,
+                /*partialContent=*/ served != null);
+        addCorsResponseHeader(request, response);
     }
 
     /** The carrier for an upload known only by its id and target. */
@@ -3445,7 +4834,7 @@ public class S3ProxyHandler {
             return 1;
         }
         try {
-            return Integer.parseInt(matcher.group(1));
+            return Integer.parseInt(requireNonNull(matcher.group(1)));
         } catch (NumberFormatException nfe) {
             return 1;
         }
@@ -3457,10 +4846,16 @@ public class S3ProxyHandler {
      * parameter silently operates on the current object instead -- for a
      * DELETE that destroys data the caller never named.  "null" is the
      * version every object in an unversioned bucket carries, so it denotes
-     * the current object and is allowed.  A store with versioning receives
-     * the parameter in the operations that consume it; the ones that do not
-     * -- object ACLs, GetObjectAttributes -- refuse it individually via
-     * {@link #checkVersionId(HttpServletRequest)}.
+     * the current object and is allowed, unless the store {@link
+     * BlobStore#keepsVersions} all the same: a middleware that turns
+     * versioning off over a backend which has it.  There "null" may be the
+     * version written before the bucket was versioned: a read would serve
+     * a newer version than the request named, and a DELETE, which hands
+     * the parameter on, would remove a version the middleware hides.  A
+     * store with versioning receives the parameter in the operations that
+     * consume it; the ones that do not -- object ACLs, GetObjectAttributes
+     * -- refuse it individually via
+     * {@link #checkVersionId(HttpServletRequest, boolean)}.
      *
      * <p>Note this cannot live in UNSUPPORTED_PARAMETERS, which rejects a
      * parameter outright, and which anonymous requests never reach.  Both
@@ -3470,17 +4865,615 @@ public class S3ProxyHandler {
     private static void checkVersionId(HttpServletRequest request,
             BlobStore blobStore) {
         if (!blobStore.supportsVersioning()) {
-            checkVersionId(request);
+            checkVersionId(request, /*acceptNull=*/
+                    !blobStore.keepsVersions());
         }
     }
 
-    /** Vet a versionId for an operation that cannot resolve one. */
-    private static void checkVersionId(HttpServletRequest request) {
+    /**
+     * Vet a versionId for an operation that cannot resolve one.  The caller
+     * accepts "null" where it is sure to name the current object, which is
+     * what such an operation acts on.
+     */
+    private static void checkVersionId(HttpServletRequest request,
+            boolean acceptNull) {
         String versionId = request.getParameter("versionId");
-        if (versionId != null && !versionId.equals("null")) {
+        if (versionId != null &&
+                !(acceptNull && versionId.equals("null"))) {
             throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
                     "Versioning is not supported.");
         }
+    }
+
+    /**
+     * Vet the two bucket settings S3 gates ACLs behind -- the
+     * ?ownershipControls and ?publicAccessBlock subresources, and the
+     * x-amz-object-ownership a CreateBucket carries -- before the request
+     * is dispatched.  Only a store that keeps them may see them: ignoring
+     * the subresource would answer the plain operation underneath, so a
+     * DELETE of ?publicAccessBlock would delete the bucket.  An unsigned
+     * request is refused, since no ACL grants the permissions these answer
+     * to, and both belong to a bucket and never to an object.
+     */
+    private static void checkBucketAccessControls(HttpServletRequest request,
+            BlobStore blobStore, String[] path, boolean anonymous) {
+        // A preflight asks whether the browser may send the request, which is
+        // judged when it does.
+        if (request.getMethod().equals("OPTIONS")) {
+            return;
+        }
+        String parameter = null;
+        for (String candidate : BUCKET_ACCESS_CONTROL_PARAMETERS) {
+            if (request.getParameter(candidate) != null) {
+                parameter = candidate;
+                break;
+            }
+        }
+        if (parameter == null &&
+                request.getHeader(AwsHttpHeaders.OBJECT_OWNERSHIP) == null) {
+            return;
+        }
+        if (anonymous) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+        }
+        if (!blobStore.supportsBucketAccessControls()) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                    "Bucket ownership controls and public access block are" +
+                    " not supported.");
+        }
+        if (parameter == null) {
+            return;
+        }
+        String method = request.getMethod();
+        boolean object = path.length > 2 && !path[2].isEmpty();
+        if (object || !(method.equals("GET") || method.equals("PUT") ||
+                method.equals("DELETE"))) {
+            throw new S3ProxyException(S3ErrorCode.METHOD_NOT_ALLOWED);
+        }
+    }
+
+    private void handleGetBucketOwnershipControls(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName) throws IOException {
+        var controls = blobStore.getBucketOwnershipControls(
+                GetBucketOwnershipControlsRequest.builder()
+                        .bucket(containerName)
+                        .build())
+                .ownershipControls();
+
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        try (Writer writer = response.getWriter()) {
+            response.setContentType(XML_CONTENT_TYPE);
+            XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
+                    writer);
+            xml.writeStartDocument();
+            xml.writeStartElement("OwnershipControls");
+            xml.writeDefaultNamespace(AWS_XMLNS);
+            if (controls != null) {
+                for (var rule : controls.rules()) {
+                    xml.writeStartElement("Rule");
+                    if (rule.objectOwnershipAsString() != null) {
+                        writeSimpleElement(xml, "ObjectOwnership",
+                                rule.objectOwnershipAsString());
+                    }
+                    xml.writeEndElement();
+                }
+            }
+            xml.writeEndElement();
+            xml.flush();
+        } catch (XMLStreamException xse) {
+            throw new IOException(xse);
+        }
+    }
+
+    /**
+     * PutBucketOwnershipControls.  S3's schema takes one rule naming one
+     * of three ownerships; anything else is refused rather than forwarded,
+     * since the setting decides whether the bucket takes ACLs.
+     */
+    private void handlePutBucketOwnershipControls(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName) throws IOException {
+        var parsed = readXmlBody(readXmlRequestBody(request, is),
+                OwnershipControlsRequest.class);
+        if (parsed.rules() == null || parsed.rules().size() != 1) {
+            throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+        }
+        String ownership = parsed.rules().iterator().next().objectOwnership();
+        if (ownership == null || !OBJECT_OWNERSHIPS.contains(ownership)) {
+            throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+        }
+        var unused = blobStore.putBucketOwnershipControls(
+                PutBucketOwnershipControlsRequest.builder()
+                        .bucket(containerName)
+                        .ownershipControls(OwnershipControls.builder()
+                                .rules(OwnershipControlsRule.builder()
+                                        .objectOwnership(ownership)
+                                        .build())
+                                .build())
+                        .build());
+        addCorsResponseHeader(request, response);
+    }
+
+    private void handleGetPublicAccessBlock(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName) throws IOException {
+        var block = blobStore.getPublicAccessBlock(
+                GetPublicAccessBlockRequest.builder()
+                        .bucket(containerName)
+                        .build())
+                .publicAccessBlockConfiguration();
+
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        try (Writer writer = response.getWriter()) {
+            response.setContentType(XML_CONTENT_TYPE);
+            XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
+                    writer);
+            xml.writeStartDocument();
+            xml.writeStartElement("PublicAccessBlockConfiguration");
+            xml.writeDefaultNamespace(AWS_XMLNS);
+            if (block != null) {
+                writeSimpleElement(xml, "BlockPublicAcls", String.valueOf(
+                        Boolean.TRUE.equals(block.blockPublicAcls())));
+                writeSimpleElement(xml, "IgnorePublicAcls", String.valueOf(
+                        Boolean.TRUE.equals(block.ignorePublicAcls())));
+                writeSimpleElement(xml, "BlockPublicPolicy", String.valueOf(
+                        Boolean.TRUE.equals(block.blockPublicPolicy())));
+                writeSimpleElement(xml, "RestrictPublicBuckets",
+                        String.valueOf(Boolean.TRUE.equals(
+                                block.restrictPublicBuckets())));
+            }
+            xml.writeEndElement();
+            xml.flush();
+        } catch (XMLStreamException xse) {
+            throw new IOException(xse);
+        }
+    }
+
+    /**
+     * PutPublicAccessBlock.  A setting the body leaves out is off, as on
+     * S3, so the four are forwarded as the body states them.
+     */
+    private void handlePutPublicAccessBlock(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName) throws IOException {
+        var parsed = readXmlBody(readXmlRequestBody(request, is),
+                PublicAccessBlockRequest.class);
+        var unused = blobStore.putPublicAccessBlock(
+                PutPublicAccessBlockRequest.builder()
+                        .bucket(containerName)
+                        .publicAccessBlockConfiguration(
+                                PublicAccessBlockConfiguration.builder()
+                                        .blockPublicAcls(
+                                                parsed.blockPublicAcls())
+                                        .ignorePublicAcls(
+                                                parsed.ignorePublicAcls())
+                                        .blockPublicPolicy(
+                                                parsed.blockPublicPolicy())
+                                        .restrictPublicBuckets(parsed
+                                                .restrictPublicBuckets())
+                                        .build())
+                        .build());
+        addCorsResponseHeader(request, response);
+    }
+
+    /**
+     * Refuse a write naming a query parameter its operation does not take.
+     * Every write dispatches on the subresource in its query and falls
+     * through to the plain operation when it finds none it knows, so a
+     * parameter it does not take was performed as a PutObject, a
+     * DeleteObject or a DeleteBucket: ?annotation replaced and deleted
+     * objects, and so did ?attributes and ?versioning, which belong to other
+     * operations.  S3 keeps adding subresources, so rather than refuse each
+     * by name, a write is what it is only when nothing but the parameters
+     * it takes, its signature and the headers a presigner copies there are in
+     * the query.  A read is left alone, since one answered as the plain
+     * read changes nothing, and clients add parameters of their own to a
+     * GET, which S3 ignores.
+     */
+    private static void checkWriteParameters(HttpServletRequest request,
+            String[] path) {
+        String method = request.getMethod();
+        if (path.length < 2 || path[1].isEmpty() ||
+                !(method.equals("PUT") || method.equals("POST") ||
+                        method.equals("DELETE"))) {
+            return;
+        }
+        boolean object = path.length > 2 && !path[2].isEmpty();
+        Set<String> taken = requireNonNull(WRITE_PARAMETERS.get(
+                method + (object ? " object" : " bucket")));
+        for (String parameter : Collections.list(
+                request.getParameterNames())) {
+            if (!taken.contains(parameter) && !isSigningParameter(parameter) &&
+                    !isIgnoredQueryHeader(parameter)) {
+                logger.error("Unknown parameter {} with {} {}", parameter,
+                        method, request.getRequestURI());
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+            }
+        }
+        // Two of the names a PUT of an object takes belong only to some of
+        // the operations it may be, and the others would drop them: a part
+        // that lost its uploadId replaced the whole object.  S3 refuses
+        // both, on a CopyObject and an UploadPart too.
+        if (method.equals("PUT") && object &&
+                request.getParameter("acl") == null &&
+                request.getParameter("legal-hold") == null &&
+                request.getParameter("retention") == null &&
+                request.getParameter("tagging") == null) {
+            if (request.getParameter("versionId") != null) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "This operation does not accept a version-id.");
+            }
+            if (request.getParameter("partNumber") != null &&
+                    request.getParameter("uploadId") == null) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "This operation does not accept partNumber without" +
+                        " uploadId");
+            }
+        }
+    }
+
+    /**
+     * Vet a write of tags: PUT or DELETE of ?tagging, or a write naming
+     * x-amz-tagging.  Only a store that keeps tags may see one; dropping
+     * it would answer success and leave the object untagged.  An unsigned
+     * request is refused, since writing tags answers to s3:PutObjectTagging,
+     * which no ACL grants.  Reading tags is answered everywhere.
+     */
+    private static void checkTagging(HttpServletRequest request,
+            BlobStore blobStore, boolean anonymous) {
+        String method = request.getMethod();
+        if (method.equals("GET") || method.equals("HEAD") ||
+                method.equals("OPTIONS")) {
+            return;
+        }
+        if (request.getParameter("tagging") == null &&
+                request.getHeader(AwsHttpHeaders.TAGGING) == null) {
+            return;
+        }
+        if (anonymous) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+        }
+        if (!blobStore.supportsTagging()) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                    "Tagging is not supported.");
+        }
+    }
+
+    /**
+     * Vet everything a request may say about object lock before it is
+     * dispatched: the three subresources, the fields a write locks its
+     * object with, and the bypass a delete may carry.
+     *
+     * <p>Only a store that keeps locks may see any of it.  Dropping a
+     * retention a write asked for would report an object protected that
+     * is not, and ignoring the subresource would answer the plain
+     * operation underneath -- a PUT of ?retention would overwrite the
+     * object it meant to protect.  An unsigned request is refused all of
+     * it: no ACL grants the permissions these answer to.  And each
+     * subresource belongs to one kind of resource and two methods, so any
+     * other combination is refused rather than left to fall through to
+     * whatever the method does without it.
+     */
+    private static void checkObjectLock(HttpServletRequest request,
+            BlobStore blobStore, String[] path, boolean anonymous) {
+        // A preflight asks whether the browser may send the request, which is
+        // judged when it does.
+        if (request.getMethod().equals("OPTIONS")) {
+            return;
+        }
+        String parameter = null;
+        for (String candidate : OBJECT_LOCK_PARAMETERS) {
+            if (request.getParameter(candidate) != null) {
+                parameter = candidate;
+                break;
+            }
+        }
+        boolean header = false;
+        for (String candidate : OBJECT_LOCK_HEADERS) {
+            if (request.getHeader(candidate) != null) {
+                header = true;
+                break;
+            }
+        }
+        if (parameter == null && !header) {
+            return;
+        }
+        if (anonymous) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+        }
+        if (!blobStore.supportsObjectLock()) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                    "Object lock is not supported.");
+        }
+        if (parameter == null) {
+            return;
+        }
+        String method = request.getMethod();
+        boolean object = path.length > 2 && !path[2].isEmpty();
+        if (!(method.equals("GET") || method.equals("PUT")) ||
+                object == parameter.equals("object-lock")) {
+            throw new S3ProxyException(S3ErrorCode.METHOD_NOT_ALLOWED);
+        }
+    }
+
+    /**
+     * The x-amz-object-lock-retain-until-date a write carries, or null,
+     * vetted as S3 vets it.  A date that does not parse is refused, since
+     * handing the store nothing would leave the object unprotected where
+     * the caller named a date; so is a mode without a date or a date
+     * without a mode, and a date already past, which would protect
+     * nothing while reading as though it did.
+     */
+    @Nullable
+    private static Instant parseRetainUntilDate(HttpServletRequest request) {
+        String value = request.getHeader(
+                AwsHttpHeaders.OBJECT_LOCK_RETAIN_UNTIL_DATE);
+        String mode = request.getHeader(AwsHttpHeaders.OBJECT_LOCK_MODE);
+        if ((value == null) != (mode == null)) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "x-amz-object-lock-retain-until-date and" +
+                    " x-amz-object-lock-mode must both be supplied");
+        }
+        if (value == null) {
+            return null;
+        }
+        Instant retainUntil = parseRetainUntil(value,
+                S3ErrorCode.INVALID_ARGUMENT);
+        if (!retainUntil.isAfter(Instant.now())) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "The retain until date must be in the future!");
+        }
+        return retainUntil;
+    }
+
+    private static Instant parseRetainUntil(String value,
+            S3ErrorCode onFailure) {
+        try {
+            return DateTimeFormatter.ISO_OFFSET_DATE_TIME.parse(value.strip(),
+                    Instant::from);
+        } catch (DateTimeParseException dtpe) {
+            throw new S3ProxyException(onFailure, dtpe);
+        }
+    }
+
+    /**
+     * The x-amz-bypass-governance-retention header as the SDK's Boolean,
+     * or null when the request does not carry it.
+     */
+    @Nullable
+    private static Boolean parseBypassGovernance(HttpServletRequest request) {
+        String value = request.getHeader(
+                AwsHttpHeaders.BYPASS_GOVERNANCE_RETENTION);
+        return value == null ? null : Boolean.valueOf(value.strip());
+    }
+
+    /** GetObjectLockConfiguration: the store answers, or says there is none. */
+    private void handleGetObjectLockConfiguration(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName) throws IOException {
+        var configuration = blobStore.getObjectLockConfiguration(
+                GetObjectLockConfigurationRequest.builder()
+                        .bucket(containerName)
+                        .build())
+                .objectLockConfiguration();
+
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        try (Writer writer = response.getWriter()) {
+            response.setContentType(XML_CONTENT_TYPE);
+            XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
+                    writer);
+            xml.writeStartDocument();
+            xml.writeStartElement("ObjectLockConfiguration");
+            xml.writeDefaultNamespace(AWS_XMLNS);
+            if (configuration != null) {
+                String enabled = configuration.objectLockEnabledAsString();
+                if (enabled != null) {
+                    writeSimpleElement(xml, "ObjectLockEnabled", enabled);
+                }
+                var rule = configuration.rule();
+                var retention = rule == null ? null : rule.defaultRetention();
+                if (retention != null) {
+                    xml.writeStartElement("Rule");
+                    xml.writeStartElement("DefaultRetention");
+                    if (retention.modeAsString() != null) {
+                        writeSimpleElement(xml, "Mode",
+                                retention.modeAsString());
+                    }
+                    if (retention.days() != null) {
+                        writeSimpleElement(xml, "Days",
+                                retention.days().toString());
+                    }
+                    if (retention.years() != null) {
+                        writeSimpleElement(xml, "Years",
+                                retention.years().toString());
+                    }
+                    xml.writeEndElement();
+                    xml.writeEndElement();
+                }
+            }
+            xml.writeEndElement();
+            xml.flush();
+        } catch (XMLStreamException xse) {
+            throw new IOException(xse);
+        }
+    }
+
+    /**
+     * PutObjectLockConfiguration.  The body is read strictly: a field the
+     * parse left unset would ask for less protection than the caller
+     * wrote, so a configuration that does not say it enables the lock, or
+     * a default retention missing its mode or its period, is refused
+     * rather than forwarded without them.
+     */
+    private void handlePutObjectLockConfiguration(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName) throws IOException {
+        var parsed = readXmlBody(readXmlRequestBody(request, is),
+                ObjectLockConfigurationRequest.class);
+        if (!"Enabled".equals(parsed.objectLockEnabled())) {
+            throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+        }
+        var configuration = ObjectLockConfiguration.builder()
+                .objectLockEnabled(parsed.objectLockEnabled());
+        if (parsed.rule() != null) {
+            var retention = parsed.rule().defaultRetention();
+            if (retention == null || !isRetentionMode(retention.mode()) ||
+                    (retention.days() == null) ==
+                            (retention.years() == null)) {
+                throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+            }
+            Integer period = retention.days() != null ? retention.days() :
+                    retention.years();
+            if (period == null || period <= 0) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "Default retention period must be a positive integer" +
+                    " value.");
+            }
+            configuration.rule(ObjectLockRule.builder()
+                    .defaultRetention(DefaultRetention.builder()
+                            .mode(retention.mode())
+                            .days(retention.days())
+                            .years(retention.years())
+                            .build())
+                    .build());
+        }
+        var unused = blobStore.putObjectLockConfiguration(
+                PutObjectLockConfigurationRequest.builder()
+                        .bucket(containerName)
+                        .objectLockConfiguration(configuration.build())
+                        // What a service asks for to turn the lock on for a
+                        // bucket created without it.
+                        .token(request.getHeader(
+                                AwsHttpHeaders.BUCKET_OBJECT_LOCK_TOKEN))
+                        .build());
+        addCorsResponseHeader(request, response);
+    }
+
+    private static boolean isRetentionMode(@Nullable String mode) {
+        return "GOVERNANCE".equals(mode) || "COMPLIANCE".equals(mode);
+    }
+
+    private void handleGetObjectRetention(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        var retention = blobStore.getObjectRetention(
+                GetObjectRetentionRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(request.getParameter("versionId"))
+                        .build())
+                .retention();
+
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        try (Writer writer = response.getWriter()) {
+            response.setContentType(XML_CONTENT_TYPE);
+            XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
+                    writer);
+            xml.writeStartDocument();
+            xml.writeStartElement("Retention");
+            xml.writeDefaultNamespace(AWS_XMLNS);
+            if (retention != null && retention.modeAsString() != null) {
+                writeSimpleElement(xml, "Mode", retention.modeAsString());
+            }
+            if (retention != null && retention.retainUntilDate() != null) {
+                writeSimpleElement(xml, "RetainUntilDate",
+                        RETAIN_UNTIL_FORMAT.format(
+                                retention.retainUntilDate()));
+            }
+            xml.writeEndElement();
+            xml.flush();
+        } catch (XMLStreamException xse) {
+            throw new IOException(xse);
+        }
+    }
+
+    /**
+     * PutObjectRetention.  A retention names a mode and a date together;
+     * one without the other is refused.  Neither is how a caller with the
+     * bypass removes a GOVERNANCE retention, which the store judges.
+     */
+    private void handlePutObjectRetention(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        var parsed = readXmlBody(readXmlRequestBody(request, is),
+                ObjectRetentionRequest.class);
+        var retention = ObjectLockRetention.builder();
+        if (parsed.mode() != null || parsed.retainUntilDate() != null) {
+            if (!isRetentionMode(parsed.mode()) ||
+                    parsed.retainUntilDate() == null) {
+                throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+            }
+            retention.mode(parsed.mode())
+                    .retainUntilDate(parseRetainUntil(
+                            parsed.retainUntilDate(),
+                            S3ErrorCode.MALFORMED_X_M_L));
+        }
+        var unused = blobStore.putObjectRetention(
+                PutObjectRetentionRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(request.getParameter("versionId"))
+                        .retention(retention.build())
+                        .bypassGovernanceRetention(
+                                parseBypassGovernance(request))
+                        .build());
+        addCorsResponseHeader(request, response);
+    }
+
+    private void handleGetObjectLegalHold(HttpServletRequest request,
+            HttpServletResponse response, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        var legalHold = blobStore.getObjectLegalHold(
+                GetObjectLegalHoldRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(request.getParameter("versionId"))
+                        .build())
+                .legalHold();
+
+        response.setCharacterEncoding(UTF_8);
+        addCorsResponseHeader(request, response);
+        try (Writer writer = response.getWriter()) {
+            response.setContentType(XML_CONTENT_TYPE);
+            XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
+                    writer);
+            xml.writeStartDocument();
+            xml.writeStartElement("LegalHold");
+            xml.writeDefaultNamespace(AWS_XMLNS);
+            if (legalHold != null && legalHold.statusAsString() != null) {
+                writeSimpleElement(xml, "Status", legalHold.statusAsString());
+            }
+            xml.writeEndElement();
+            xml.flush();
+        } catch (XMLStreamException xse) {
+            throw new IOException(xse);
+        }
+    }
+
+    /** PutObjectLegalHold: the status is ON or OFF and nothing else. */
+    private void handlePutObjectLegalHold(HttpServletRequest request,
+            HttpServletResponse response, InputStream is, BlobStore blobStore,
+            String containerName, String blobName) throws IOException {
+        var parsed = readXmlBody(readXmlRequestBody(request, is),
+                ObjectLegalHoldRequest.class);
+        if (!"ON".equals(parsed.status()) && !"OFF".equals(parsed.status())) {
+            throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+        }
+        var unused = blobStore.putObjectLegalHold(
+                PutObjectLegalHoldRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(request.getParameter("versionId"))
+                        .legalHold(ObjectLockLegalHold.builder()
+                                .status(parsed.status())
+                                .build())
+                        .build());
+        addCorsResponseHeader(request, response);
     }
 
     /**
@@ -3505,8 +5498,8 @@ public class S3ProxyHandler {
         // Vet what any request may say against itself: an algorithm S3
         // does not have, or a KMS key under an algorithm that does not
         // name one, is malformed wherever it lands.  S3 refuses both and
-        // LocalStack accepts them, so the pass-through lane needs the
-        // refusal here to answer as S3 does.
+        // LocalStack accepts them, so the pass-through needs the refusal
+        // here to answer as S3 does in front of every service.
         String algorithm = request.getHeader(
                 AwsHttpHeaders.SERVER_SIDE_ENCRYPTION);
         boolean kms = algorithm != null && algorithm.startsWith("aws:kms");
@@ -3566,9 +5559,26 @@ public class S3ProxyHandler {
      */
     @Nullable
     private static Boolean parseBucketKeyEnabled(HttpServletRequest request) {
-        String value = request.getHeader(
-                AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED);
-        return value == null ? null : Boolean.valueOf(value);
+        return parseBucketKeyEnabled(request.getHeader(
+                AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED));
+    }
+
+    /**
+     * True or false in any case, as S3 takes them.  Anything else was read
+     * as false, which is not what its sender meant and, unlike leaving the
+     * header out, overrides the bucket's own setting; S3 refuses it.
+     */
+    @Nullable
+    private static Boolean parseBucketKeyEnabled(@Nullable String value) {
+        if (value == null) {
+            return null;
+        } else if (value.equalsIgnoreCase("true")) {
+            return true;
+        } else if (value.equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                "Value should be either 'true' or 'false'");
     }
 
     /**
@@ -3624,9 +5634,9 @@ public class S3ProxyHandler {
      * everything.  The AWS SDK's async client probes with partNumber=1, so
      * the single-part case has to keep working.
      *
-     * <p>A backend that mints its own ETags (Quirks.OPAQUE_ETAG) leaves a
-     * multipart object indistinguishable from a single-part one, so there it
-     * still reads back whole.
+     * <p>A backend that mints its own ETags (azureblob,
+     * google-cloud-storage) leaves a multipart object indistinguishable from
+     * a single-part one, so there it still reads back whole.
      *
      * <p>Note this cannot live in UNSUPPORTED_PARAMETERS, which is consulted
      * for every request -- UploadPart and UploadPartCopy use partNumber.
@@ -3652,8 +5662,10 @@ public class S3ProxyHandler {
                     " supported.");
         }
         if (partNumber > 1) {
-            // one part, so anything past it does not exist
-            throw new S3ProxyException(S3ErrorCode.INVALID_PART);
+            // One part, so anything past it does not exist.  InvalidPart
+            // is what completing an upload answers for a part it lacks;
+            // a read past the last part is this, as on S3.
+            throw new S3ProxyException(S3ErrorCode.INVALID_PART_NUMBER);
         }
     }
 
@@ -3669,9 +5681,9 @@ public class S3ProxyHandler {
             HttpServletResponse response, HeadObjectResponse metadata) {
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
-        long ifModifiedSince = request.getDateHeader(
+        long ifModifiedSince = dateHeaderIfValid(request,
                 HttpHeaders.IF_MODIFIED_SINCE);
-        long ifUnmodifiedSince = request.getDateHeader(
+        long ifUnmodifiedSince = dateHeaderIfValid(request,
                 HttpHeaders.IF_UNMODIFIED_SINCE);
 
         String eTag = metadata.eTag();
@@ -3699,8 +5711,10 @@ public class S3ProxyHandler {
 
         Instant lastModified = metadata.lastModified();
         if (lastModified != null) {
-            if (ifModifiedSince != -1 &&
-                    lastModified.toEpochMilli() <= ifModifiedSince) {
+            // Only when If-None-Match is absent: an ETag that
+            // differs says the object has changed, whatever its date.
+            if (ifModifiedSince != -1 && ifNoneMatch == null &&
+                    httpDateMillis(lastModified) <= ifModifiedSince) {
                 response.setStatus(HttpServletResponse.SC_NOT_MODIFIED);
                 return true;
             }
@@ -3710,7 +5724,7 @@ public class S3ProxyHandler {
             // it, and the date is not consulted.  Reading the date anyway
             // refused a request S3 would have answered.
             if (ifUnmodifiedSince != -1 && ifMatch == null &&
-                    lastModified.toEpochMilli() > ifUnmodifiedSince) {
+                    httpDateMillis(lastModified) > ifUnmodifiedSince) {
                 throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
             }
         }
@@ -3722,12 +5736,28 @@ public class S3ProxyHandler {
             String containerName, String blobName)
             throws IOException {
         // Resolves only the current object; ignoring a versionId would
-        // answer with the wrong version's attributes.
-        checkVersionId(request);
+        // answer with the wrong version's attributes, and "null" is one
+        // where versions are kept.
+        checkVersionId(request, /*acceptNull=*/ !blobStore.keepsVersions());
         Set<String> attributes = requestedObjectAttributes(request);
 
-        HeadObjectResponse metadata = blobStore.blobMetadata(containerName,
-                blobName);
+        // A read like HEAD, of much the same things, and it answers to the
+        // customer key in the same way: the store is handed the key the
+        // request presents, and the request is judged against the key the
+        // object rests under.
+        checkNoWriteEncryptionHeaders(request);
+        HeadObjectResponse metadata = blobStore.blobMetadata(
+                HeadObjectRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .sseCustomerAlgorithm(request.getHeader(AwsHttpHeaders
+                                .SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM))
+                        .sseCustomerKey(request.getHeader(AwsHttpHeaders
+                                .SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY))
+                        .sseCustomerKeyMD5(request.getHeader(AwsHttpHeaders
+                                .SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5))
+                        .build());
+        enforceCustomerKey(request, metadata.sseCustomerKeyMD5());
         if (checkConditionalHeaders(request, response, metadata)) {
             return;
         }
@@ -3887,30 +5917,18 @@ public class S3ProxyHandler {
 
     private void handleGetBlob(HttpServletRequest request,
             HttpServletResponse response, BlobStore blobStore,
-            String containerName, String blobName)
+            String containerName, String blobName, boolean onlyIfPublicRead)
             throws IOException {
         checkNoWriteEncryptionHeaders(request);
-        if (request.getParameter("partNumber") != null) {
-            // needs the ETag to tell a multipart object apart, and the body
-            // must not be fetched only to be thrown away on the error path
-            checkPartNumber(request, blobStore.blobMetadataIfPresent(
-                    HeadObjectRequest.builder()
-                            .bucket(containerName)
-                            .key(blobName)
-                            .sseCustomerAlgorithm(request.getHeader(
-                                    AwsHttpHeaders
-                                    .SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM))
-                            .sseCustomerKey(request.getHeader(AwsHttpHeaders
-                                    .SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY))
-                            .sseCustomerKeyMD5(request.getHeader(AwsHttpHeaders
-                                    .SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5))
-                            .build()));
-        }
+        checkResponseHeaderOverrides(request);
 
         int status = HttpServletResponse.SC_OK;
         var getRequest = GetObjectRequest.builder()
                 .bucket(containerName)
                 .key(blobName);
+        if (onlyIfPublicRead) {
+            getRequest.overrideConfiguration(SdkRequests.ONLY_IF_PUBLIC_READ);
+        }
 
         if (blobStore.supportsVersioning()) {
             getRequest.versionId(request.getParameter("versionId"));
@@ -3930,61 +5948,65 @@ public class S3ProxyHandler {
                 .sseCustomerKeyMD5(request.getHeader(AwsHttpHeaders
                         .SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5));
 
-        long ifModifiedSince = request.getDateHeader(
+        if (request.getParameter("partNumber") != null) {
+            // needs the ETag to tell a multipart object apart, and the body
+            // must not be fetched only to be thrown away on the error path.
+            // The customer key is judged first, against the version the
+            // read names: whether an object is multipart is no more to be
+            // had without its key than the ETag that tells.
+            GetObjectRequest read = getRequest.build();
+            HeadObjectResponse metadata = blobStore.blobMetadataIfPresent(
+                    HeadObjectRequest.builder()
+                            .bucket(read.bucket())
+                            .key(read.key())
+                            .versionId(read.versionId())
+                            // the mark of an anonymous read, see getBlob
+                            .overrideConfiguration(read.overrideConfiguration()
+                                    .orElse(null))
+                            .sseCustomerAlgorithm(read.sseCustomerAlgorithm())
+                            .sseCustomerKey(read.sseCustomerKey())
+                            .sseCustomerKeyMD5(read.sseCustomerKeyMD5())
+                            .build());
+            if (metadata != null) {
+                enforceCustomerKey(request, metadata.sseCustomerKeyMD5());
+            }
+            checkPartNumber(request, metadata);
+        }
+
+        long ifModifiedSince = dateHeaderIfValid(request,
                 HttpHeaders.IF_MODIFIED_SINCE);
-        if (ifModifiedSince != -1) {
+        // Not consulted beside an If-None-Match, as on S3.  An overwrite within
+        // the second the date can tell apart changes the ETag alone, and was
+        // answered 304.
+        if (ifModifiedSince != -1 &&
+                request.getHeader(HttpHeaders.IF_NONE_MATCH) == null) {
             getRequest.ifModifiedSince(Instant.ofEpochMilli(ifModifiedSince));
         }
 
-        long ifUnmodifiedSince = request.getDateHeader(
+        long ifUnmodifiedSince = dateHeaderIfValid(request,
                 HttpHeaders.IF_UNMODIFIED_SINCE);
         if (ifUnmodifiedSince != -1) {
             getRequest.ifUnmodifiedSince(
                     Instant.ofEpochMilli(ifUnmodifiedSince));
         }
 
-        String range = request.getHeader(HttpHeaders.RANGE);
-        if (range != null && range.startsWith("bytes=") &&
-                // ignore multiple ranges
-                range.indexOf(',') == -1 &&
-                // ignore malformed ranges missing the hyphen
-                range.indexOf('-') != -1) {
-            String[] ranges = range.substring("bytes=".length())
-                    .split("-", 2);
-            try {
-                if (ranges[0].isEmpty()) {
-                    long tail = Long.parseLong(ranges[1]);
-                    if (tail < 0) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
-                    }
-                } else if (ranges[1].isEmpty()) {
-                    long startAt = Long.parseLong(ranges[0]);
-                    if (startAt < 0) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
-                    }
-                } else {
-                    long start = Long.parseLong(ranges[0]);
-                    long end = Long.parseLong(ranges[1]);
-                    if (start < 0 || end < start) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
-                    }
-                }
-            } catch (NumberFormatException nfe) {
-                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, nfe);
-            }
-            // pass the validated single range through verbatim
-            getRequest.range(range);
-            status = HttpServletResponse.SC_PARTIAL_CONTENT;
-        }
+        String range = requestedRange(request);
+        boolean ranged = range != null;
+        getRequest.range(range);
 
-        ResponseInputStream<GetObjectResponse> blob = blobStore.getBlob(
-                getRequest.build());
+        ResponseInputStream<GetObjectResponse> blob =
+                ranged && request.getHeader(HttpHeaders.IF_RANGE) != null ?
+                getBlobIfRange(request, blobStore, getRequest.build()) :
+                blobStore.getBlob(getRequest.build());
 
         // Judged here rather than in the store, whose reads also serve the
         // frontend's own bookkeeping -- the stub before a completion, the
         // ETag before a conditional write -- which reads without a key the
         // way S3's own internals do.  The aws-s3 backend's service has
-        // already judged, and this recheck of its verdict passes.
+        // already judged, and this recheck of its verdict passes.  A read
+        // the store refuses instead -- on a condition, on a range -- never
+        // gets here, and that refusal describes the object too: the store
+        // judges the key before it refuses.
         try {
             enforceCustomerKey(request, blob.response().sseCustomerKeyMD5());
         } catch (S3Exception e) {
@@ -3996,6 +6018,12 @@ public class S3ProxyHandler {
             throw e;
         }
 
+        // 206 only for what the store served as a range.  One it could not
+        // honour and answered with the whole object is a 200, not a 206
+        // that claims to be part of something.
+        if (ranged && blob.response().contentRange() != null) {
+            status = HttpServletResponse.SC_PARTIAL_CONTENT;
+        }
         response.setStatus(status);
 
         addCorsResponseHeader(request, response);
@@ -4019,12 +6047,112 @@ public class S3ProxyHandler {
     }
 
     /**
+     * The one range of bytes a read asks for, or null for the whole object,
+     * which a Range that is not one -- "bytes=-", "bytes=a-b" -- is ignored
+     * for, as RFC 9110 has it and as an unknown unit or a list of ranges is.
+     * So is one that ends before it begins, and one whose first byte is too
+     * long for a long, as measured on S3.  One that begins past the end of
+     * the object is a different matter: 416.
+     */
+    @Nullable
+    private static String requestedRange(HttpServletRequest request) {
+        String range = request.getHeader(HttpHeaders.RANGE);
+        if (range == null || !range.startsWith("bytes=") ||
+                // ignore multiple ranges
+                range.indexOf(',') != -1 ||
+                // ignore malformed ranges missing the hyphen
+                range.indexOf('-') == -1) {
+            return null;
+        }
+        String[] ranges = range.substring("bytes=".length()).split("-", 2);
+        boolean wellFormed = isRangeOffset(ranges[0]) &&
+                isRangeOffset(ranges[1]) &&
+                !(ranges[0].isEmpty() && ranges[1].isEmpty()) &&
+                (ranges[0].isEmpty() || ranges[1].isEmpty() ||
+                compareRangeOffsets(ranges[1], ranges[0]) >= 0) &&
+                ranges[0].length() <= MAX_RANGE_OFFSET.length();
+        if (!wellFormed) {
+            return null;
+        }
+        // A last byte or a suffix length too long for a long means "to the
+        // end".  Any other range is passed on verbatim.
+        return ranges[1].length() > MAX_RANGE_OFFSET.length() ?
+                "bytes=" + ranges[0] + "-" + MAX_RANGE_OFFSET : range;
+    }
+
+    /**
+     * Reads a range for a caller whose If-Range says which object it has the
+     * rest of: any other object is answered whole, since a part of it joined
+     * to what the caller holds would be neither.  Each read is judged by
+     * what it returned itself, so an overwrite between the two is answered
+     * whole as well.  A range the object does not reach is refused only
+     * where the object is the caller's.
+     */
+    private static ResponseInputStream<GetObjectResponse> getBlobIfRange(
+            HttpServletRequest request, BlobStore blobStore,
+            GetObjectRequest read) {
+        AwsServiceException unsatisfiable = null;
+        try {
+            var blob = blobStore.getBlob(read);
+            if (ifRangeHolds(request, blob.response().eTag(),
+                    blob.response().lastModified())) {
+                return blob;
+            }
+            closeAbandoned(blob);
+        } catch (AwsServiceException ase) {
+            if (ase.statusCode() !=
+                    HttpServletResponse.SC_REQUESTED_RANGE_NOT_SATISFIABLE) {
+                throw ase;
+            }
+            unsatisfiable = ase;
+        }
+        var whole = blobStore.getBlob(read.toBuilder().range(null).build());
+        if (unsatisfiable != null && ifRangeHolds(request,
+                whole.response().eTag(), whole.response().lastModified())) {
+            closeAbandoned(whole);
+            throw unsatisfiable;
+        }
+        return whole;
+    }
+
+    /**
+     * Whether an object is the one If-Range names, by its ETag or by a date
+     * it has not been modified since.  As measured on S3: a weak ETag is
+     * compared as a strong one, and a value that is neither a quoted ETag
+     * nor a date names no object.
+     */
+    private static boolean ifRangeHolds(HttpServletRequest request,
+            @Nullable String eTag, @Nullable Instant lastModified) {
+        String ifRange = requireNonNull(
+                request.getHeader(HttpHeaders.IF_RANGE)).strip();
+        if (ifRange.startsWith("W/")) {
+            ifRange = ifRange.substring("W/".length());
+        }
+        if (ifRange.startsWith("\"")) {
+            return eTag != null && ifRange.equals(maybeQuoteETag(eTag));
+        }
+        long date = dateHeaderIfValid(request, HttpHeaders.IF_RANGE);
+        return date != -1 && lastModified != null &&
+                httpDateMillis(lastModified) <= date;
+    }
+
+    /** Closes a payload nobody will read. */
+    private static void closeAbandoned(InputStream is) {
+        try {
+            is.close();
+        } catch (IOException ioe) {
+            // The stream is being abandoned; ignore close failures.
+        }
+    }
+
+    /**
      * The versionId the raw x-amz-copy-source header names, or null.  The
      * query must split from the raw header before percent-decoding: decoding
      * first would conflate a key containing an encoded "?versionId=" with
      * the version syntax.  On a store without versioning only the literal
-     * "null" is accepted, denoting the current object as {@link
-     * #checkVersionId(HttpServletRequest)} does for the query parameter.
+     * "null" is accepted, denoting the current object where {@link
+     * #checkVersionId(HttpServletRequest, BlobStore)} takes it to for the
+     * query parameter.
      */
     @Nullable
     private static String parseCopySourceVersionId(String rawCopySource,
@@ -4037,13 +6165,13 @@ public class S3ProxyHandler {
         if (!queryString.startsWith("versionId=")) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT);
         }
-        String versionId = percentDecode(
+        String versionId = decodeCopySource(
                 queryString.substring("versionId=".length()));
         if (versionId.isEmpty()) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT);
         }
         if (!blobStore.supportsVersioning()) {
-            if (!versionId.equals("null")) {
+            if (!versionId.equals("null") || blobStore.keepsVersions()) {
                 throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
                         "Versioning is not supported.");
             }
@@ -4065,13 +6193,63 @@ public class S3ProxyHandler {
      * that check.  A BlobStoreLocator which scopes buckets to identities --
      * GlobBlobStoreLocator does -- would otherwise still let a caller read a
      * bucket it cannot address directly by copying out of it.
+     *
+     * <p>Nor has the source passed doHandle's check of the bucket name, and
+     * a locator can only scope a name a bucket can have: "//bucket/key" names
+     * the bucket "" and "/./bucket/key" the bucket ".", which match no glob
+     * and which a store keeping its buckets as directories may take for the
+     * directory that holds them all.  Such a name is answered as doHandle
+     * answers it.
+     *
+     * <p>A grant covers the bucket on the store it names, not the same name
+     * on another store.  The copy runs on the destination's store and would
+     * look the source up there, reaching a bucket of that backend which the
+     * locator does not serve to this caller and bypassing any middleware that
+     * wraps the source's own store.  Refuse a copy whose source the locator
+     * serves from a different store than its destination.
      */
-    private void authorizeCopySource(@Nullable String requestIdentity,
-            String sourceContainerName, String sourceBlobName) {
-        if (blobStoreLocator.locateBlobStore(requestIdentity,
-                sourceContainerName, sourceBlobName) == null) {
+    private void authorizeCopySource(HttpServletRequest request,
+            @Nullable String requestIdentity, BlobStore destBlobStore,
+            String sourceContainerName, String sourceBlobName,
+            @Nullable String sourceVersionId) {
+        if (!isValidContainer(sourceContainerName)) {
+            throw new S3ProxyException(S3ErrorCode.NO_SUCH_BUCKET);
+        }
+        AccessGrant grant = blobStoreLocator.locateBlobStore(requestIdentity,
+                sourceContainerName, sourceBlobName);
+        if (grant == null) {
             throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
         }
+        if (!grant.blobStore().equals(destBlobStore)) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                    "Copying between buckets assigned to different backends" +
+                    " is not supported.");
+        }
+        // A session may write where it may not read; a copy reads the
+        // source as surely as a GET would.
+        Session session = session(request);
+        if (session != null) {
+            session.authorizeObject(sourceVersionId != null ?
+                    "s3:GetObjectVersion" : "s3:GetObject",
+                    sourceContainerName, sourceBlobName);
+        }
+    }
+
+    private static @Nullable Session session(HttpServletRequest request) {
+        return (Session) request.getAttribute(SESSION_ATTRIBUTE);
+    }
+
+    /**
+     * A copy directive header's value, or null when the request leaves it
+     * out; a value S3 does not know is InvalidArgument.
+     */
+    private static @Nullable String copyDirective(HttpServletRequest request,
+            String header, Set<String> values, String message) {
+        String value = request.getHeader(header);
+        if (value != null && !values.contains(value)) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, message);
+        }
+        return value;
     }
 
     private void handleCopyBlob(HttpServletRequest request,
@@ -4082,7 +6260,7 @@ public class S3ProxyHandler {
         String rawCopySource = request.getHeader(AwsHttpHeaders.COPY_SOURCE);
         String sourceVersionId = parseCopySourceVersionId(rawCopySource,
                 blobStore);
-        String copySourceHeader = percentDecode(
+        String copySourceHeader = decodeCopySource(
                 stripCopySourceQuery(rawCopySource));
         if (copySourceHeader.startsWith("/")) {
             // Some clients like boto do not include the leading slash
@@ -4097,19 +6275,37 @@ public class S3ProxyHandler {
         // The source names an object in a header rather than the URI, so it
         // has not passed the check in doHandle either.
         checkReservedBlobName(sourceBlobName);
-        authorizeCopySource(requestIdentity, sourceContainerName,
-                sourceBlobName);
-        boolean replaceMetadata = "REPLACE".equalsIgnoreCase(request.getHeader(
-                AwsHttpHeaders.METADATA_DIRECTIVE));
+        authorizeCopySource(request, requestIdentity, blobStore,
+                sourceContainerName, sourceBlobName, sourceVersionId);
+        // Held to the two values S3 knows, in the case it knows them.  A
+        // misspelt REPLACE was taken for COPY: the copy answered 200 and
+        // dropped the metadata it was made to set.
+        boolean replaceMetadata = "REPLACE".equals(copyDirective(request,
+                AwsHttpHeaders.METADATA_DIRECTIVE, METADATA_DIRECTIVES,
+                "Unknown metadata directive."));
 
         // Copying a named version of an object onto the object itself is a
         // legitimate way to restore that version, so the self-copy check
-        // applies only to a copy of the current object.
+        // applies only to a copy of the current object.  A copy that names
+        // how the object is to rest -- its encryption or its storage class
+        // -- is how S3 has a caller change either in place, and S3 accepts
+        // one that names what the object already has.  The tagging
+        // directive, an ACL and the other request headers do not make the
+        // copy legal there, so they do not here.
         if (sourceContainerName.equals(destContainerName) &&
                 sourceBlobName.equals(destBlobName) &&
                 sourceVersionId == null &&
-                !replaceMetadata) {
-            throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST);
+                !replaceMetadata &&
+                request.getHeader(
+                        AwsHttpHeaders.SERVER_SIDE_ENCRYPTION) == null &&
+                request.getHeader(AwsHttpHeaders
+                        .SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM) == null &&
+                request.getHeader(AwsHttpHeaders.STORAGE_CLASS) == null) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                    "This copy request is illegal because it is trying to" +
+                    " copy an object to itself without changing the" +
+                    " object's metadata, storage class, website redirect" +
+                    " location or encryption attributes.");
         }
 
         var copyRequest = CopyObjectRequest.builder()
@@ -4118,6 +6314,27 @@ public class S3ProxyHandler {
                 .sourceVersionId(sourceVersionId)
                 .destinationBucket(destContainerName)
                 .destinationKey(destBlobName);
+        // The copy's tags and annotations.  A store that keeps neither gives
+        // the copy none whichever way these go -- copying nothing, replacing
+        // with nothing, excluding nothing -- and one that keeps them, aws-s3,
+        // is told what the caller asked.  The AWS CLI sends both on every
+        // copy, so refusing them refused the CLI's copies.  A tag set to
+        // replace with arrives in x-amz-tagging, which checkTagging has
+        // refused already on a store that keeps no tags.
+        copyRequest.taggingDirective(copyDirective(request,
+                AwsHttpHeaders.TAGGING_DIRECTIVE, TAGGING_DIRECTIVES,
+                "Unknown tagging directive."));
+        copyRequest.annotationDirective(copyDirective(request,
+                AwsHttpHeaders.OBJECT_ANNOTATION_DIRECTIVE,
+                ANNOTATION_DIRECTIVES, "Unknown annotation directive."));
+        copyRequest.tagging(request.getHeader(AwsHttpHeaders.TAGGING));
+        // A lock on a copy is the destination's: it names how long the new
+        // object is kept, whatever the source was under.
+        copyRequest.objectLockMode(
+                request.getHeader(AwsHttpHeaders.OBJECT_LOCK_MODE))
+                .objectLockRetainUntilDate(parseRetainUntilDate(request))
+                .objectLockLegalHoldStatus(request.getHeader(
+                        AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD));
 
         // The access rides down with the copy so that the store applies it as
         // it creates the object, rather than a PutObjectAcl afterwards whose
@@ -4129,23 +6346,21 @@ public class S3ProxyHandler {
             } else if (CANNED_ACLS.contains(cannedAcl)) {
                 throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
             } else {
-                response.sendError(HttpServletResponse.SC_BAD_REQUEST);
-                return;
+                throw invalidCannedAcl(cannedAcl);
             }
         }
 
-        copyRequest.copySourceIfMatch(
-                request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_MATCH));
+        checkCopySourceIfNoneMatchAny(request, blobStore, sourceContainerName,
+                sourceBlobName, sourceVersionId);
+        copyRequest.copySourceIfMatch(copySourceIfMatch(request));
         copyRequest.copySourceIfNoneMatch(
                 request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH));
-        long ifModifiedSince = request.getDateHeader(
-                AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
+        long ifModifiedSince = copySourceIfModifiedSince(request);
         if (ifModifiedSince != -1) {
             copyRequest.copySourceIfModifiedSince(
                     Instant.ofEpochMilli(ifModifiedSince));
         }
-        long ifUnmodifiedSince = request.getDateHeader(
-                AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+        long ifUnmodifiedSince = copySourceIfUnmodifiedSince(request);
         if (ifUnmodifiedSince != -1) {
             copyRequest.copySourceIfUnmodifiedSince(
                     Instant.ofEpochMilli(ifUnmodifiedSince));
@@ -4199,16 +6414,58 @@ public class S3ProxyHandler {
                     copyRequest.contentLanguage(headerValue);
                 } else if (headerName.equalsIgnoreCase(
                         HttpHeaders.CONTENT_TYPE)) {
-                    copyRequest.contentType(headerValue);
+                    // An empty type is no type, as in parseContentMetadata.
+                    copyRequest.contentType(Strings.emptyToNull(headerValue));
                 } else if (startsWithIgnoreCase(headerName,
                         USER_METADATA_PREFIX)) {
-                    userMetadata.put(
-                            headerName.substring(USER_METADATA_PREFIX.length()),
-                            headerValue);
+                    String key = headerName.substring(
+                            USER_METADATA_PREFIX.length());
+                    // Reserved for a checksum this proxy validated, as in
+                    // parseContentMetadata: taken from the caller it would
+                    // be reported back as the object's checksum.
+                    if (!startsWithIgnoreCase(key,
+                            FlexChecksum.METADATA_PREFIX)) {
+                        userMetadata.put(key,
+                                userMetadataValue(request, headerName));
+                    }
                 }
-                // TODO: Expires
+            }
+            long expires = dateHeaderIfValid(request, HttpHeaders.EXPIRES);
+            if (expires != -1) {
+                copyRequest.expires(Instant.ofEpochMilli(expires));
             }
             copyRequest.metadata(userMetadata.build());
+        }
+
+        String storageClass = request.getHeader(AwsHttpHeaders.STORAGE_CLASS);
+        if (storageClass != null &&
+                !storageClass.equalsIgnoreCase("STANDARD")) {
+            try {
+                copyRequest.storageClass(StorageClass.valueOf(storageClass));
+            } catch (IllegalArgumentException iae) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_STORAGE_CLASS,
+                        iae);
+            }
+        }
+
+        // If-Match and If-None-Match guard the destination, as they do on
+        // a put; the x-amz-copy-source-if-* headers above guard the source.
+        // Ignoring them would overwrite an object the caller made the copy
+        // conditional on, so a store that cannot judge them refuses.
+        //
+        // The store judges them in the request that writes, as it does for
+        // a put, and If-Match is settled first the way a put settles it:
+        // the wildcard asks only that the destination exist.  What S3
+        // itself declines -- it takes an If-Match naming an ETag and
+        // If-None-Match: * -- it answers NotImplemented.
+        String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
+        String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
+        if (ifMatch != null || ifNoneMatch != null) {
+            blobStore.checkWriteConditions(ConditionalWrite.COPY, ifMatch,
+                    ifNoneMatch);
+            copyRequest.ifMatch(settleIfMatch(blobStore, destContainerName,
+                    destBlobName, ifMatch))
+                    .ifNoneMatch(ifNoneMatch);
         }
 
         CopyObjectResponse copyResult;
@@ -4312,6 +6569,7 @@ public class S3ProxyHandler {
                 contentMD5String = headerValue;
             }
         }
+        checkDecodedContentLength(request);
         if (decodedContentLengthString != null) {
             contentLengthString = decodedContentLengthString;
         }
@@ -4360,84 +6618,42 @@ public class S3ProxyHandler {
 
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
-        String blobStoreType = getBlobStoreType(blobStore);
 
-        // Providers that support native conditional writes
-        boolean supportsNativeConditionalWrites =
-                blobStoreType.equals("azureblob") ||
-                blobStoreType.equals("aws-s3") ||
-                blobStoreType.equals("google-cloud-storage") ||
-                // the nio2 stores resolve If-None-Match as they write
-                (Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType) &&
-                        ifMatch == null && ifNoneMatch != null) ||
-                // sftp publishes exclusively like the other nio2 stores but
-                // persists no ETag to compare a named form against
-                (blobStoreType.equals("sftp") &&
-                        ifMatch == null && "*".equals(ifNoneMatch)) ||
-                // Swift only supports If-None-Match: * natively
-                (blobStoreType.equals("openstack-swift") &&
-                        ifMatch == null && "*".equals(ifNoneMatch));
-
-        // Emulating the rest would mean a HEAD followed by an unconditional
-        // write, which answers correctly only while nothing else is writing
-        // the same key -- and a conditional write is asked for precisely
-        // because something might be.  Rather than appear to offer a
-        // guarantee it cannot keep, refuse where the store cannot help:
-        // only the nio2 stores, whose If-Match is bounded by this process,
-        // still emulate.
-        if ((ifMatch != null || ifNoneMatch != null) &&
-                !supportsNativeConditionalWrites &&
-                !Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType)) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                    "Conditional writes are not supported by this backend.");
+        // Emulating a condition would mean a HEAD followed by an
+        // unconditional write, which answers correctly only while nothing
+        // else is writing the same key -- and a conditional write is asked
+        // for precisely because something might be.  Rather than appear to
+        // offer a guarantee it cannot keep, the store refuses what it cannot
+        // judge as it writes, before the body is read.
+        if (ifMatch != null || ifNoneMatch != null) {
+            blobStore.checkWriteConditions(ConditionalWrite.PUT, ifMatch,
+                    ifNoneMatch);
+            ifMatch = settleIfMatch(blobStore, containerName, blobName,
+                    ifMatch);
         }
 
-        if (supportsNativeConditionalWrites) {
-            ifMatch = settleIfMatch(blobStore, blobStoreType, containerName,
-                    blobName, ifMatch);
-        }
-
-        // Emulate conditional put for backends without native support.
-        // Note: this is a non-atomic operation (HEAD then PUT).
-        if ((ifMatch != null || ifNoneMatch != null) &&
-                !supportsNativeConditionalWrites) {
-            checkConditionalWrite(blobStore.blobMetadataIfPresent(
-                    containerName, blobName), ifMatch, ifNoneMatch);
-        }
-
-        ObjectCannedACL access;
-        String cannedAcl = request.getHeader(AwsHttpHeaders.ACL);
-        if (cannedAcl == null || cannedAcl.equalsIgnoreCase("private")) {
-            access = ObjectCannedACL.PRIVATE;
-        } else if (cannedAcl.equalsIgnoreCase("public-read")) {
-            access = ObjectCannedACL.PUBLIC_READ;
-        } else if (CANNED_ACLS.contains(cannedAcl)) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
-        } else {
-            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
-            return;
-        }
+        ObjectCannedACL access = parseObjectAcl(
+                request.getHeader(AwsHttpHeaders.ACL));
 
         var putRequest = PutObjectRequest.builder()
                 .bucket(containerName)
                 .key(blobName)
                 .contentLength(contentLength)
                 .ifMatch(ifMatch)
-                .ifNoneMatch(ifNoneMatch);
+                .ifNoneMatch(ifNoneMatch)
+                .tagging(request.getHeader(AwsHttpHeaders.TAGGING));
         if (access == ObjectCannedACL.PUBLIC_READ) {
             putRequest.acl(ObjectCannedACL.PUBLIC_READ);
         }
+        Instant retainUntil = parseRetainUntilDate(request);
+        putRequest.objectLockMode(
+                request.getHeader(AwsHttpHeaders.OBJECT_LOCK_MODE))
+                .objectLockRetainUntilDate(retainUntil)
+                .objectLockLegalHoldStatus(request.getHeader(
+                        AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD));
 
-        String storageClass = request.getHeader(AwsHttpHeaders.STORAGE_CLASS);
-        if (storageClass == null || storageClass.equalsIgnoreCase("STANDARD")) {
-            // defaults to STANDARD
-        } else {
-            try {
-                putRequest.storageClass(StorageClass.valueOf(storageClass));
-            } catch (IllegalArgumentException iae) {
-                throw new S3ProxyException(S3ErrorCode.INVALID_STORAGE_CLASS, iae);
-            }
-        }
+        putRequest.storageClass(parseStorageClass(
+                request.getHeader(AwsHttpHeaders.STORAGE_CLASS)));
 
         // Rides verbatim: the backend performs the encryption and judges
         // the values, and its answer rides back on the response below.
@@ -4468,18 +6684,20 @@ public class S3ProxyHandler {
             putRequest.contentMD5(Base64.getEncoder().encodeToString(
                     contentMD5.asBytes()));
         }
-        // Offer the value to a store that judges it, so the object never
-        // lands when the body disagrees: the check above rejects the
-        // request, but the write it interrupted may still be finished by a
-        // retry underneath.  Only the header form arrives in time to be
-        // handed on -- a checksum sent as a trailer is not read until the
-        // body it describes has already gone by -- and the metadata copy
-        // is written either way for the read side to answer with.
-        if (checksum != null && checksumValue != null &&
-                Quirks.NATIVE_CHECKSUMS.contains(blobStoreType)) {
+        // Offer the value to the store, so that one which judges it never
+        // lets the object land when the body disagrees: the check above
+        // rejects the request, but the write it interrupted may still be
+        // finished by a retry underneath.  A store that does not judge it
+        // leaves it be, and a wrapper that changes the bytes it describes
+        // drops it.  Only the header form arrives in time to be handed on
+        // -- a checksum sent as a trailer is not read until the body it
+        // describes has already gone by -- and the metadata copy is written
+        // either way for the read side to answer with.
+        if (checksum != null && checksumValue != null) {
             checksum.setOn(putRequest, checksumValue);
         }
 
+        readEmptyBody(is, contentLength);
         PutObjectResponse result = blobStore.putBlob(putRequest.build(), is);
 
         addCorsResponseHeader(request, response);
@@ -4511,6 +6729,24 @@ public class S3ProxyHandler {
                         eTag, trailerChecksum.metadataKey(),
                         requireNonNull(requireNonNull(chunked).trailerValue()));
             }
+        }
+    }
+
+    /**
+     * Refuse an aws-chunked upload that does not say how long its body is
+     * once decoded, as S3 does whether or not there is a Content-Length: that
+     * counts the framing too, and is not the length of the object.
+     */
+    private static void checkDecodedContentLength(HttpServletRequest request) {
+        String contentSha256 = request.getHeader(
+                AwsHttpHeaders.CONTENT_SHA256);
+        if (("STREAMING-AWS4-HMAC-SHA256-PAYLOAD".equals(contentSha256) ||
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER".equals(
+                        contentSha256) ||
+                "STREAMING-UNSIGNED-PAYLOAD-TRAILER".equals(contentSha256)) &&
+                Strings.isNullOrEmpty(request.getHeader(
+                        AwsHttpHeaders.DECODED_CONTENT_LENGTH))) {
+            throw new S3ProxyException(S3ErrorCode.MISSING_CONTENT_LENGTH);
         }
     }
 
@@ -4585,9 +6821,9 @@ public class S3ProxyHandler {
             properties.load(stream);
             String hash = properties.getProperty("git.commit.id.abbrev");
             if (hash == null) {
-                hash = properties.getProperty("git.commit.id", "unknown");
+                hash = properties.getProperty("git.commit.id");
             }
-            return hash;
+            return hash != null ? hash : "unknown";
         } catch (IOException ioe) {
             logger.debug("Unable to load git.properties", ioe);
             return "unknown";
@@ -4598,17 +6834,19 @@ public class S3ProxyHandler {
             HttpServletResponse response, InputStream is,
             BlobStore anonymousBlobStore, String containerName)
             throws IOException {
-        String contentTypeHeader = request.getHeader(HttpHeaders.CONTENT_TYPE);
-        if (contentTypeHeader == null) {
-            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-            return;
-        }
+        // Each refusal below was a 400 with no body, which a client reports
+        // as an unknown error; these are S3's answers.
+        String contentTypeHeader = Strings.nullToEmpty(
+                request.getHeader(HttpHeaders.CONTENT_TYPE));
         List<String> contentTypeParts = Splitter.on(';').splitToList(
                 contentTypeHeader);
-        if (contentTypeParts.size() < 2 || !contentTypeParts.get(0).trim()
-                .equalsIgnoreCase("multipart/form-data")) {
-            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-            return;
+        if (!contentTypeParts.get(0).trim().equalsIgnoreCase(
+                "multipart/form-data")) {
+            throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED,
+                    "At least one of the pre-conditions you specified did" +
+                    " not hold", (Throwable) null, Map.of("Condition",
+                            "Bucket POST must be of the enclosure-type" +
+                            " multipart/form-data"));
         }
         String boundary = null;
         for (int i = 1; i < contentTypeParts.size(); i++) {
@@ -4624,9 +6862,9 @@ public class S3ProxyHandler {
                 break;
             }
         }
-        if (Strings.isNullOrEmpty(boundary)) {
-            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-            return;
+        if (Strings.isNullOrEmpty(boundary) ||
+                boundary.length() > MAX_FORM_BOUNDARY_LENGTH) {
+            throw malformedPostRequest(/*cause=*/ null);
         }
 
         // Every field, lowercased, since both a policy condition and the form
@@ -4636,13 +6874,14 @@ public class S3ProxyHandler {
         var fields = new LinkedHashMap<String, String>();
         String fileName = null;
         byte[] payload = null;
+        long fieldsLength = 0;
         FlexChecksum checksum = null;
         String checksumValue = null;
         var parser = new MultiPartFormData.Parser(boundary);
         // A fallback should the bounds below ever diverge; no part reaches it
         // while they agree.
         parser.setFilesDirectory(java.nio.file.Path.of(
-                System.getProperty("java.io.tmpdir")));
+                requireNonNull(System.getProperty("java.io.tmpdir"))));
         // Jetty bounds the number of parts and nothing else, so say how large
         // a body may be.  Nothing has authorized this one -- a form POST
         // carries no Authorization header, and the policy that speaks for it
@@ -4655,10 +6894,39 @@ public class S3ProxyHandler {
         // for every form upload.
         parser.setMaxLength(v4MaxNonChunkedRequestSize);
         parser.setMaxMemoryFileSize(v4MaxNonChunkedRequestSize);
+        // Neither of those bounds what the headers of a part cost.  Jetty
+        // keeps each header as objects many times the size of its bytes and
+        // does not limit the headers of a part unless asked, so a body of
+        // nothing but short headers held twenty times the bound on it.  A
+        // form field carries Content-Disposition and perhaps Content-Type.
+        // Bound the parts too: a bound on the headers of each bounds the
+        // form only as tightly as the number of them, and Jetty's default
+        // of 1000 parts would still admit 8 MB of such headers.
+        parser.setPartHeadersMaxLength(MAX_POST_PART_HEADERS_LENGTH);
+        parser.setMaxParts(MAX_POST_PARTS);
         var futureParts = new CompletableFuture<MultiPartFormData.Parts>();
-        parser.parse(new InputStreamContentSource(is,
-                ByteBufferPool.SIZED_NON_POOLING),
-                Promise.Invocable.toPromise(futureParts));
+        // The bounds above count the bytes of the body, while what the parser
+        // holds for a part is every buffer any of its bytes arrived in, whole.
+        // Jetty fills a buffer with a single read, and a read of the request
+        // returns no more than one HTTP chunk holds, so a body framed a byte
+        // to a chunk would hold a buffer for each byte.  Fill every buffer
+        // instead, so that what is held is what is counted.
+        // A form is read whole before its policy is checked, held before
+        // anything has said who sent it.  The budget counts what arrives,
+        // aws-chunked framing and all: counting what is decoded from it
+        // would leave chunk extensions and trailers free.
+        InputStream tracked = maybeDecodeChunked(request,
+                preAuthBodyBudget.track(request, is));
+        parser.parse(new InputStreamContentSource(tracked,
+                ByteBufferPool.SIZED_NON_POOLING) {
+            @Override
+            protected int fillBufferFromInputStream(InputStream inputStream,
+                    byte[] buffer, int offset) throws IOException {
+                int read = inputStream.readNBytes(buffer, offset,
+                        buffer.length - offset);
+                return read == 0 ? -1 : read;
+            }
+        }, Promise.Invocable.toPromise(futureParts));
         MultiPartFormData.Parts parts;
         try {
             parts = futureParts.join();
@@ -4667,17 +6935,45 @@ public class S3ProxyHandler {
         }
         try {
             for (var part : parts) {
-                var name = part.getName();
-                if (name.equalsIgnoreCase("file")) {
-                    // TODO: buffers entire payload
-                    payload = part.getContentAsString(
-                            StandardCharsets.ISO_8859_1)
-                            .getBytes(StandardCharsets.ISO_8859_1);
-                    fileName = part.getFileName();
+                // Lowercased once, and every decision below is made on the
+                // result.  Folding the name one way for the policy and
+                // another for the checksum lets a form send two fields that
+                // are one checksum to the digest check and two fields to
+                // the policy, and so verify the payload against a value
+                // the policy never saw.
+                String partName = part.getName();
+                if (Strings.isNullOrEmpty(partName)) {
+                    // A part's Content-Disposition need not name it, nor
+                    // need it have one.  Such a part is no field of the
+                    // form, and S3 passes over it.
                     continue;
                 }
+                var name = partName.toLowerCase(Locale.ROOT);
+                if (name.equals("file")) {
+                    // TODO: buffers entire payload
+                    // The bytes as they were sent: read as a string, they
+                    // are decoded by whatever charset the part's
+                    // Content-Type names, and do not survive it.
+                    try (var content = Content.Source.asInputStream(
+                            part.getContentSource())) {
+                        payload = content.readAllBytes();
+                    }
+                    fileName = part.getFileName();
+                    // Counted with the fields below, since the key may ask
+                    // for the name.
+                    fieldsLength += Strings.nullToEmpty(fileName).length();
+                    checkFormFieldsLength(fieldsLength);
+                    continue;
+                }
+                // The bound on the body is the bound on the file.  A field
+                // is a string: held, matched against the policy, and for the
+                // key, the metadata and the content type stored with the
+                // object, to be read again by whatever reads or lists it.
+                // Jetty bounds neither a part's name nor its value.
+                fieldsLength += name.length() + part.getLength();
+                checkFormFieldsLength(fieldsLength);
                 String value = part.getContentAsString(StandardCharsets.UTF_8);
-                fields.put(name.toLowerCase(java.util.Locale.ROOT), value);
+                fields.put(name, value);
                 FlexChecksum candidate = FlexChecksum.fromHeaderName(name);
                 if (candidate != null) {
                     if (checksum != null && checksum != candidate) {
@@ -4698,8 +6994,26 @@ public class S3ProxyHandler {
         // sent.  A form that names ${filename} and a policy that requires the
         // key to start with "foo" agree only after this.
         if (blobName != null && blobName.contains("${filename}")) {
-            blobName = blobName.replace("${filename}",
-                    Strings.nullToEmpty(fileName));
+            String placeholder = "${filename}";
+            String name = Strings.nullToEmpty(fileName);
+            // Nothing has authorized this form yet, and the substitution
+            // multiplies one part of it by another: a body divided between
+            // placeholders and file name makes a key quadratic in its
+            // length, megabytes for every kilobyte sent, which no bound on
+            // the body bounds.  Work out how long the key would be, and
+            // refuse one longer than S3 allows before building it rather
+            // than after.  Every char encodes to at least one byte, so no
+            // key S3 accepts is refused.
+            long length = blobName.length();
+            for (int i = blobName.indexOf(placeholder); i != -1;
+                    i = blobName.indexOf(placeholder,
+                            i + placeholder.length())) {
+                length += name.length() - placeholder.length();
+            }
+            if (length > MAX_BLOB_NAME_LENGTH) {
+                throw new S3ProxyException(S3ErrorCode.KEY_TOO_LONG_ERROR);
+            }
+            blobName = blobName.replace(placeholder, name);
             fields.put("key", blobName);
         }
         // The bucket a condition is matched against is the one being written
@@ -4707,6 +7021,22 @@ public class S3ProxyHandler {
         // it likes, and a policy naming the same one must still not authorize
         // a POST aimed elsewhere.
         fields.put("bucket", containerName);
+
+        // A form may ask for a lock as a request's headers do.  Nothing
+        // here hands those fields to the store, so they are refused rather
+        // than dropped: the upload would succeed and the object it left
+        // would be unprotected where the form asked for a retention.
+        for (String field : fields.keySet()) {
+            if (field.startsWith("x-amz-object-lock-")) {
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                        "Object lock is not supported on a browser upload.");
+            }
+            // A form's tags are an XML document, which nothing here reads.
+            if (field.equals("tagging")) {
+                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                        "Tagging is not supported on a browser upload.");
+            }
+        }
 
         byte[] policy = null;
         String policyField = fields.get("policy");
@@ -4724,9 +7054,28 @@ public class S3ProxyHandler {
         String algorithm = fields.get("x-amz-algorithm");
         String contentType = fields.get("content-type");
 
-        if (blobName == null || payload == null) {
-            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-            return;
+        if (blobName == null) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "Bucket POST must contain a field named 'key'.  If it is" +
+                    " specified, please check the order of the fields.",
+                    (Throwable) null, ImmutableMap.of(
+                            "ArgumentName", "key",
+                            "ArgumentValue", ""));
+        }
+        if (payload == null) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "POST requires exactly one file upload per request.",
+                    (Throwable) null, ImmutableMap.of(
+                            "ArgumentName", "file",
+                            "ArgumentValue", "0"));
+        }
+        // S3 has no empty key, and no other request can name one: a URI
+        // without a key is the bucket.  A store refuses it, but a middleware
+        // that adds to the key, e.g., the ".s3enc" of encryption, hands the
+        // store a name it accepts, and the object could never be deleted.
+        if (blobName.isEmpty()) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "User key must have a length greater than 0.");
         }
         // This key comes from the form rather than the URI, so it has not
         // passed the check in doHandle.
@@ -4739,6 +7088,10 @@ public class S3ProxyHandler {
         // the bucket grants AllUsers WRITE, and is refused otherwise.
         if (policy == null && signature == null && identity == null) {
             checkPublicWriteAccess(anonymousBlobStore, containerName);
+            // Leave to add an object is not leave to publish it, so the
+            // object is private whatever ACL the form asks for.  s3-tests
+            // expects such a form to be taken rather than refused.
+            fields.remove("acl");
             finishPostBlob(request, response, anonymousBlobStore,
                     containerName, blobName, contentType, fields, payload,
                     checksum, checksumValue);
@@ -4771,8 +7124,12 @@ public class S3ProxyHandler {
                     " Credential=" + identity +
                     ", Signature=" + signature;
         } else {
-            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-            return;
+            // as S3 answers a presigned URL naming another algorithm
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "X-Amz-Algorithm only supports \"AWS4-HMAC-SHA256\"",
+                    (Throwable) null, ImmutableMap.of(
+                            "ArgumentName", "X-Amz-Algorithm",
+                            "ArgumentValue", algorithm));
         }
 
         try {
@@ -4795,7 +7152,8 @@ public class S3ProxyHandler {
             }
         }
         case NONE -> { }
-        default -> throw new IllegalArgumentException("Unhandled type: " +
+        // as above: a parsed header is V2 or V4
+        default -> throw new AssertionError("Unhandled type: " +
                 authHeader.getAuthenticationType());
         }
 
@@ -4862,6 +7220,14 @@ public class S3ProxyHandler {
                 checksumValue);
     }
 
+    /** Refuse a form whose fields outgrew what S3 accepts of them. */
+    private static void checkFormFieldsLength(long fieldsLength) {
+        if (fieldsLength > MAX_FORM_FIELDS_LENGTH) {
+            throw new S3ProxyException(
+                    S3ErrorCode.MAX_POST_PRE_DATA_LENGTH_EXCEEDED_ERROR);
+        }
+    }
+
     /**
      * Say what the multipart parser refused.  A body that outgrew a limit is
      * one the proxy will not hold, which is what MaxMessageLengthExceeded
@@ -4873,13 +7239,60 @@ public class S3ProxyHandler {
     private static S3ProxyException multipartParseFailure(
             CompletionException ce) {
         Throwable cause = ce.getCause();
+        if (cause instanceof S3ProxyException s3e) {
+            // the pre-auth body budget refused the read
+            return s3e;
+        }
         if (cause instanceof IllegalStateException) {
             return new S3ProxyException(S3ErrorCode.MAX_MESSAGE_LENGTH_EXCEEDED,
                     cause);
         }
-        return new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
-                "The body of your POST request is not well-formed" +
-                " multipart/form-data.", cause);
+        return malformedPostRequest(cause);
+    }
+
+    /** A form POST whose body is not the multipart/form-data it claims. */
+    private static S3ProxyException malformedPostRequest(
+            @Nullable Throwable cause) {
+        return new S3ProxyException(S3ErrorCode.MALFORMED_P_O_S_T_REQUEST,
+                cause);
+    }
+
+    /**
+     * S3's answer to an x-amz-acl that names no canned ACL: it was a bare
+     * 400, which said only that the request was refused.
+     */
+    private static S3ProxyException invalidCannedAcl(String cannedAcl) {
+        return new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, "",
+                (Throwable) null, ImmutableMap.of(
+                        "ArgumentName", AwsHttpHeaders.ACL,
+                        "ArgumentValue", cannedAcl));
+    }
+
+    /** The access an object is written with, by its canned ACL if any. */
+    private static ObjectCannedACL parseObjectAcl(@Nullable String cannedAcl) {
+        if (cannedAcl == null || cannedAcl.equalsIgnoreCase("private")) {
+            return ObjectCannedACL.PRIVATE;
+        } else if (cannedAcl.equalsIgnoreCase("public-read")) {
+            return ObjectCannedACL.PUBLIC_READ;
+        } else if (CANNED_ACLS.contains(cannedAcl)) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
+        } else {
+            throw invalidCannedAcl(cannedAcl);
+        }
+    }
+
+    /** The storage class an object is written with, or null for STANDARD. */
+    @Nullable
+    private static StorageClass parseStorageClass(
+            @Nullable String storageClass) {
+        if (storageClass == null || storageClass.equalsIgnoreCase("STANDARD")) {
+            return null;
+        }
+        try {
+            return StorageClass.valueOf(storageClass);
+        } catch (IllegalArgumentException iae) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_STORAGE_CLASS, iae);
+        }
     }
 
     /**
@@ -4903,14 +7316,59 @@ public class S3ProxyHandler {
                 throw new S3ProxyException(S3ErrorCode.BAD_DIGEST);
             }
         }
+        // The form's spelling of the header a PUT is held to.  A policy can
+        // only compare the field with the digest it pins, so whether the
+        // payload has that digest is answered here or nowhere.
+        String contentMD5 = fields.get("content-md5");
+        if (contentMD5 != null) {
+            byte[] expected;
+            try {
+                expected = Base64.getDecoder().decode(contentMD5);
+            } catch (IllegalArgumentException iae) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_DIGEST, iae);
+            }
+            if (expected.length != MD5.LENGTH) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_DIGEST);
+            }
+            if (!MessageDigest.isEqual(expected, MD5.hash(payload))) {
+                throw new S3ProxyException(S3ErrorCode.BAD_DIGEST);
+            }
+        }
 
         var putRequest = PutObjectRequest.builder()
                 .bucket(containerName)
                 .key(blobName)
                 .contentLength((long) payload.length);
-        if (contentType != null) {
+        if (!Strings.isNullOrEmpty(contentType)) {
             putRequest.contentType(contentType);
         }
+        // The other headers a PUT describes its object with are form fields
+        // here, and are stored as handlePutBlob stores them.  The policy has
+        // already judged them, so dropping one leaves a condition satisfied
+        // by a value nothing kept: a policy that pins Content-Disposition to
+        // attachment would have its uploads served inline.
+        putRequest.cacheControl(fields.get("cache-control"))
+                .contentDisposition(fields.get("content-disposition"))
+                .contentEncoding(fields.get("content-encoding"))
+                .contentLanguage(fields.get("content-language"));
+        String expires = fields.get("expires");
+        if (expires != null) {
+            // Parsed as Jetty parses the Expires header of a PUT, and, as
+            // there, text that is no date is accepted and stored as no
+            // Expires: S3 takes any, and the stores keep an instant.
+            long expiresMillis = HttpDateTime.parseToEpoch(expires);
+            if (expiresMillis != -1) {
+                putRequest.expires(Instant.ofEpochMilli(expiresMillis));
+            }
+        }
+        // The canned ACL goes by its own name in a form, where S3 ignores an
+        // x-amz-acl field and takes an empty acl for none.
+        if (parseObjectAcl(Strings.emptyToNull(fields.get("acl"))) ==
+                ObjectCannedACL.PUBLIC_READ) {
+            putRequest.acl(ObjectCannedACL.PUBLIC_READ);
+        }
+        putRequest.storageClass(parseStorageClass(
+                fields.get(AwsHttpHeaders.STORAGE_CLASS)));
         // The form's encryption fields ride the way the header family does
         // on a PUT: the backend performs the encryption and judges the
         // values.  A store that cannot encrypt refuses them here the way
@@ -4941,8 +7399,8 @@ public class S3ProxyHandler {
             putRequest.serverSideEncryption(serverSideEncryption)
                     .ssekmsKeyId(ssekmsKeyId)
                     .ssekmsEncryptionContext(ssekmsContext)
-                    .bucketKeyEnabled(bucketKeyEnabled == null ? null :
-                            Boolean.valueOf(bucketKeyEnabled))
+                    .bucketKeyEnabled(
+                            parseBucketKeyEnabled(bucketKeyEnabled))
                     .sseCustomerAlgorithm(customerAlgorithm)
                     .sseCustomerKey(customerKey)
                     .sseCustomerKeyMD5(customerKeyMD5);
@@ -4950,8 +7408,13 @@ public class S3ProxyHandler {
         var userMetadata = new TreeMap<String, String>();
         for (var entry : fields.entrySet()) {
             if (entry.getKey().startsWith(USER_METADATA_PREFIX)) {
-                userMetadata.put(entry.getKey().substring(
-                        USER_METADATA_PREFIX.length()), entry.getValue());
+                String key = entry.getKey().substring(
+                        USER_METADATA_PREFIX.length());
+                // reserved for the validated checksum persisted below
+                if (!startsWithIgnoreCase(key,
+                        FlexChecksum.METADATA_PREFIX)) {
+                    userMetadata.put(key, entry.getValue());
+                }
             }
         }
         if (checksum != null && checksumValue != null) {
@@ -5012,8 +7475,10 @@ public class S3ProxyHandler {
                         writer);
                 xml.writeStartDocument();
                 xml.writeStartElement("PostResponse");
-                writeSimpleElement(xml, "Location",
-                        request.getRequestURL() + "/" +
+                // a form may post to the bucket with a slash or without
+                String bucketUrl = request.getRequestURL().toString();
+                writeSimpleElement(xml, "Location", bucketUrl +
+                        (bucketUrl.endsWith("/") ? "" : "/") +
                         urlEscaper.escape(blobName));
                 writeSimpleElement(xml, "Bucket", containerName);
                 writeSimpleElement(xml, "Key", blobName);
@@ -5047,7 +7512,10 @@ public class S3ProxyHandler {
             }
         }
         String checksumType = request.getHeader(AwsHttpHeaders.CHECKSUM_TYPE);
-        boolean fullObject = false;
+        // An algorithm with no composite form, CRC64NVME, defaults to
+        // describing the whole object.
+        boolean fullObject = mpuAlgorithm != null &&
+                !mpuAlgorithm.supportsComposite();
         if (checksumType != null) {
             if (checksumType.equalsIgnoreCase("FULL_OBJECT")) {
                 if (mpuAlgorithm == null || !mpuAlgorithm.supportsFullObject()) {
@@ -5061,6 +7529,12 @@ public class S3ProxyHandler {
             } else if (!checksumType.equalsIgnoreCase("COMPOSITE")) {
                 throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
                         "Checksum type provided is unsupported.");
+            } else if (mpuAlgorithm != null &&
+                    !mpuAlgorithm.supportsComposite()) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                        "The COMPOSITE checksum type cannot be used with" +
+                        " the " + mpuAlgorithm.lower() +
+                        " checksum algorithm.");
             }
         }
 
@@ -5068,6 +7542,7 @@ public class S3ProxyHandler {
         var createRequest = CreateMultipartUploadRequest.builder()
                 .bucket(containerName)
                 .key(blobName)
+                .tagging(request.getHeader(AwsHttpHeaders.TAGGING))
                 .cacheControl(contentHeaders.cacheControl())
                 .contentDisposition(contentHeaders.contentDisposition())
                 .contentEncoding(contentHeaders.contentEncoding())
@@ -5088,6 +7563,11 @@ public class S3ProxyHandler {
                         AwsHttpHeaders.SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY))
                 .sseCustomerKeyMD5(request.getHeader(AwsHttpHeaders
                         .SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5));
+        createRequest.objectLockMode(
+                request.getHeader(AwsHttpHeaders.OBJECT_LOCK_MODE))
+                .objectLockRetainUntilDate(parseRetainUntilDate(request))
+                .objectLockLegalHoldStatus(request.getHeader(
+                        AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD));
 
         StorageClass parsedStorageClass = null;
         String storageClass = request.getHeader(AwsHttpHeaders.STORAGE_CLASS);
@@ -5102,17 +7582,6 @@ public class S3ProxyHandler {
             }
         }
 
-        String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
-        String blobStoreType = getBlobStoreType(blobStore);
-
-        // Azure only supports If-None-Match: *, not If-Match: *
-        // Handle If-Match: * manually for the azureblob provider.
-        // Note: this is a non-atomic operation (HEAD then PUT).
-        if (ifMatch != null && ifMatch.equals("*") &&
-                blobStoreType.equals("azureblob")) {
-            var unused = blobStore.blobMetadata(containerName, blobName);
-        }
-
         ObjectCannedACL access;
         String cannedAcl = request.getHeader(AwsHttpHeaders.ACL);
         if (cannedAcl == null || cannedAcl.equalsIgnoreCase("private")) {
@@ -5122,8 +7591,7 @@ public class S3ProxyHandler {
         } else if (CANNED_ACLS.contains(cannedAcl)) {
             throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
         } else {
-            response.sendError(HttpServletResponse.SC_BAD_REQUEST);
-            return;
+            throw invalidCannedAcl(cannedAcl);
         }
         if (access == ObjectCannedACL.PUBLIC_READ) {
             createRequest.acl(ObjectCannedACL.PUBLIC_READ);
@@ -5142,42 +7610,6 @@ public class S3ProxyHandler {
 
         MultipartUpload mpu = blobStore.initiateMultipartUpload(
                 createRequest.build());
-
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore))) {
-            var stubMetadata = new LinkedHashMap<>(
-                    contentHeaders.userMetadata());
-            if (mpuAlgorithm != null) {
-                // Remember the choice, since the completion request does not
-                // restate it and the two types are computed differently.
-                // Composite is recorded as deliberately as full object: it is
-                // what an upload that named an algorithm and no type asked
-                // for, and without it the completion has only the shape of
-                // the value the client sends to go on, which does not say.
-                stubMetadata.put(MpuChecksums.TYPE_METADATA_KEY,
-                        fullObject ? MpuChecksums.FULL_OBJECT :
-                                MpuChecksums.COMPOSITE);
-            }
-            var stub = PutObjectRequest.builder()
-                    .bucket(containerName)
-                    .key(multipartStubName(mpu.id()))
-                    .contentLength(0L)
-                    .cacheControl(contentHeaders.cacheControl())
-                    .contentDisposition(contentHeaders.contentDisposition())
-                    .contentEncoding(contentHeaders.contentEncoding())
-                    .contentLanguage(contentHeaders.contentLanguage())
-                    .contentType(contentHeaders.contentType())
-                    .expires(contentHeaders.expires())
-                    .metadata(stubMetadata);
-            if (parsedStorageClass != null) {
-                stub.storageClass(parsedStorageClass);
-            }
-            if (access == ObjectCannedACL.PUBLIC_READ) {
-                stub.acl(ObjectCannedACL.PUBLIC_READ);
-            }
-            blobStore.putBlob(stub.build(),
-                    new ByteArrayInputStream(new byte[0]));
-        }
 
         response.setCharacterEncoding(UTF_8);
         addCorsResponseHeader(request, response);
@@ -5225,145 +7657,211 @@ public class S3ProxyHandler {
         // meaning, even when the completion would fail for other reasons.
         MpuChecksums.validateHeaderValues(request);
 
-        CompleteMultipartUploadRequest cmu = readXmlBody(
-                is, CompleteMultipartUploadRequest.class);
-
-        CreateMultipartUploadRequest carrierRequest;
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore))) {
-            String stubName = multipartStubName(uploadId);
-            HeadObjectResponse stubHead = blobStore.blobMetadataIfPresent(
-                    containerName, stubName);
-            if (stubHead == null) {
-                if (respondAlreadyCompleted(request, response, blobStore,
-                        containerName, blobName, cmu)) {
-                    return;
-                }
-                // the stub is the only record that the upload exists
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-            }
-            ObjectCannedACL access = blobStore.getBlobAccess(containerName,
-                    stubName);
-            carrierRequest = toCarrierRequest(containerName, blobName,
-                    stubHead)
-                    .acl(access)
-                    .build();
-        } else {
-            carrierRequest = CreateMultipartUploadRequest.builder()
-                    .bucket(containerName)
-                    .key(blobName)
-                    .build();
+        // The header states the finished object's checksum, and may be all
+        // of a presigned completion that its signer pinned.  A store that
+        // keeps no part checksums and cannot show S3Proxy its parts --
+        // google-cloud-storage, openstack-swift -- could only be compared
+        // with the digests the request's own XML names, which hold the object
+        // to nothing, so the header is refused there rather than accepted
+        // unverified.
+        boolean readsParts = blobStore.readsMultipartParts();
+        FlexChecksum headerAlgorithm = MpuChecksums.headerAlgorithm(request);
+        if (headerAlgorithm != null &&
+                !(readsParts && blobStore.keepsMultipartPartContent()) &&
+                !blobStore.judgesCompletionChecksum()) {
+            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
+                    "This storage backend cannot verify " +
+                    headerAlgorithm.header() + " on" +
+                    " CompleteMultipartUpload.");
         }
-        final MultipartUpload mpu = new MultipartUpload(uploadId,
-                carrierRequest);
 
+        // Its x-amz-checksum-* headers describe the object, not this body,
+        // so only Content-MD5 is held to it.
+        byte[] body = readBoundedBody(is);
+        validateContentMD5(request, body);
+        CompleteMultipartUploadRequest cmu = readXmlBody(
+                body, CompleteMultipartUploadRequest.class);
+        if (cmu.parts() != null) {
+            for (CompleteMultipartUploadRequest.Part part : cmu.parts()) {
+                // S3 answers MalformedXML for a part without an ETag
+                // element; an empty one names a part that is not there.
+                if (part.eTag() == null) {
+                    throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
+                }
+            }
+        }
+
+        // What the upload was created with is the store's to keep and to
+        // give the object it assembles.
+        final MultipartUpload mpu = reconstructedMpu(containerName, blobName,
+                uploadId);
+
+        // The parts are judged below, by their ETags and where a checksum
+        // is asserted by their content, and only then assembled by the
+        // store.  Both have to see the same parts, so none may be replaced
+        // from here until the completion has been answered.
+        var hold = blobStore.holdMultipartParts(uploadId);
+        try {
+            completeHeldMultipartUpload(request, response, blobStore,
+                    containerName, blobName, uploadId, cmu, mpu,
+                    readsParts, headerAlgorithm);
+        } finally {
+            hold.close();
+        }
+    }
+
+    /**
+     * Completes an upload, handing the store the listing its parts were
+     * judged by when there is one.
+     */
+    private static CompleteMultipartUploadResponse complete(
+            BlobStore blobStore, MultipartUpload mpu,
+            software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest
+                    request,
+            @Nullable MultipartListing listing) {
+        return listing == null ?
+                blobStore.completeMultipartUpload(mpu, request) :
+                blobStore.completeListedMultipartUpload(mpu, request, listing);
+    }
+
+    /**
+     * Whether a store's failure says the upload is not there.  The stores
+     * answer with S3Exceptions.noSuchUpload, an S3Exception carrying the
+     * code, rather than the SDK's subclass for it.
+     */
+    private static boolean isNoSuchUpload(AwsServiceException e) {
+        return e instanceof NoSuchKeyException ||
+                e instanceof NoSuchUploadException ||
+                "NoSuchUpload".equals(S3Exceptions.errorCodeOrStatus(e));
+    }
+
+    /**
+     * Whether the store lists an upload of this key as in progress.  The
+     * key is the first that begins with itself, so its uploads lead the
+     * listing.
+     */
+    private static boolean isUploadOpen(BlobStore blobStore,
+            String containerName, String blobName, String uploadId) {
+        String keyMarker = null;
+        String uploadIdMarker = null;
+        while (true) {
+            var page = blobStore.listMultipartUploads(
+                    ListMultipartUploadsRequest.builder()
+                            .bucket(containerName)
+                            .prefix(blobName)
+                            .keyMarker(keyMarker)
+                            .uploadIdMarker(uploadIdMarker)
+                            .build());
+            for (var upload : page.uploads()) {
+                if (!blobName.equals(upload.key())) {
+                    return false;
+                }
+                if (uploadId.equals(upload.uploadId())) {
+                    return true;
+                }
+            }
+            if (!Boolean.TRUE.equals(page.isTruncated())) {
+                return false;
+            }
+            keyMarker = page.nextKeyMarker();
+            uploadIdMarker = page.nextUploadIdMarker();
+        }
+    }
+
+    /** Completes an upload whose parts the caller holds as they are. */
+    private void completeHeldMultipartUpload(HttpServletRequest request,
+            HttpServletResponse response, final BlobStore blobStore,
+            String containerName, String blobName, String uploadId,
+            CompleteMultipartUploadRequest cmu, final MultipartUpload mpu,
+            boolean readsParts, @Nullable FlexChecksum headerAlgorithm)
+            throws IOException {
         final List<CompletedPart> parts = new ArrayList<>();
         var listedPartSizes = new HashMap<Integer, Long>();
-        String blobStoreType = getBlobStoreType(blobStore);
-        if (blobStoreType.equals("azureblob") ||
-                blobStoreType.equals("google-cloud-storage")) {
-            Map<Integer, Part> partsByListing;
+        // What the parts were judged by, handed on to the store, which may
+        // complete from what it read for it rather than read it again.
+        MultipartListing listing = null;
+        boolean storeJudgesParts = blobStore.judgesCompletionParts();
+        if (storeJudgesParts) {
+            // The store lists the parts itself to complete the upload, and
+            // judges them against the request as it does: listing them here
+            // first would cost a request per thousand parts to reach the
+            // verdict the store reaches anyway.  So the parts go on as the
+            // client named them, checksums and all, after only the checks
+            // that need nothing but the request.
+            if (cmu.parts() != null) {
+                for (CompleteMultipartUploadRequest.Part part :
+                        partsInOrder(uploadId, cmu.parts()).values()) {
+                    var completed = CompletedPart.builder()
+                            .partNumber(part.partNumber())
+                            .eTag(part.eTag());
+                    for (FlexChecksum algorithm : FlexChecksum.values()) {
+                        String value = algorithm.value(part);
+                        if (value != null) {
+                            algorithm.setOn(completed, value);
+                        }
+                    }
+                    parts.add(completed.build());
+                }
+            }
+        } else {
             try {
-                partsByListing =
-                    blobStore.listMultipartUpload(mpu).stream().collect(
-                            Collectors.toMap(
-                                    part -> part.partNumber(),
-                                    part -> part));
-            } catch (NoSuchKeyException | NoSuchUploadException e) {
-                // these backends recognize an upload id they never minted
+                listing = blobStore.listMultipartUploadForCompletion(mpu);
+            } catch (AwsServiceException e) {
+                if (!isNoSuchUpload(e)) {
+                    throw e;
+                }
+                // A store may know an upload only while it is open, or
+                // recognize an id it never minted, so a completion it has
+                // already finished can answer either way.
                 if (respondAlreadyCompleted(request, response, blobStore,
                         containerName, blobName, cmu)) {
                     return;
                 }
                 throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD, e);
             }
+            var partsByListing = listing.parts().stream().collect(
+                    Collectors.toMap(
+                            part -> part.partNumber(),
+                            part -> part));
             if (partsByListing.isEmpty()) {
                 if (respondAlreadyCompleted(request, response, blobStore,
                         containerName, blobName, cmu)) {
                     return;
                 }
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-            }
-            if (cmu.parts() != null) {
-                // Sort by part number and deduplicate (last occurrence wins)
-                // before validating, so a resent part is checked against the
-                // ETag the client kept for its final upload.
-                SortedMap<Integer, CompleteMultipartUploadRequest.Part>
-                        requestParts = new TreeMap<>();
-                for (CompleteMultipartUploadRequest.Part part : cmu.parts()) {
-                    if (part.partNumber() < 1 || part.partNumber() > 10_000) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_PART_ORDER,
-                                "Part numbers must be positive integers.");
-                    }
-                    requestParts.put(part.partNumber(), part);
-                }
-                for (CompleteMultipartUploadRequest.Part part :
-                        requestParts.values()) {
-                    Part uploadedPart = partsByListing.get(
-                            part.partNumber());
-                    if (uploadedPart == null) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_PART);
-                    }
-                    // Validate the client-supplied ETag against the uploaded
-                    // part when the backend reports one (azureblob returns
-                    // an empty ETag and is left unvalidated).
-                    String uploadedETag = uploadedPart.eTag();
-                    if (uploadedETag != null && !uploadedETag.isEmpty() &&
-                            !equalsIgnoringSurroundingQuotes(
-                                    uploadedETag, part.eTag())) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_PART);
-                    }
-                    listedPartSizes.put(uploadedPart.partNumber(),
-                            uploadedPart.size());
-                    parts.add(CompletedPart.builder()
-                            .partNumber(uploadedPart.partNumber())
-                            .eTag(uploadedPart.eTag())
-                            .build());
+                // Some stores list no parts for an upload that is gone, too.
+                // One still open is judged below like any other: the part
+                // the request names is not there.
+                if (!isUploadOpen(blobStore, containerName, blobName,
+                        uploadId)) {
+                    throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
                 }
             }
-        } else {
-            var partsByListing =
-                blobStore.listMultipartUpload(mpu).stream().collect(
-                        Collectors.toMap(
-                                part -> part.partNumber(),
-                                part -> part));
-            if (partsByListing.isEmpty()) {
-                if (respondAlreadyCompleted(request, response, blobStore,
-                        containerName, blobName, cmu)) {
-                    return;
-                }
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-            }
-            // use TreeMap to sort by part number and deduplicate (last wins)
             SortedMap<Integer, CompleteMultipartUploadRequest.Part>
-                    requestParts = new TreeMap<>();
-            if (cmu.parts() != null) {
-                for (CompleteMultipartUploadRequest.Part part : cmu.parts()) {
-                    if (part.partNumber() < 1 || part.partNumber() > 10_000) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_PART_ORDER,
-                                "Part numbers must be positive integers.");
-                    }
-                    requestParts.put(part.partNumber(), part);
-                }
-            }
+                    requestParts = cmu.parts() == null ? new TreeMap<>() :
+                            partsInOrder(uploadId, cmu.parts());
             FlexChecksum partAlgorithm = MpuChecksums.algorithm(cmu);
 
             for (var it = requestParts.entrySet().iterator(); it.hasNext();) {
                 var entry = it.next();
                 Part part = partsByListing.get(entry.getKey());
                 if (part == null) {
-                    throw new S3ProxyException(S3ErrorCode.INVALID_PART);
+                    throw invalidPart(uploadId, entry.getValue());
                 }
                 Long partSize = part.size();
+                long minimumPartSize = Math.max(5 * 1024 * 1024,
+                        blobStore.getMinimumMultipartPartSize());
                 if (it.hasNext() && partSize != null && partSize != -1 &&
-                        (partSize < 5 * 1024 * 1024 || partSize <
-                                blobStore.getMinimumMultipartPartSize())) {
-                    throw new S3ProxyException(S3ErrorCode.ENTITY_TOO_SMALL);
+                        partSize < minimumPartSize) {
+                    throw entityTooSmall(entry.getValue(), partSize,
+                            minimumPartSize);
                 }
-                if (part.eTag() != null &&
-                        !equalsIgnoringSurroundingQuotes(part.eTag(),
-                                entry.getValue().eTag())) {
-                    throw new S3ProxyException(S3ErrorCode.INVALID_PART);
+                // A store that lists no ETag for a part -- Azure's block
+                // list carries none -- leaves the client's unchecked.
+                String listedETag = part.eTag();
+                if (listedETag != null && !listedETag.isEmpty() &&
+                        !equalsIgnoringSurroundingQuotes(listedETag,
+                                requireNonNull(entry.getValue().eTag()))) {
+                    throw invalidPart(uploadId, entry.getValue());
                 }
                 listedPartSizes.put(entry.getKey(), partSize);
                 var completed = CompletedPart.builder()
@@ -5392,6 +7890,32 @@ public class S3ProxyHandler {
             throw new S3ProxyException(S3ErrorCode.MALFORMED_X_M_L);
         }
 
+        // The size the caller expects the object to have, which the CRT
+        // behind aws s3 cp states on every completion; refused as an unknown
+        // header, every upload it made failed.  As on S3, a completion whose
+        // parts come to another size is refused.  A store that reports no
+        // size for some part cannot be held to it here, and aws-s3 is handed
+        // it to judge as well.
+        Long mpuObjectSize = parseMpuObjectSize(request);
+        if (mpuObjectSize != null) {
+            long total = 0;
+            boolean known = true;
+            for (CompletedPart part : parts) {
+                Long size = listedPartSizes.get(part.partNumber());
+                if (size == null || size < 0) {
+                    known = false;
+                    break;
+                }
+                total += size;
+            }
+            if (known && total != mpuObjectSize) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                        "The provided 'x-amz-mp-object-size' header value " +
+                        mpuObjectSize + " does not match what was" +
+                        " computed: " + total);
+            }
+        }
+
         // Hand the condition to the store, which resolves it as it publishes
         // the object.  Checking it here instead would only hold while nothing
         // else writes the same key, which is what the caller is guarding
@@ -5399,66 +7923,68 @@ public class S3ProxyHandler {
         String ifMatch = request.getHeader(HttpHeaders.IF_MATCH);
         String ifNoneMatch = request.getHeader(HttpHeaders.IF_NONE_MATCH);
         if (ifMatch != null || ifNoneMatch != null) {
-            if (!Quirks.NATIVE_CONDITIONAL_COMPLETE.contains(blobStoreType)) {
-                throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                        "Conditional writes are not supported by this" +
-                        " backend.");
-            }
-            ifMatch = settleIfMatch(blobStore, blobStoreType, containerName,
-                    blobName, ifMatch);
-            if (Quirks.NATIVE_IF_NONE_MATCH.contains(blobStoreType) &&
-                    ifMatch != null) {
-                // the nio2 stores resolve If-None-Match while writing but
-                // have no compare-and-swap for an ETag, so If-Match stays a
-                // check followed by a write, bounded by this process
-                checkConditionalWrite(blobStore.blobMetadataIfPresent(
-                        containerName, blobName), ifMatch,
-                        /*ifNoneMatch=*/ null);
-                ifMatch = null;
-            }
+            blobStore.checkWriteConditions(ConditionalWrite.COMPLETE,
+                    ifMatch, ifNoneMatch);
+            ifMatch = settleIfMatch(blobStore, containerName, blobName,
+                    ifMatch);
         }
         final String completeIfMatch = ifMatch;
         final String completeIfNoneMatch = ifNoneMatch;
 
-        boolean requiresStub = Quirks.MULTIPART_REQUIRES_STUB.contains(
-                blobStoreType);
         MpuChecksums.Result mpuChecksum = null;
-        FlexChecksum mpuAlgorithm =
-                cmu == null ? null : MpuChecksums.algorithm(cmu);
-        if (cmu != null && mpuAlgorithm != null) {
+        FlexChecksum mpuAlgorithm = MpuChecksums.algorithm(request, cmu);
+        if (mpuAlgorithm == null && listing != null) {
+            // S3 holds a completion that names no checksum to the algorithm
+            // its upload was created with: a full-object one is computed
+            // all the same, which is what aws s3 cp relies on, and a
+            // composite one is refused for the part checksums it leaves out.
+            mpuAlgorithm = listing.checksumAlgorithm();
+            if (mpuAlgorithm == null) {
+                mpuAlgorithm = blobStore.multipartChecksumAlgorithm(mpu);
+            }
+        }
+        // A store that judges the parts answers with the checksum it made of
+        // them, taken from its response below.
+        if (mpuAlgorithm != null && !storeJudgesParts) {
             // S3 computes the checksum from the values recorded when the
-            // parts were uploaded, ignoring the ones the completion request
-            // asserts beyond their presence.  Stub backends store parts as
-            // hidden blobs, so recover the true per-part checksums from the
-            // part content; other backends fall back to the asserted values
-            // and to the part sizes the backend reports.
+            // parts were uploaded, and holds the ones the completion request
+            // asserts to them.  Where the store reads its parts back, recover
+            // the true per-part checksums from the part content; other
+            // backends fall back to the asserted values and to the
+            // part sizes the backend reports, and a header is only taken
+            // where the store judges it too.
+            ChecksumType recordedType = listing != null ?
+                    listing.checksumType() : null;
+            boolean fullObject = MpuChecksums.fullObjectUpload(
+                    recordedType != null ? recordedType :
+                            blobStore.multipartChecksumType(mpu),
+                    request, mpuAlgorithm);
+            // What the request alone refuses is refused before the parts
+            // are read: the pass that hashes them costs the whole upload,
+            // on a request that was bound to fail.
+            if (!fullObject) {
+                MpuChecksums.requirePartChecksums(cmu, mpuAlgorithm);
+            }
             Map<Integer, MpuChecksums.PartChecksum> partChecksums =
-                    requiresStub ?
-                    MpuChecksums.hashPartContents(blobStore, containerName,
-                            blobName, uploadId, mpuAlgorithm, cmu) :
+                    readsParts ?
+                    MpuChecksums.hashPartContents(blobStore, mpu,
+                            mpuAlgorithm, cmu) :
                     null;
             mpuChecksum = MpuChecksums.compute(request, cmu, mpuAlgorithm,
-                    partChecksums, listedPartSizes,
-                    MpuChecksums.fullObjectUpload(carrierRequest.metadata(),
-                            request, mpuAlgorithm));
+                    partChecksums, listedPartSizes, fullObject);
         }
 
-        // Persist the composite checksum onto the final object for stub
-        // backends, which build the completed blob's metadata from the
-        // MultipartUpload passed to completeMultipartUpload.
-        CreateMultipartUploadRequest completeCarrier = carrierRequest;
-        if (mpuChecksum != null && requiresStub) {
-            var userMetadata = new LinkedHashMap<>(carrierRequest.metadata());
-            // the upload's bookkeeping does not belong on the object; the
-            // stored value's shape already says which type it is
-            userMetadata.remove(MpuChecksums.TYPE_METADATA_KEY);
-            userMetadata.put(mpuChecksum.algorithm().metadataKey(),
-                    mpuChecksum.value());
-            completeCarrier = carrierRequest.toBuilder()
-                    .metadata(userMetadata).build();
-        }
-        final MultipartUpload completeMpu = new MultipartUpload(uploadId,
-                completeCarrier);
+        // Persist a composite made from the parts' content onto the final
+        // object: the stores that read their parts back add the metadata of
+        // the MultipartUpload passed to completeMultipartUpload to what the
+        // upload was created with.
+        final MultipartUpload completeMpu = mpuChecksum != null &&
+                readsParts ?
+                new MultipartUpload(uploadId, mpu.request().toBuilder()
+                        .metadata(Map.of(mpuChecksum.algorithm().metadataKey(),
+                                mpuChecksum.value()))
+                        .build()) :
+                mpu;
 
         // The condition rides on the completion request, since completion is
         // the write that has to honour it.
@@ -5470,6 +7996,16 @@ public class S3ProxyHandler {
                 .multipartUpload(CompletedMultipartUpload.builder()
                         .parts(parts)
                         .build())
+                .mpuObjectSize(mpuObjectSize)
+                .applyMutation(builder -> {
+                    // for a store that judges the object's checksum itself
+                    if (headerAlgorithm != null) {
+                        headerAlgorithm.setOn(builder, requireNonNull(
+                                request.getHeader(headerAlgorithm.header())));
+                        builder.checksumType(request.getHeader(
+                                AwsHttpHeaders.CHECKSUM_TYPE));
+                    }
+                })
                 .ifMatch(completeIfMatch)
                 .ifNoneMatch(completeIfNoneMatch)
                 // The completion must present the create-time customer key
@@ -5489,13 +8025,24 @@ public class S3ProxyHandler {
         // less than answering 412 where S3 answers 412.  A versioning store
         // completes synchronously for the same reason: the version it mints
         // is a response header, unsendable once the prolog is out.
+        // So does a store that judges the parts, or the object's checksum,
+        // since that is where a completion naming the wrong ones is
+        // refused, and the checksum it answers with is a response header.
+        final MultipartListing completeListing = listing;
         CompleteMultipartUploadResponse syncResult = null;
+        boolean storeJudgesChecksum = blobStore.judgesCompletionChecksum();
         if (completeIfMatch != null || completeIfNoneMatch != null ||
-                blobStore.supportsVersioning()) {
-            syncResult = blobStore.completeMultipartUpload(completeMpu,
-                    sdkComplete);
-            if (Quirks.MULTIPART_REQUIRES_STUB.contains(blobStoreType)) {
-                removeMultipartStub(blobStore, containerName, uploadId);
+                blobStore.supportsVersioning() || storeJudgesParts ||
+                storeJudgesChecksum) {
+            syncResult = complete(blobStore, completeMpu, sdkComplete,
+                    completeListing);
+            MpuChecksums.Result answered = completionChecksum(syncResult);
+            if (storeJudgesParts) {
+                mpuChecksum = answered;
+            } else if (storeJudgesChecksum && answered != null) {
+                // made from the part checksums the store recorded, where
+                // the one above trusts those the request names
+                mpuChecksum = answered;
             }
         }
         final CompleteMultipartUploadResponse completedResult =
@@ -5541,16 +8088,20 @@ public class S3ProxyHandler {
             final var result =
                     new AtomicReference<@Nullable CompleteMultipartUploadResponse>(
                     completedResult);
-            final AtomicReference<RuntimeException> exception =
+            final AtomicReference<Throwable> exception =
                     new AtomicReference<>();
             var thread = new Thread() {
                 @Override
                 public void run() {
                     try {
-                        result.set(blobStore.completeMultipartUpload(
-                                completeMpu, sdkComplete));
-                    } catch (RuntimeException re) {
-                        exception.set(re);
+                        result.set(complete(blobStore, completeMpu,
+                                sdkComplete, completeListing));
+                    } catch (Throwable t) {
+                        // An Error as well: one that escaped would end the
+                        // thread with nothing recorded, and the success
+                        // document below would go out for an object never
+                        // assembled -- which every SDK takes for success.
+                        exception.set(t);
                     }
                 }
             };
@@ -5583,13 +8134,45 @@ public class S3ProxyHandler {
                 // failure cannot be signaled through the status code.  Write
                 // an <Error> body -- as S3 does for a late completion failure
                 // -- rather than truncating the response by rethrowing.
-                logger.error("completeMultipartUpload failed after the " +
-                        "response was committed", exception.get());
+                // The store's own answer when it gave one: NoSuchUpload or
+                // InvalidPart is the caller's to act on, where InternalError
+                // is retried by every SDK.
+                String lateCode = S3ErrorCode.INTERNAL_ERROR.getErrorCode();
+                String lateMessage = S3ErrorCode.INTERNAL_ERROR.getMessage();
+                AwsServiceException storeError = Throwables.getCausalChain(
+                        exception.get()).stream()
+                        .filter(AwsServiceException.class::isInstance)
+                        .map(AwsServiceException.class::cast)
+                        .findFirst()
+                        .orElse(null);
+                String storeCode = storeError == null ? null :
+                        S3Exceptions.errorCodeOrStatus(storeError);
+                if (storeError != null && storeCode != null) {
+                    // As the Jetty handler logs a store's failure answered
+                    // before the response was committed: a 5xx is the
+                    // operator's to see, a refusal of the request is not.
+                    if (storeError.statusCode() >= 500 &&
+                            storeError.statusCode() !=
+                                    HttpServletResponse.SC_NOT_IMPLEMENTED) {
+                        logger.warn("completeMultipartUpload failed after" +
+                                " the response was committed",
+                                exception.get());
+                    } else {
+                        logger.debug("completeMultipartUpload failed after" +
+                                " the response was committed",
+                                exception.get());
+                    }
+                    lateCode = storeCode;
+                    var details = storeError.awsErrorDetails();
+                    lateMessage = errorMessageOf(storeCode,
+                            details == null ? null : details.errorMessage());
+                } else {
+                    logger.error("completeMultipartUpload failed after the " +
+                            "response was committed", exception.get());
+                }
                 xml.writeStartElement("Error");
-                writeSimpleElement(xml, "Code",
-                        S3ErrorCode.INTERNAL_ERROR.getErrorCode());
-                writeSimpleElement(xml, "Message",
-                        S3ErrorCode.INTERNAL_ERROR.getMessage());
+                writeSimpleElement(xml, "Code", lateCode);
+                writeSimpleElement(xml, "Message", lateMessage);
                 String requestId = response.getHeader(
                         AwsHttpHeaders.REQUEST_ID);
                 if (requestId == null) {
@@ -5599,12 +8182,6 @@ public class S3ProxyHandler {
                 xml.writeEndElement();
                 xml.flush();
                 return;
-            }
-
-            if (completedResult == null &&
-                    Quirks.MULTIPART_REQUIRES_STUB.contains(
-                            getBlobStoreType(blobStore))) {
-                removeMultipartStub(blobStore, containerName, uploadId);
             }
 
             xml.writeStartElement("CompleteMultipartUploadResult");
@@ -5636,6 +8213,90 @@ public class S3ProxyHandler {
         } catch (XMLStreamException xse) {
             throw new IOException(xse);
         }
+    }
+
+    /**
+     * The parts a completion names, by number, refusing them as S3 does.
+     * Verified against AWS:
+     *
+     * <ul>
+     * <li>a part number below 1 anywhere in the list is InvalidArgument,
+     * ahead of the order: [0], [0,1], [1,0], [2,0] and [-1];
+     * <li>a list not in strictly ascending order is InvalidPartOrder, a
+     * part out of order or named twice: [2,1], [1,1], [1,1,2], [1,2,2] and
+     * [10001,1];
+     * <li>no upper bound: part 10001 is only a part never uploaded, which
+     * the caller refuses InvalidPart in list order, after an earlier part
+     * found too small.
+     * </ul>
+     *
+     * <p>The list was sorted and its duplicates dropped, so a completion S3
+     * refuses succeeded, assembling an order the client never sent, and
+     * every number outside 1 to 10,000 was InvalidPartOrder.  Jackson reads
+     * the list in document order.
+     */
+    private static SortedMap<Integer, CompleteMultipartUploadRequest.Part>
+            partsInOrder(String uploadId,
+                    Collection<CompleteMultipartUploadRequest.Part> parts)
+            throws S3ProxyException {
+        for (CompleteMultipartUploadRequest.Part part : parts) {
+            if (part.partNumber() < 1) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                        "PartNumber must be >= 1", /*cause=*/ null,
+                        ImmutableMap.of(
+                                "ArgumentName", "PartNumber",
+                                "ArgumentValue",
+                                String.valueOf(part.partNumber())));
+            }
+        }
+        SortedMap<Integer, CompleteMultipartUploadRequest.Part> inOrder =
+                new TreeMap<>();
+        int previous = 0;
+        for (CompleteMultipartUploadRequest.Part part : parts) {
+            int partNumber = part.partNumber();
+            if (partNumber <= previous) {
+                throw new S3ProxyException(S3ErrorCode.INVALID_PART_ORDER,
+                        S3ErrorCode.INVALID_PART_ORDER.getMessage(),
+                        /*cause=*/ null, ImmutableMap.of("UploadId", uploadId));
+            }
+            previous = partNumber;
+            inOrder.put(partNumber, part);
+        }
+        return inOrder;
+    }
+
+    /**
+     * InvalidPart naming the part a completion listed, with the elements
+     * AWS adds after the message: the upload, and the part's number and
+     * ETag as the request gave them, unquoted.
+     */
+    private static S3ProxyException invalidPart(String uploadId,
+            CompleteMultipartUploadRequest.Part part) {
+        return new S3ProxyException(S3ErrorCode.INVALID_PART,
+                S3ErrorCode.INVALID_PART.getMessage(), /*cause=*/ null,
+                ImmutableMap.of(
+                        "UploadId", uploadId,
+                        "PartNumber", String.valueOf(part.partNumber()),
+                        "ETag", unquoteETag(Strings.nullToEmpty(
+                                part.eTag()))));
+    }
+
+    /**
+     * EntityTooSmall for a part other than the last, with the elements AWS
+     * adds after the message: the part's size, the least a part may be,
+     * and the part's number and ETag as the request gave them, unquoted.
+     */
+    private static S3ProxyException entityTooSmall(
+            CompleteMultipartUploadRequest.Part part, long size,
+            long minimumSize) {
+        return new S3ProxyException(S3ErrorCode.ENTITY_TOO_SMALL,
+                S3ErrorCode.ENTITY_TOO_SMALL.getMessage(), /*cause=*/ null,
+                ImmutableMap.of(
+                        "ProposedSize", String.valueOf(size),
+                        "MinSizeAllowed", String.valueOf(minimumSize),
+                        "PartNumber", String.valueOf(part.partNumber()),
+                        "ETag", unquoteETag(Strings.nullToEmpty(
+                                part.eTag()))));
     }
 
     /**
@@ -5675,6 +8336,22 @@ public class S3ProxyHandler {
     }
 
     /**
+     * The finished object's checksum a store that judged the completion
+     * answered with, or null where it gave none -- an upload begun without
+     * an algorithm.
+     */
+    private static MpuChecksums.@Nullable Result completionChecksum(
+            CompleteMultipartUploadResponse response) {
+        for (FlexChecksum algorithm : FlexChecksum.values()) {
+            String value = algorithm.value(response);
+            if (value != null) {
+                return new MpuChecksums.Result(algorithm, value);
+            }
+        }
+        return null;
+    }
+
+    /**
      * Repeat the result of a multipart upload that already completed, which
      * S3 allows so a client whose response was lost can retry.  s3proxy
      * keeps no record of a finished upload, so recognize the retry by the
@@ -5691,15 +8368,19 @@ public class S3ProxyHandler {
             return false;
         }
         HeadObjectResponse metadata = blobStore.blobMetadataIfPresent(
-                containerName, blobName);
+                HeadObjectRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .checksumMode(ChecksumMode.ENABLED)
+                        .build());
         if (metadata == null || metadata.eTag() == null ||
                 !equalsIgnoringSurroundingQuotes(expected, metadata.eTag())) {
             return false;
         }
 
-        // Prefer the composite persisted at completion; backends that
-        // cannot store it keep no record, so fall back to echoing the
-        // request's own value the way the first completion did.
+        // Report the checksum persisted at completion, and hold a header to
+        // it.  A store that keeps no record reports none: echoing the
+        // request's own value back would vouch for whatever it named.
         FlexChecksum checksum = null;
         String checksumValue = null;
         for (var entry : metadata.metadata().entrySet()) {
@@ -5713,14 +8394,28 @@ public class S3ProxyHandler {
                 }
             }
         }
+        FlexChecksum headerAlgorithm = MpuChecksums.headerAlgorithm(request);
         if (checksum == null) {
-            for (FlexChecksum candidate : FlexChecksum.values()) {
-                String value = request.getHeader(candidate.header());
-                if (value != null) {
-                    checksum = candidate;
-                    checksumValue = value;
-                    break;
-                }
+            // A store that keeps the checksum itself, as aws-s3 does,
+            // reports it for the object; asked only for the algorithm this
+            // request names, as the first completion was.
+            FlexChecksum asked = headerAlgorithm != null ? headerAlgorithm :
+                    MpuChecksums.algorithm(cmu);
+            if (asked != null && asked.value(metadata) != null) {
+                checksum = asked;
+                checksumValue = asked.value(metadata);
+            }
+        }
+        if (headerAlgorithm != null && checksum != null &&
+                checksumValue != null) {
+            String provided = requireNonNull(
+                    request.getHeader(headerAlgorithm.header()));
+            int dash = checksumValue.lastIndexOf('-');
+            if (headerAlgorithm != checksum ||
+                    !(provided.equals(checksumValue) || (dash >= 0 &&
+                            provided.equals(
+                                    checksumValue.substring(0, dash))))) {
+                throw new S3ProxyException(S3ErrorCode.BAD_DIGEST);
             }
         }
 
@@ -5728,7 +8423,8 @@ public class S3ProxyHandler {
         response.setCharacterEncoding(UTF_8);
         response.setContentType(XML_CONTENT_TYPE);
         if (checksum != null && checksumValue != null) {
-            response.addHeader(AwsHttpHeaders.CHECKSUM_TYPE, "COMPOSITE");
+            response.addHeader(AwsHttpHeaders.CHECKSUM_TYPE,
+                    MpuChecksums.checksumType(checksumValue));
             response.addHeader(checksum.header(), checksumValue);
         }
         try (PrintWriter writer = response.getWriter()) {
@@ -5761,42 +8457,64 @@ public class S3ProxyHandler {
             HttpServletResponse response, BlobStore blobStore,
             String containerName, String blobName,
             String uploadId) throws IOException {
-        if (Quirks.MULTIPART_REQUIRES_STUB.contains(getBlobStoreType(
-                blobStore))) {
-            String stubName = multipartStubName(uploadId);
-            if (!blobStore.blobExists(containerName, stubName)) {
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD);
-            }
-
-            removeMultipartStub(blobStore, containerName, uploadId);
-        }
-
         addCorsResponseHeader(request, response);
 
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
         try {
-            blobStore.abortMultipartUpload(mpu);
+            var unused = blobStore.abortMultipartUpload(mpu,
+                    SdkRequests.abortRequest(mpu));
         } catch (NoSuchKeyException | NoSuchUploadException e) {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_UPLOAD, e);
         }
         response.setStatus(HttpServletResponse.SC_NO_CONTENT);
     }
 
+    /**
+     * A ListParts count, which is an integer no less than zero, or {@code
+     * defaultValue} when the request leaves it out or empty.
+     */
+    private static int listPartsParameter(HttpServletRequest request,
+            String name, int defaultValue) {
+        String value = Strings.emptyToNull(request.getParameter(name));
+        if (value == null) {
+            return defaultValue;
+        }
+        int parsed;
+        try {
+            parsed = Integer.parseInt(value);
+        } catch (NumberFormatException nfe) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT, nfe);
+        }
+        if (parsed < 0) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT);
+        }
+        return parsed;
+    }
+
     private void handleListParts(HttpServletRequest request,
             HttpServletResponse response, BlobStore blobStore,
             String containerName, String blobName, String uploadId)
             throws IOException {
-        // support only the no-op zero case
-        String partNumberMarker = request.getParameter("part-number-marker");
-        if (partNumberMarker != null && !partNumberMarker.equals("0")) {
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED);
-        }
+        // S3 takes an empty value for its default (measured on S3 for
+        // LocalStack's snapshots, 2026-02-21), and more parts than it
+        // answers as the most it does, as for the other listings.
+        int maxParts = Math.min(listPartsParameter(request, "max-parts",
+                UploadListings.MAX_PARTS), UploadListings.MAX_PARTS);
+        int partNumberMarker = listPartsParameter(request,
+                "part-number-marker", 0);
 
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
 
-        List<Part> parts = blobStore.listMultipartUpload(mpu);
+        ListPartsResponse page = blobStore.listParts(mpu,
+                ListPartsRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .uploadId(uploadId)
+                        .maxParts(maxParts)
+                        .partNumberMarker(partNumberMarker)
+                        .build());
 
         String encodingType = request.getParameter("encoding-type");
 
@@ -5823,21 +8541,64 @@ public class S3ProxyHandler {
             // TODO: bogus value
             writeSimpleElement(xml, "StorageClass", "STANDARD");
 
-            // s3proxy returns every part in a single response; marker-based
-            // pagination is not implemented (a non-zero part-number-marker is
-            // rejected above), so the listing is never truncated.  The S3 API
-            // requires these elements -- in particular IsTruncated, whose
-            // absence makes strict clients (e.g. the AWS SDK) read a null.
-            writeSimpleElement(xml, "PartNumberMarker", "0");
-            writeSimpleElement(xml, "NextPartNumberMarker", "0");
-            writeSimpleElement(xml, "MaxParts", "1000");
-            writeSimpleElement(xml, "IsTruncated", "false");
+            // S3 writes every one of these, IsTruncated in particular,
+            // whose absence makes strict clients (e.g. the AWS SDK) read a
+            // null.
+            writeSimpleElement(xml, "PartNumberMarker", String.valueOf(
+                    page.partNumberMarker() == null ? partNumberMarker :
+                            page.partNumberMarker()));
+            Integer nextPartNumberMarker = page.nextPartNumberMarker();
+            if (nextPartNumberMarker != null) {
+                writeSimpleElement(xml, "NextPartNumberMarker",
+                        String.valueOf(nextPartNumberMarker));
+            }
+            writeSimpleElement(xml, "MaxParts", String.valueOf(
+                    page.maxParts() == null ? maxParts : page.maxParts()));
+            writeSimpleElement(xml, "IsTruncated", String.valueOf(
+                    Boolean.TRUE.equals(page.isTruncated())));
 
-            for (Part part : parts) {
+            // S3 names the algorithm and type the upload was created with,
+            // and each part's checksum under it, which a client resuming
+            // the upload names again in its completion.  A store that keeps
+            // them reports them.  Behind a wrapper that pages the parts
+            // itself only the parts' checksums come through, and they name
+            // the algorithm of an upload the store records a type for.
+            String algorithm = page.checksumAlgorithmAsString();
+            String type = page.checksumTypeAsString();
+            if (algorithm == null) {
+                FlexChecksum partAlgorithm = null;
+                for (Part part : page.parts()) {
+                    partAlgorithm = partChecksumAlgorithm(part);
+                    if (partAlgorithm != null) {
+                        break;
+                    }
+                }
+                ChecksumType recorded = partAlgorithm == null ? null :
+                        blobStore.multipartChecksumType(mpu);
+                if (recorded != null) {
+                    algorithm = requireNonNull(partAlgorithm).name();
+                    type = recorded.toString();
+                }
+            }
+            if (algorithm != null) {
+                writeSimpleElement(xml, "ChecksumAlgorithm", algorithm);
+            }
+            if (type != null) {
+                writeSimpleElement(xml, "ChecksumType", type);
+            }
+
+            for (Part part : page.parts()) {
                 xml.writeStartElement("Part");
 
                 writeSimpleElement(xml, "PartNumber", String.valueOf(
                         part.partNumber()));
+
+                for (FlexChecksum checksum : FlexChecksum.values()) {
+                    String value = checksum.value(part);
+                    if (value != null) {
+                        writeSimpleElement(xml, checksum.element(), value);
+                    }
+                }
 
                 if (part.lastModified() != null) {
                     writeSimpleElement(xml, "LastModified",
@@ -5863,6 +8624,16 @@ public class S3ProxyHandler {
         }
     }
 
+    /** The algorithm of the checksum a listed part carries, or null. */
+    private static @Nullable FlexChecksum partChecksumAlgorithm(Part part) {
+        for (FlexChecksum checksum : FlexChecksum.values()) {
+            if (checksum.value(part) != null) {
+                return checksum;
+            }
+        }
+        return null;
+    }
+
     private void handleCopyPart(HttpServletRequest request,
             HttpServletResponse response, BlobStore blobStore,
             @Nullable String requestIdentity,
@@ -5872,7 +8643,7 @@ public class S3ProxyHandler {
         String rawCopySource = request.getHeader(AwsHttpHeaders.COPY_SOURCE);
         String sourceVersionId = parseCopySourceVersionId(rawCopySource,
                 blobStore);
-        String copySourceHeader = percentDecode(
+        String copySourceHeader = decodeCopySource(
                 stripCopySourceQuery(rawCopySource));
         if (copySourceHeader.startsWith("/")) {
             // Some clients like boto do not include the leading slash
@@ -5887,8 +8658,8 @@ public class S3ProxyHandler {
         // The source names an object in a header rather than the URI, so it
         // has not passed the check in doHandle either.
         checkReservedBlobName(sourceBlobName);
-        authorizeCopySource(requestIdentity, sourceContainerName,
-                sourceBlobName);
+        authorizeCopySource(request, requestIdentity, blobStore,
+                sourceContainerName, sourceBlobName, sourceVersionId);
 
         var getRequest = GetObjectRequest.builder()
                 .bucket(sourceContainerName)
@@ -5903,9 +8674,12 @@ public class S3ProxyHandler {
         String range = request.getHeader(AwsHttpHeaders.COPY_SOURCE_RANGE);
         String rawCopySourceRange = range;
         long expectedSize = -1;
+        long rangeEnd = -1;
         if (range != null) {
-            if (!range.startsWith("bytes=") || range.indexOf(',') != -1 ||
-                range.indexOf('-') == -1) {
+            // Both offsets, in digits alone: bytes=5- and bytes=-5 copied
+            // an open-ended or a suffix range past every check of the
+            // part's size, where S3 refuses them, and a sign too.
+            if (!COPY_SOURCE_RANGE.matcher(range).matches()) {
                 throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "The x-amz-copy-source-range value must be of the form " +
                     "bytes=first-last where first and last are the " +
@@ -5914,24 +8688,22 @@ public class S3ProxyHandler {
             try {
                 String[] ranges = range.substring("bytes=".length())
                         .split("-", 2);
-                if (!ranges[0].isEmpty() && !ranges[1].isEmpty()) {
-                    long start = Long.parseLong(ranges[0]);
-                    long end = Long.parseLong(ranges[1]);
-                    if (end < start) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
-                    }
-                    expectedSize = end - start + 1;
-                    if (expectedSize > MAX_MULTIPART_COPY_SIZE) {
-                        throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
-                                "The specified copy source is larger than" +
-                                " the maximum allowable size for a copy" +
-                                " source: " + MAX_MULTIPART_COPY_SIZE);
-                    }
-                } else {
-                    // parse for validation only
-                    Long.parseLong(ranges[0].isEmpty() ?
-                            ranges[1] : ranges[0]);
+                long start = Long.parseLong(ranges[0]);
+                long end = Long.parseLong(ranges[1]);
+                if (end < start) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
                 }
+                // Compared before the one is added: the length of
+                // bytes=0-9223372036854775807 does not fit a long, and
+                // wrapped to a negative number that passed for small.
+                if (end - start >= MAX_PART_SIZE) {
+                    throw new S3ProxyException(S3ErrorCode.INVALID_REQUEST,
+                            "The specified copy source is larger than" +
+                            " the maximum allowable size for a copy" +
+                            " source: " + MAX_PART_SIZE);
+                }
+                expectedSize = end - start + 1;
+                rangeEnd = end;
                 getRequest.range(range);
             } catch (NumberFormatException nfe) {
                 throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
@@ -5952,14 +8724,14 @@ public class S3ProxyHandler {
         } catch (NumberFormatException nfe) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "Part number must be an integer between 1 and 10000" +
-                    ", inclusive", nfe, Map.of(
+                    ", inclusive", nfe, ImmutableMap.of(
                             "ArgumentName", "partNumber",
                             "ArgumentValue", partNumberString));
         }
         if (partNumber < 1 || partNumber > 10_000) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "Part number must be an integer between 1 and 10000" +
-                    ", inclusive", (Throwable) null, Map.of(
+                    ", inclusive", (Throwable) null, ImmutableMap.of(
                             "ArgumentName", "partNumber",
                             "ArgumentValue", partNumberString));
         }
@@ -5967,6 +8739,8 @@ public class S3ProxyHandler {
         MultipartUpload mpu = reconstructedMpu(containerName, blobName,
                 uploadId);
 
+        checkCopySourceIfNoneMatchAny(request, blobStore, sourceContainerName,
+                sourceBlobName, sourceVersionId);
         if (blobStore.supportsCopyMultipartPart()) {
             // Backends report overlong ranges inconsistently; enforce the
             // same InvalidRange semantics as the emulated path below, which
@@ -5988,14 +8762,17 @@ public class S3ProxyHandler {
                                         .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5))
                                 .build());
                 Long sourceSize = sourceMetadata.contentLength();
-                if (sourceSize != null && sourceSize < expectedSize) {
+                // The last byte asked for must be one the source has.  Its
+                // size was compared with the length of the range, which
+                // let through any range that began far enough in to run
+                // off the end.
+                if (sourceSize != null && rangeEnd >= sourceSize) {
                     throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
                 }
             }
-            long nativeIfModifiedSince = request.getDateHeader(
-                    AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
-            long nativeIfUnmodifiedSince = request.getDateHeader(
-                    AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+            long nativeIfModifiedSince = copySourceIfModifiedSince(request);
+            long nativeIfUnmodifiedSince =
+                    copySourceIfUnmodifiedSince(request);
             var partCopyRequest = UploadPartCopyRequest.builder()
                     .sourceBucket(sourceContainerName)
                     .sourceKey(sourceBlobName)
@@ -6005,8 +8782,7 @@ public class S3ProxyHandler {
                     .uploadId(uploadId)
                     .partNumber(partNumber)
                     .copySourceRange(rawCopySourceRange)
-                    .copySourceIfMatch(request.getHeader(
-                            AwsHttpHeaders.COPY_SOURCE_IF_MATCH))
+                    .copySourceIfMatch(copySourceIfMatch(request))
                     .copySourceIfNoneMatch(request.getHeader(
                             AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH))
                     .copySourceIfModifiedSince(nativeIfModifiedSince == -1 ?
@@ -6075,14 +8851,11 @@ public class S3ProxyHandler {
                 throw new S3ProxyException(S3ErrorCode.INVALID_RANGE);
             }
 
-            String ifMatch = request.getHeader(
-                    AwsHttpHeaders.COPY_SOURCE_IF_MATCH);
+            String ifMatch = copySourceIfMatch(request);
             String ifNoneMatch = request.getHeader(
                     AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH);
-            long ifModifiedSince = request.getDateHeader(
-                    AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
-            long ifUnmodifiedSince = request.getDateHeader(
-                    AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+            long ifModifiedSince = copySourceIfModifiedSince(request);
+            long ifUnmodifiedSince = copySourceIfUnmodifiedSince(request);
             if (eTag != null) {
                 eTag = maybeQuoteETag(eTag);
                 // Both sides quoted, as the store's own copy compares them.
@@ -6098,27 +8871,29 @@ public class S3ProxyHandler {
 
             if (lastModified != null) {
                 if (ifModifiedSince != -1 &&
-                        lastModified.toEpochMilli() <= ifModifiedSince) {
+                        httpDateMillis(lastModified) <= ifModifiedSince) {
                     throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
                 }
                 // Only when the if-match is absent, as on a read: S3 copies
                 // the data when the if-match holds and the
                 // if-unmodified-since does not.
                 if (ifUnmodifiedSince != -1 && ifMatch == null &&
-                        lastModified.toEpochMilli() > ifUnmodifiedSince) {
+                        httpDateMillis(lastModified) > ifUnmodifiedSince) {
                     throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
                 }
             }
-        } catch (S3ProxyException se) {
-            // A precondition failure here would otherwise leak the source
-            // payload's open backend stream; the happy-path try-with-resources
-            // below closes it only once reached.
+        } catch (RuntimeException e) {
+            // A failure here would otherwise leak the source payload's open
+            // backend stream; the happy-path try-with-resources below closes
+            // it only once reached.  Any failure, not only a precondition's:
+            // a date header that does not parse throws
+            // IllegalArgumentException from the servlet container.
             try {
                 blob.close();
             } catch (IOException ioe) {
                 // The stream is being abandoned; ignore close failures.
             }
-            throw se;
+            throw e;
         }
 
         long contentLength = requireNonNull(blobMetadata.contentLength());
@@ -6221,6 +8996,7 @@ public class S3ProxyHandler {
                 contentMD5String = headerValue;
             }
         }
+        checkDecodedContentLength(request);
         if (decodedContentLengthString != null) {
             contentLengthString = decodedContentLengthString;
         }
@@ -6252,6 +9028,12 @@ public class S3ProxyHandler {
         if (contentLength < 0) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT);
         }
+        // Refused before the body is read, as S3 refuses it.  Nothing else
+        // limited a part: a store took what it could, and Azure, whose
+        // blocks stop short of this, answered a 500.
+        if (contentLength > MAX_PART_SIZE) {
+            throw new S3ProxyException(S3ErrorCode.ENTITY_TOO_LARGE);
+        }
         if (decodedContentLengthString != null) {
             // Not a plain limit: the trailer a chunked body ends with is
             // read only by the read that runs past the last declared byte.
@@ -6262,6 +9044,13 @@ public class S3ProxyHandler {
         if (checksum != null) {
             checksumValue = request.getHeader(checksum.header());
             is = checksum.wrapValidator(is, checksumValue, contentLength);
+        } else if (chunked != null && decodedContentLengthString != null &&
+                chunked.trailerAlgorithm() != null) {
+            // The limit above reads the trailer, and checks the part against
+            // it, before it hands the store the last byte, so a store that
+            // has stored the part may record the trailer as its checksum.
+            is = new TrailingChecksumInputStream(is, chunked,
+                    chunked.trailerAlgorithm());
         }
 
         String partNumberString = request.getParameter("partNumber");
@@ -6274,14 +9063,14 @@ public class S3ProxyHandler {
         } catch (NumberFormatException nfe) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "Part number must be an integer between 1 and 10000" +
-                    ", inclusive", nfe, Map.of(
+                    ", inclusive", nfe, ImmutableMap.of(
                             "ArgumentName", "partNumber",
                             "ArgumentValue", partNumberString));
         }
         if (partNumber < 1 || partNumber > 10_000) {
             throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
                     "Part number must be an integer between 1 and 10000" +
-                    ", inclusive", (Throwable) null, Map.of(
+                    ", inclusive", (Throwable) null, ImmutableMap.of(
                             "ArgumentName", "partNumber",
                             "ArgumentValue", partNumberString));
         }
@@ -6306,6 +9095,7 @@ public class S3ProxyHandler {
             checksum.setOn(partRequest, checksumValue);
         }
 
+        readEmptyBody(is, contentLength);
         UploadPartResponse part = blobStore.uploadMultipartPart(mpu,
                 partRequest.build(), is);
 
@@ -6335,12 +9125,24 @@ public class S3ProxyHandler {
             String headerName, String overrideHeaderName,
             @Nullable String value) {
         String override = request.getParameter(overrideHeaderName);
-
-        override = (override != null) ? override : value;
-
         if (override != null) {
-            response.addHeader(headerName, override);
+            response.addHeader(headerName, HeaderValues.override(override));
+        } else if (value != null) {
+            response.addHeader(headerName, HeaderValues.stored(value));
         }
+    }
+
+    /**
+     * Names an object's type as it was stored.  The servlet's response reads
+     * a charset out of the type and spells it over again -- text/html;
+     * charset=UTF-8 became text/html;charset=utf-8, which a client comparing
+     * the two took for a change -- so go to the response beneath it.
+     */
+    private static void setObjectContentType(HttpServletResponse response,
+            String contentType) {
+        ServletContextResponse.getServletContextResponse(response)
+                .getWrapped().getHeaders()
+                .put(HttpHeader.CONTENT_TYPE, contentType);
     }
 
     @SuppressWarnings("deprecation")
@@ -6368,20 +9170,24 @@ public class S3ProxyHandler {
         String overrideContentType = request.getParameter(
                 "response-content-type");
         String contentType = overrideContentType != null ?
-                overrideContentType : metadata.contentType();
+                HeaderValues.override(overrideContentType) :
+                metadata.contentType() == null ? null :
+                        HeaderValues.stored(metadata.contentType());
         // S3 names a type for every object, so one a backend reports none for
         // -- written around S3Proxy, or by a client of a backend that does not
         // require one -- answers with the default rather than with no
-        // Content-Type at all.
-        response.setContentType(contentType != null ? contentType :
-                ContentMetadata.DEFAULT_CONTENT_TYPE);
+        // Content-Type at all.  An empty type names none either, and would
+        // leave a browser to guess one from the object's bytes.
+        setObjectContentType(response, Strings.isNullOrEmpty(contentType) ?
+                ContentMetadata.DEFAULT_CONTENT_TYPE : contentType);
         String eTag = metadata.eTag();
         if (eTag != null) {
             response.addHeader(HttpHeaders.ETAG, maybeQuoteETag(eTag));
         }
         String overrideExpires = request.getParameter("response-expires");
         if (overrideExpires != null) {
-            response.addHeader(HttpHeaders.EXPIRES, overrideExpires);
+            response.addHeader(HttpHeaders.EXPIRES,
+                    HeaderValues.override(overrideExpires));
         } else {
             var expires = metadata.expires();
             if (expires != null) {
@@ -6408,6 +9214,22 @@ public class S3ProxyHandler {
                 metadata.bucketKeyEnabled(),
                 metadata.sseCustomerAlgorithm(),
                 metadata.sseCustomerKeyMD5());
+        // The lock the version is under, which only a store that keeps
+        // locks reports.
+        String lockMode = metadata.objectLockModeAsString();
+        if (lockMode != null) {
+            response.addHeader(AwsHttpHeaders.OBJECT_LOCK_MODE, lockMode);
+        }
+        Instant retainUntil = metadata.objectLockRetainUntilDate();
+        if (retainUntil != null) {
+            response.addHeader(AwsHttpHeaders.OBJECT_LOCK_RETAIN_UNTIL_DATE,
+                    RETAIN_UNTIL_FORMAT.format(retainUntil));
+        }
+        String legalHold = metadata.objectLockLegalHoldStatusAsString();
+        if (legalHold != null) {
+            response.addHeader(AwsHttpHeaders.OBJECT_LOCK_LEGAL_HOLD,
+                    legalHold);
+        }
         FlexChecksum storedChecksum = null;
         String storedChecksumValue = null;
         for (var entry : metadata.metadata().entrySet()) {
@@ -6421,7 +9243,8 @@ public class S3ProxyHandler {
                 // reserved internal state, never exposed as x-amz-meta-
                 continue;
             }
-            response.addHeader(USER_METADATA_PREFIX + key, entry.getValue());
+            response.addHeader(USER_METADATA_PREFIX + key,
+                    HeaderValues.userMetadata(entry.getValue()));
         }
         // A store that keeps flexible checksums itself answers for the
         // objects the metadata copy cannot describe: a multipart upload's
@@ -6497,6 +9320,169 @@ public class S3ProxyHandler {
         }
     }
 
+    /**
+     * Whether the request declared a body that was not read to its end, e.g.
+     * a PUT refused AccessDenied before its content was looked at.  Once the
+     * response completes, Jetty drains whatever of the body has already
+     * arrived, but it will not wait for bytes still in flight: it closes the
+     * connection instead, after the error was committed without saying so.
+     * A client that pooled the connection on the strength of that response
+     * then writes its next request into a closing socket and reads EOF, which
+     * the JDK HttpClient does not retry for a PUT.  Saying Connection: close
+     * up front sends that client to a fresh socket.
+     *
+     * <p>This can name a body Jetty would in the end have drained, either one
+     * already sitting in its buffer or one read to its length but never to
+     * EOF, and so close a connection that could have been kept; that costs a
+     * reconnect after an error, where the reverse costs the next request.  A
+     * client still waiting on 100-continue has a body it will not now send,
+     * and Jetty closes after a final status sent before the 100 anyway.
+     */
+    private static boolean hasUnreadBody(HttpServletRequest request)
+            throws IOException {
+        if (request.getContentLengthLong() <= 0 &&
+                request.getHeader(HttpHeaders.TRANSFER_ENCODING) == null) {
+            return false;
+        }
+        if (awaitsContinue(request)) {
+            return true;
+        }
+        try {
+            return !request.getInputStream().isFinished();
+        } catch (IllegalStateException ise) {
+            // getReader() claimed the body, so something read it as text.
+            return false;
+        }
+    }
+
+    /**
+     * Reads and discards what is left of a request body once the error that
+     * refused it has been written.  Jetty discards only what has arrived by
+     * the time the response completes, and closes on anything still on its
+     * way; those bytes then reach a closed socket, which answers them with a
+     * reset.  A reset can cost the client the response it was still
+     * reading -- Windows discards what it had received and not yet handed
+     * over -- so a PUT refused 403 or 400 surfaced as a broken connection.
+     * Waiting for the body lets the connection close in order.
+     *
+     * <p>The wait is short and bounded, since the request was refused and
+     * may be anonymous: it ends once nothing has arrived for
+     * {@link #DRAIN_IDLE_NANOS} or after {@link #DRAIN_TOTAL_NANOS} in all,
+     * and Jetty closes as it did before.  It is bounded in time and not in
+     * bytes, as S3 bounds it: S3 reads a refused body for about two seconds,
+     * whatever its length, so an upload of a few MiB ends in order, where a
+     * limit of 1 MiB reset every refused part of a multipart upload.  What
+     * it reads it discards, so a body costs nothing to hold.  It polls
+     * rather than blocks because a blocking read ends only at Jetty's idle
+     * timeout.  A client still waiting on 100-continue sends nothing
+     * after this answer, so there is nothing to wait for.
+     */
+    private static void drainUnreadBody(HttpServletRequest request) {
+        if (awaitsContinue(request)) {
+            return;
+        }
+        try {
+            var is = request.getInputStream();
+            var buffer = new byte[65536];
+            // What the operation read counts towards the declared length.
+            // A decoder that stops at the end of what it decodes leaves a
+            // little behind -- the aws-chunked one leaves the CRLF after its
+            // last chunk -- and counted alone, those bytes never added up to
+            // the length, so the wait ran out its idle time after them: a
+            // second on every aws-chunked upload, which a client refused
+            // before the response completed waited out for its answer.
+            long read = bodyBytesRead(request);
+            long drained = 0;
+            long start = System.nanoTime();
+            long lastProgress = start;
+            long length = request.getContentLengthLong();
+            while (!is.isFinished()) {
+                if (length >= 0 && read + drained >= length) {
+                    return;
+                }
+                int available = is.available();
+                if (available > 0) {
+                    int count = is.read(buffer, 0,
+                            Math.min(available, buffer.length));
+                    if (count == -1) {
+                        return;
+                    }
+                    // The body has ended once its declared length is read,
+                    // checked above.  Jetty calls it finished only after a
+                    // read meets that end, which no amount of polling
+                    // brings, so without the check the wait ran out its full
+                    // idle time on a body already read.
+                    drained += count;
+                    lastProgress = System.nanoTime();
+                    continue;
+                }
+                long now = System.nanoTime();
+                if (now - lastProgress > DRAIN_IDLE_NANOS ||
+                        now - start > DRAIN_TOTAL_NANOS) {
+                    return;
+                }
+                Thread.sleep(5);
+            }
+        } catch (IOException | IllegalStateException e) {
+            // The client went away, or getReader() claimed the body.  The
+            // response is already written and the connection closes either
+            // way.
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Whether the client sent Expect: 100-continue and nothing has asked
+     * for its body, so it has sent none and waits for a 100 before it does.
+     * Asking for the input stream at all -- even to call isFinished() on
+     * it -- makes Jetty send that 100, so this must be answered without it.
+     */
+    private static boolean awaitsContinue(HttpServletRequest request) {
+        return "100-continue".equalsIgnoreCase(
+                request.getHeader(HttpHeaders.EXPECT)) &&
+                request.getAttribute(REQUEST_BODY) instanceof
+                        RequestBodyInputStream body && !body.isOpened();
+    }
+
+    private static long bodyBytesRead(HttpServletRequest request) {
+        return request.getAttribute(REQUEST_BODY) instanceof
+                RequestBodyInputStream body ? body.getCount() : 0;
+    }
+
+    /**
+     * Reads and discards a request body that the operation answered without
+     * reading, once the response is written.  A copy names its source in a
+     * header and takes nothing from a body a client sends it all the same;
+     * left unread, a body still in flight when the response completed made
+     * Jetty close the connection after a 200 that had not said so, and a
+     * client that pooled it wrote its next request into the closing socket.
+     * The same bounded wait as for a refused request's body.
+     *
+     * <p>The response is completed first, as a refused request's is.  One
+     * that wrote no body -- a HEAD, a 204 -- was otherwise still unsent while
+     * the body drained, so its client waited out the drain for an answer
+     * that was ready.
+     */
+    final void drainUnreadBodyAfterResponse(HttpServletRequest request,
+            HttpServletResponse response) throws IOException {
+        if (hasUnreadBody(request)) {
+            completeResponse(response);
+            drainUnreadBody(request);
+        }
+    }
+
+    /** Sends what the response holds and ends it, by whichever stream. */
+    private static void completeResponse(HttpServletResponse response)
+            throws IOException {
+        try {
+            response.getOutputStream().close();
+        } catch (IllegalStateException ise) {
+            // the operation wrote through getWriter()
+            response.getWriter().close();
+        }
+    }
+
     static String generateRequestId() {
         return "%016X".formatted(ThreadLocalRandom.current().nextLong());
     }
@@ -6530,14 +9516,17 @@ public class S3ProxyHandler {
         // sent N+k bytes; we read exactly N per the HTTP framing rules and
         // the leftover k bytes would corrupt the next request on a keep-
         // alive connection).  Close the connection on those cases so the
-        // client retries on a fresh socket.
+        // client retries on a fresh socket.  An error that refused the
+        // request before reading its body closes it too; see hasUnreadBody.
+        boolean unreadBody = hasUnreadBody(request);
         if (code.equals(S3ErrorCode.BAD_DIGEST.getErrorCode()) ||
                 code.equals(S3ErrorCode.INVALID_DIGEST.getErrorCode()) ||
                 code.equals(S3ErrorCode.INVALID_REQUEST.getErrorCode()) ||
                 code.equals(S3ErrorCode.MAX_MESSAGE_LENGTH_EXCEEDED
                         .getErrorCode()) ||
                 code.equals(S3ErrorCode.X_AMZ_CONTENT_S_H_A_256_MISMATCH
-                        .getErrorCode())) {
+                        .getErrorCode()) ||
+                unreadBody) {
             response.setHeader(HttpHeaders.CONNECTION, "close");
         }
 
@@ -6580,31 +9569,68 @@ public class S3ProxyHandler {
             return;
         }
 
-        response.setCharacterEncoding(UTF_8);
-        try (Writer writer = response.getWriter()) {
-            response.setContentType(XML_CONTENT_TYPE);
+        String requestId = response.getHeader(AwsHttpHeaders.REQUEST_ID);
+        if (requestId == null) {
+            requestId = generateRequestId();
+        }
+
+        // STS clients read the query protocol's error document, which wraps
+        // the S3 one's Code and Message in an ErrorResponse.
+        boolean sts = Boolean.TRUE.equals(
+                request.getAttribute(STS_REQUEST_ATTRIBUTE));
+
+        // The document is rendered whole and sent with its length, as S3
+        // sends its errors.  Streamed through the response's writer it went
+        // out unframed whenever Connection: close was set above: Jetty then
+        // ends the body by closing the connection rather than chunking it,
+        // and the CRT client behind aws s3 cp reads such a body as empty,
+        // reporting a bare 403 where the error said AccessDenied.
+        var body = new ByteArrayOutputStream();
+        try (Writer writer = new OutputStreamWriter(body,
+                StandardCharsets.UTF_8)) {
             XMLStreamWriter xml = xmlOutputFactory.createXMLStreamWriter(
                     writer);
             xml.writeStartDocument();
-            xml.writeStartElement("Error");
+            if (sts) {
+                xml.writeStartElement("ErrorResponse");
+                xml.writeDefaultNamespace(StsHandler.XMLNS);
+                xml.writeStartElement("Error");
+                writeSimpleElement(xml, "Type",
+                        httpStatusCode >= 500 ? "Receiver" : "Sender");
+                writeSimpleElement(xml, "Code", code);
+                writeSimpleElement(xml, "Message", message);
+                xml.writeEndElement();
+                writeSimpleElement(xml, "RequestId", requestId);
+                xml.writeEndElement();
+            } else {
+                xml.writeStartElement("Error");
 
-            writeSimpleElement(xml, "Code", code);
-            writeSimpleElement(xml, "Message", message);
+                writeSimpleElement(xml, "Code", code);
+                writeSimpleElement(xml, "Message", message);
 
-            for (var entry : elements.entrySet()) {
-                writeSimpleElement(xml, entry.getKey(), entry.getValue());
+                for (var entry : elements.entrySet()) {
+                    writeSimpleElement(xml, entry.getKey(), entry.getValue());
+                }
+
+                writeSimpleElement(xml, "RequestId", requestId);
+
+                xml.writeEndElement();
             }
-
-            String requestId = response.getHeader(AwsHttpHeaders.REQUEST_ID);
-            if (requestId == null) {
-                requestId = generateRequestId();
-            }
-            writeSimpleElement(xml, "RequestId", requestId);
-
-            xml.writeEndElement();
             xml.flush();
         } catch (XMLStreamException xse) {
             throw new IOException(xse);
+        }
+        response.setCharacterEncoding(UTF_8);
+        response.setContentType(XML_CONTENT_TYPE);
+        response.setContentLength(body.size());
+        try (OutputStream out = response.getOutputStream()) {
+            body.writeTo(out);
+        }
+
+        // only now, with the response written: the client is not kept
+        // waiting for an answer while its body is thrown away
+        if (unreadBody) {
+            drainUnreadBody(request);
         }
     }
 
@@ -6620,8 +9646,14 @@ public class S3ProxyHandler {
         // origin.  handleOptionsBlob sets the same header for preflights.
         response.addHeader(HttpHeaders.VARY, HttpHeaders.ORIGIN);
         String corsOrigin = request.getHeader(HttpHeaders.ORIGIN);
+        // A browser sends no preflight for a simple GET, HEAD or POST and
+        // reads only Access-Control-Allow-Origin from the response, so the
+        // configured methods must be enforced here as well as in
+        // handleOptionsBlob.  As on S3, a rule applies only when both the
+        // origin and the method match.
         if (!Strings.isNullOrEmpty(corsOrigin) &&
-                corsRules.isOriginAllowed(corsOrigin)) {
+                corsRules.isOriginAllowed(corsOrigin) &&
+                corsRules.isMethodAllowed(request.getMethod())) {
             response.addHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN,
                     corsRules.getAllowedOrigin(corsOrigin));
             response.addHeader(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS,
@@ -6646,6 +9678,16 @@ public class S3ProxyHandler {
             @Nullable Instant expires) {
     }
 
+    /**
+     * The value of an x-amz-meta- header, one sent on several lines joined
+     * with commas as S3 stores it and as both signatures sign it.
+     */
+    private static String userMetadataValue(HttpServletRequest request,
+            String headerName) {
+        return String.join(",", Collections.list(
+                request.getHeaders(headerName)));
+    }
+
     private static RequestContentMetadata parseContentMetadata(
             HttpServletRequest request,
             @Nullable FlexChecksum checksum,
@@ -6660,7 +9702,7 @@ public class S3ProxyHandler {
                     continue;
                 }
                 userMetadata.put(key,
-                        Strings.nullToEmpty(request.getHeader(headerName)));
+                        userMetadataValue(request, headerName));
             }
         }
         if (checksum != null && checksumValue != null) {
@@ -6674,14 +9716,18 @@ public class S3ProxyHandler {
                 contentEncoding = null;
             }
         }
-        long expires = request.getDateHeader(HttpHeaders.EXPIRES);
+        long expires = dateHeaderIfValid(request, HttpHeaders.EXPIRES);
         return new RequestContentMetadata(
                 userMetadata.build(),
                 request.getHeader(HttpHeaders.CACHE_CONTROL),
                 request.getHeader(HttpHeaders.CONTENT_DISPOSITION),
                 contentEncoding,
                 request.getHeader(HttpHeaders.CONTENT_LANGUAGE),
-                request.getContentType(),
+                // A header that is present but empty names no type.  A V2
+                // signature reads it as an absent one, so stored as a type
+                // it would let a request signed for no Content-Type replace
+                // the default with none at all.
+                Strings.emptyToNull(request.getContentType()),
                 expires == -1 ? null : Instant.ofEpochMilli(expires));
     }
 
@@ -6712,10 +9758,20 @@ public class S3ProxyHandler {
         xml.writeEndElement();
     }
 
+    /**
+     * Write an element holding only text.  The text is often the client's
+     * own -- a key, a prefix, a header echoed in an error -- and may hold
+     * characters XML cannot carry, which the writer refuses by throwing.  By
+     * then the status and half of the document have been sent, so the client
+     * would get a 200 whose body stops inside the element: one object named
+     * U+0001 would cut every listing of its bucket short.  Replace them
+     * instead, as nothing can spell them in XML 1.0; a client that needs such
+     * a key exactly asks for encoding-type=url, see {@link #encodeBlob}.
+     */
     private static void writeSimpleElement(XMLStreamWriter xml,
             String elementName, String characters) throws XMLStreamException {
         xml.writeStartElement(elementName);
-        xml.writeCharacters(characters);
+        xml.writeCharacters(xmlSafe(characters));
         xml.writeEndElement();
     }
 
@@ -6742,177 +9798,51 @@ public class S3ProxyHandler {
     }
 
     /**
-     * Evaluate If-Match and If-None-Match against the object a write is about
-     * to replace.  Note the asymmetry S3 has here: an If-Match naming a key
-     * that does not exist is a 404 rather than a 412, including If-Match: *,
-     * since there is nothing to have matched.
-     *
-     * @param metadata the destination object, or null if it does not exist
-     */
-    private static void checkConditionalWrite(
-            @Nullable HeadObjectResponse metadata,
-            @Nullable String ifMatch, @Nullable String ifNoneMatch) {
-        if (ifMatch != null) {
-            if (metadata == null) {
-                throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY);
-            }
-            if (!ifMatch.equals("*")) {
-                String eTag = metadata.eTag();
-                if (eTag == null || !equalsIgnoringSurroundingQuotes(ifMatch,
-                        maybeQuoteETag(eTag))) {
-                    throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-                }
-            }
-        }
-
-        if (ifNoneMatch != null && metadata != null) {
-            if (ifNoneMatch.equals("*")) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-            String eTag = metadata.eTag();
-            if (eTag != null && equalsIgnoringSurroundingQuotes(ifNoneMatch,
-                    maybeQuoteETag(eTag))) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-        }
-    }
-
-    /**
-     * Settle whatever of an If-Match the store will not answer the way S3
-     * does, and return what is left for it to answer.
-     *
-     * S3 reports an If-Match naming a key that does not exist as 404, since
-     * there was nothing there to have matched.  A store that says the same
-     * keeps the whole condition, which is then judged in the one operation
-     * that writes.  The rest are asked whether the key exists first -- Azure
-     * and GCS would report a condition that failed, LocalStack 501 -- at the
-     * cost of a round trip and a window between the looking and the writing.
-     * Once existence is settled If-Match: * has asked all it asks, so it does
-     * not travel on: no backend takes the wildcard on a write.
+     * Settle If-Match: *, which asks only whether the key exists: an
+     * If-Match naming a key that does not exist is 404, since there was
+     * nothing there to have matched.  Once that is answered the wildcard
+     * has asked all it asks, so it does not travel on, and no store is
+     * handed it.  A named If-Match goes to the store, which judges it in
+     * the one operation that writes.
      *
      * @return the condition to hand the store, or null once it has been
      *         answered here
      */
     @Nullable
     private static String settleIfMatch(BlobStore blobStore,
-            String blobStoreType, String containerName, String blobName,
-            @Nullable String ifMatch) {
-        if (ifMatch == null || (!ifMatch.equals("*") &&
-                Quirks.NATIVE_IF_MATCH.contains(blobStoreType))) {
+            String containerName, String blobName, @Nullable String ifMatch) {
+        if (ifMatch == null || !ifMatch.equals("*")) {
             return ifMatch;
         }
         if (!blobStore.blobExists(containerName, blobName)) {
             throw new S3ProxyException(S3ErrorCode.NO_SUCH_KEY);
         }
-        return ifMatch.equals("*") ? null : ifMatch;
+        return null;
     }
 
     /**
-     * Where a conditional delete can be answered: aws-s3 evaluates the
-     * condition on the backend, and the nio2 stores compare against their
-     * own metadata -- except a condition naming an ETag on sftp, which
-     * persists none to compare against.  Everywhere else the condition is
-     * refused rather than honored by discarding it.
-     */
-    private static void checkConditionalDeleteSupport(String blobStoreType,
-            @Nullable String ifMatch, @Nullable Long ifMatchSize,
-            @Nullable Instant ifMatchTime) {
-        if (blobStoreType.equals("aws-s3")) {
-            // The backend takes all three and answers for the ones it
-            // honors, which differ between bucket kinds.
-            return;
-        }
-        if (blobStoreType.equals("azureblob")) {
-            // Azure's Delete Blob takes an ETag condition; the size and
-            // exact-time forms have no equivalent to translate onto.
-            if (ifMatchSize == null && ifMatchTime == null) {
-                return;
-            }
-            throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                    "This backend conditions a delete on the ETag alone.");
-        }
-        if (Quirks.NIO2_BACKENDS.contains(blobStoreType) &&
-                !(Quirks.NO_PERSISTED_METADATA.contains(blobStoreType) &&
-                        ifMatch != null && !ifMatch.equals("*"))) {
-            return;
-        }
-        throw new S3ProxyException(S3ErrorCode.NOT_IMPLEMENTED,
-                "Conditional deletes are not supported by this backend.");
-    }
-
-    /**
-     * One emulated conditional delete, for the stores that leave the
-     * conditions to the frontend.  A request naming a version is judged
-     * against that version and removes it, not whichever one currently
-     * stands for the key.  Returns null when the version was already gone,
-     * which is nothing to delete rather than a failure: delete stays
-     * idempotent, and the conditions guard only what is there.
+     * The x-amz-mp-object-size header as a number, or null when absent.  A
+     * value that is not a size is InvalidArgument, naming the header.
      */
     @Nullable
-    private static DeleteObjectResponse conditionalDelete(BlobStore blobStore,
-            String containerName, String blobName,
-            @Nullable String versionId, @Nullable String ifMatch,
-            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
-        HeadObjectResponse metadata;
+    private static Long parseMpuObjectSize(HttpServletRequest request) {
+        String value = request.getHeader(AwsHttpHeaders.MP_OBJECT_SIZE);
+        if (value == null) {
+            return null;
+        }
+        long size;
         try {
-            metadata = blobStore.blobMetadataIfPresent(
-                    HeadObjectRequest.builder()
-                            .bucket(containerName)
-                            .key(blobName)
-                            .versionId(versionId)
-                            .build());
-        } catch (S3Exception se) {
-            if ("NoSuchVersion".equals(S3Exceptions.errorCode(se))) {
-                return null;
-            }
-            if (se.statusCode() != HttpServletResponse.SC_METHOD_NOT_ALLOWED) {
-                throw se;
-            }
-            // The version named is a delete marker, which the read refuses
-            // because it stands for no object.  It has no ETag, size or
-            // time to compare, and removing it -- how S3 undeletes a key --
-            // is what the request asked for.
-            metadata = null;
+            size = Long.parseLong(value);
+        } catch (NumberFormatException nfe) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "Invalid value for x-amz-mp-object-size: " + value, nfe,
+                    Map.of());
         }
-        checkConditionalDelete(metadata, ifMatch, ifMatchSize, ifMatchTime);
-        return blobStore.removeBlob(DeleteObjectRequest.builder()
-                .bucket(containerName)
-                .key(blobName)
-                .versionId(versionId)
-                .build());
-    }
-
-    /**
-     * The emulated conditional delete, following Ceph RGW: delete stays
-     * idempotent, so an absent object satisfies any condition and the
-     * conditions only guard an object that exists.  HTTP dates carry whole
-     * seconds, so the stored time is compared at that granularity.
-     */
-    private static void checkConditionalDelete(
-            @Nullable HeadObjectResponse metadata, @Nullable String ifMatch,
-            @Nullable Long ifMatchSize, @Nullable Instant ifMatchTime) {
-        if (metadata == null) {
-            return;
+        if (size < 0) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "Invalid value for x-amz-mp-object-size: " + value);
         }
-        if (ifMatch != null && !ifMatch.equals("*")) {
-            String eTag = metadata.eTag();
-            if (eTag == null || !equalsIgnoringSurroundingQuotes(ifMatch,
-                    maybeQuoteETag(eTag))) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-        }
-        if (ifMatchSize != null &&
-                !ifMatchSize.equals(metadata.contentLength())) {
-            throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-        }
-        if (ifMatchTime != null) {
-            Instant lastModified = metadata.lastModified();
-            if (lastModified == null ||
-                    !lastModified.truncatedTo(ChronoUnit.SECONDS).equals(
-                            ifMatchTime.truncatedTo(ChronoUnit.SECONDS))) {
-                throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
-            }
-        }
+        return size;
     }
 
     /** The x-amz-if-match-size header as a number, or null when absent. */
@@ -6946,6 +9876,134 @@ public class S3ProxyHandler {
         return value == -1 ? null : Instant.ofEpochMilli(value);
     }
 
+    /**
+     * A date header's value in milliseconds, or -1 when it is absent or is
+     * not a date.  RFC 9110 has a recipient ignore a conditional date it
+     * cannot parse, and S3 accepts an Expires that is not a date -- "0" is
+     * common -- so neither is a reason to refuse the request.  The servlet
+     * container throws instead, which answered a 400 with no error code.
+     */
+    private static long dateHeaderIfValid(HttpServletRequest request,
+            String headerName) {
+        try {
+            return request.getDateHeader(headerName);
+        } catch (IllegalArgumentException iae) {
+            return -1;
+        }
+    }
+
+    /**
+     * A copy-source date condition in milliseconds, or -1 when absent.  One
+     * that is not a date is refused by name: the caller asked for a
+     * condition, and copying without it would overwrite the destination
+     * unconditionally.
+     */
+    private static long copySourceDateHeader(HttpServletRequest request,
+            String headerName) {
+        try {
+            return request.getDateHeader(headerName);
+        } catch (IllegalArgumentException iae) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "The " + headerName + " header is not a valid date", iae);
+        }
+    }
+
+    /**
+     * The x-amz-copy-source-if-modified-since date, or -1 where there is
+     * none to consult: S3 does not beside an if-none-match.
+     */
+    private static long copySourceIfModifiedSince(HttpServletRequest request) {
+        long date = copySourceDateHeader(request,
+                AwsHttpHeaders.COPY_SOURCE_IF_MODIFIED_SINCE);
+        return request.getHeader(AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH) ==
+                null ? date : -1;
+    }
+
+    /**
+     * The x-amz-copy-source-if-match ETag, or null where there is none to
+     * compare.  "*" is any source that exists, which the copy finds out for
+     * itself; compared as an ETag it matched no source at all.
+     */
+    @Nullable
+    private static String copySourceIfMatch(HttpServletRequest request) {
+        String ifMatch = request.getHeader(
+                AwsHttpHeaders.COPY_SOURCE_IF_MATCH);
+        return "*".equals(ifMatch) ? null : ifMatch;
+    }
+
+    /**
+     * The x-amz-copy-source-if-unmodified-since date, or -1 where there is
+     * none to consult: S3 does not beside an if-match that holds, which "*"
+     * does.  One naming an ETag goes to the store, which knows whether it
+     * holds.
+     */
+    private static long copySourceIfUnmodifiedSince(
+            HttpServletRequest request) {
+        long date = copySourceDateHeader(request,
+                AwsHttpHeaders.COPY_SOURCE_IF_UNMODIFIED_SINCE);
+        return "*".equals(request.getHeader(
+                AwsHttpHeaders.COPY_SOURCE_IF_MATCH)) ? -1 : date;
+    }
+
+    /**
+     * Refuses a copy whose x-amz-copy-source-if-none-match is "*", which no
+     * source that exists meets.  Nothing is copied either way, so the source
+     * is only looked at: a missing one is NoSuchKey, as on S3, and one under
+     * a customer's key answers to that key first.
+     */
+    private static void checkCopySourceIfNoneMatchAny(
+            HttpServletRequest request, BlobStore blobStore,
+            String containerName, String blobName,
+            @Nullable String versionId) {
+        if (!"*".equals(request.getHeader(
+                AwsHttpHeaders.COPY_SOURCE_IF_NONE_MATCH))) {
+            return;
+        }
+        String algorithm = request.getHeader(AwsHttpHeaders
+                .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_ALGORITHM);
+        String key = request.getHeader(AwsHttpHeaders
+                .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY);
+        String keyMD5 = request.getHeader(AwsHttpHeaders
+                .COPY_SOURCE_SERVER_SIDE_ENCRYPTION_CUSTOMER_KEY_MD5);
+        HeadObjectResponse source = blobStore.blobMetadata(
+                HeadObjectRequest.builder()
+                        .bucket(containerName)
+                        .key(blobName)
+                        .versionId(versionId)
+                        .sseCustomerAlgorithm(algorithm)
+                        .sseCustomerKey(key)
+                        .sseCustomerKeyMD5(keyMD5)
+                        .build());
+        CustomerKeys.enforce(source.sseCustomerKeyMD5(), algorithm, key,
+                keyMD5);
+        throw new S3ProxyException(S3ErrorCode.PRECONDITION_FAILED);
+    }
+
+    /** Whether one side of a byte range is empty or all digits. */
+    private static boolean isRangeOffset(String offset) {
+        return CharMatcher.inRange('0', '9').matchesAllOf(offset);
+    }
+
+    /** Compares two offsets of any length, neither of which is empty. */
+    private static int compareRangeOffsets(String a, String b) {
+        return new java.math.BigInteger(a).compareTo(
+                new java.math.BigInteger(b));
+    }
+
+    /**
+     * Reads the end of a body declared empty.  What vouches for a body --
+     * a pinned payload hash, a checksum, the trailer of an aws-chunked
+     * upload -- is checked as the body is read, and a store handed nothing
+     * to store need not read at all.  Reading here checks the empty body
+     * whichever store it is going to.
+     */
+    private static void readEmptyBody(InputStream is, long contentLength)
+            throws IOException {
+        if (contentLength == 0) {
+            var unused = is.read();
+        }
+    }
+
     private static boolean startsWithIgnoreCase(String string, String prefix) {
         return string.toLowerCase().startsWith(prefix.toLowerCase());
     }
@@ -6968,12 +10026,7 @@ public class S3ProxyHandler {
                 !transferEncoding.toLowerCase().contains("chunked")) {
             throw new S3ProxyException(S3ErrorCode.MISSING_CONTENT_LENGTH);
         }
-        byte[] body = ByteStreams.limit(is, v4MaxNonChunkedRequestSize + 1)
-                .readAllBytes();
-        if (body.length == v4MaxNonChunkedRequestSize + 1) {
-            throw new S3ProxyException(S3ErrorCode.MAX_MESSAGE_LENGTH_EXCEEDED);
-        }
-        return body;
+        return readBoundedBody(is);
     }
 
     /**
@@ -7029,11 +10082,80 @@ public class S3ProxyHandler {
                 StandardCharsets.UTF_8);
     }
 
-    private static String encodeBlob(String encodingType, String blobName) {
+    /**
+     * Percent-decode an x-amz-copy-source, refusing what does not decode.
+     * The path of a request never arrives here undecodable, since Jetty has
+     * refused it; a header it passes along as it came.  URLDecoder puts
+     * U+FFFD wherever the escapes are not UTF-8, which names an object other
+     * than the one asked for, and one that may well exist.  S3 answers such
+     * a source, and an escape that is not two hex digits, with the error
+     * raised here.  Issue #201.
+     */
+    private static String decodeCopySource(String value) {
+        var bytes = new ByteArrayOutputStream(value.length());
+        int i = 0;
+        while (i < value.length()) {
+            char c = value.charAt(i);
+            if (c != '%') {
+                int end = value.indexOf('%', i);
+                if (end == -1) {
+                    end = value.length();
+                }
+                bytes.writeBytes(value.substring(i, end).getBytes(
+                        StandardCharsets.UTF_8));
+                i = end;
+                continue;
+            }
+            int high = i + 2 < value.length() ?
+                    Character.digit(value.charAt(i + 1), 16) : -1;
+            int low = i + 2 < value.length() ?
+                    Character.digit(value.charAt(i + 2), 16) : -1;
+            if (high == -1 || low == -1) {
+                throw invalidCopySourceEncoding(null);
+            }
+            bytes.write(high << 4 | low);
+            i += 3;
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes.toByteArray()))
+                    .toString();
+        } catch (CharacterCodingException cce) {
+            throw invalidCopySourceEncoding(cce);
+        }
+    }
+
+    private static S3ProxyException invalidCopySourceEncoding(
+            @Nullable Throwable cause) {
+        return new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                "Invalid copy source encoding", cause);
+    }
+
+    private static String encodeBlob(@Nullable String encodingType,
+            String blobName) {
         if (encodingType != null && encodingType.equals("url")) {
             return urlEscaper.escape(blobName);
         } else {
             return blobName;
+        }
+    }
+
+    /**
+     * A marker is the key a client sends back to resume a listing, so unlike
+     * the keys a page shows it cannot be written approximately: resuming
+     * after a key that {@link #xmlSafe} changed skips the keys between the
+     * two, or serves the same ones again.  Refuse such a page before any of
+     * it is written, naming what carries the key intact.
+     */
+    private static void checkMarkerEncodable(@Nullable String encodingType,
+            @Nullable String nextMarker) {
+        if (nextMarker != null && !"url".equals(encodingType) &&
+                !nextMarker.equals(xmlSafe(nextMarker))) {
+            throw new S3ProxyException(S3ErrorCode.INVALID_ARGUMENT,
+                    "The listing continues after a key that XML 1.0 cannot" +
+                    " carry. Repeat the request with encoding-type=url.");
         }
     }
 
@@ -7043,6 +10165,15 @@ public class S3ProxyHandler {
 
     public final void setBlobStoreLocator(BlobStoreLocator locator) {
         this.blobStoreLocator = locator;
+    }
+
+    final void setPreAuthBodyBudget(PreAuthBodyBudget budget) {
+        this.preAuthBodyBudget = budget;
+    }
+
+    /** Gives back what the request's body took from the pre-auth budget. */
+    final void releasePreAuthBody(HttpServletRequest request) {
+        preAuthBodyBudget.release(request);
     }
 
     private static boolean validateIpAddress(String string) {
@@ -7073,8 +10204,20 @@ public class S3ProxyHandler {
      * without authorization -- so this bounds how long a URL works rather than
      * establishing who may use it.
      */
-    private static void checkPresignedExpiry(HttpServletRequest request) {
+    private void checkPresignedExpiry(HttpServletRequest request) {
         String expiresString = request.getParameter("Expires");
+        // A v2 query signature states its window in Expires, and S3 refuses
+        // one that leaves it out.  Without it the Date line of the string to
+        // sign is empty, as it is for a request signed in the Authorization
+        // header over x-amz-date: that request's signature, moved into the
+        // query string, worked for as long as its credential did rather
+        // than only while its date was within the time skew.
+        if (request.getParameter("Signature") != null &&
+                expiresString == null) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
+                    "Query-string authentication requires the Signature," +
+                    " Expires and AWSAccessKeyId parameters");
+        }
         if (expiresString != null) { // v2 query
             long expires;
             try {
@@ -7095,6 +10238,16 @@ public class S3ProxyHandler {
         String dateString = request.getParameter("X-Amz-Date");
         //from para v4 query
         expiresString = request.getParameter("X-Amz-Expires");
+        // A v4 query signature states its window in two parameters, and S3
+        // refuses one that leaves either out.  Checking the window only
+        // when both were there let a URL signed without X-Amz-Expires work
+        // for as long as its credential did.
+        if (request.getParameter("X-Amz-Signature") != null &&
+                (dateString == null || expiresString == null)) {
+            throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
+                    "Query-string authentication version 4 requires the" +
+                    " X-Amz-Date and X-Amz-Expires parameters.");
+        }
         if (dateString != null && expiresString != null) { //v4 query
             long date;
             long expires;
@@ -7109,8 +10262,15 @@ public class S3ProxyHandler {
                 throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
                         "Request has expired");
             }
-            if (expires > TimeUnit.DAYS.toSeconds(7)) {
+            if (expires < 0 || expires > TimeUnit.DAYS.toSeconds(7)) {
                 throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED);
+            }
+            // Nor has a window opened that begins in the future, beyond
+            // what clocks are allowed to disagree by: dating a URL ahead
+            // would otherwise stretch the seven days to any length.
+            if (date > nowSeconds + maximumTimeSkew) {
+                throw new S3ProxyException(S3ErrorCode.ACCESS_DENIED,
+                        "Request is not yet valid");
             }
         }
     }
@@ -7138,20 +10298,16 @@ public class S3ProxyHandler {
         // not once buildCanonicalHeaders has folded the whitespace.
         var elements = new LinkedHashMap<String, String>();
         String identity = authHeader.getIdentity();
-        if (identity != null) {
-            elements.put("AWSAccessKeyId", identity);
-        }
+        elements.put("AWSAccessKeyId", identity);
         if (detail != null) {
-            elements.put("StringToSign", xmlSafe(detail.stringToSign()));
+            elements.put("StringToSign", detail.stringToSign());
         }
         String provided = authHeader.getSignature();
-        if (provided != null) {
-            elements.put("SignatureProvided", provided);
-        }
+        elements.put("SignatureProvided", provided);
         if (detail != null) {
             String canonicalRequest = detail.canonicalRequest();
             if (canonicalRequest != null) {
-                elements.put("CanonicalRequest", xmlSafe(canonicalRequest));
+                elements.put("CanonicalRequest", canonicalRequest);
             }
         }
 
@@ -7172,16 +10328,19 @@ public class S3ProxyHandler {
     }
 
     /**
-     * Drop what XML cannot carry, so echoing a request back to its sender
-     * cannot turn a 403 into an unserializable response.
+     * Replace what XML 1.0 cannot carry: the control characters other than
+     * tab, line feed and carriage return, U+FFFE, U+FFFF and a surrogate
+     * without its pair.
      */
     private static String xmlSafe(String s) {
         var builder = new StringBuilder(s.length());
-        for (int i = 0; i < s.length(); ++i) {
-            char c = s.charAt(i);
-            builder.append(c == 0x9 || c == 0xa || c == 0xd ||
+        int c;
+        for (int i = 0; i < s.length(); i += Character.charCount(c)) {
+            c = s.codePointAt(i);
+            builder.appendCodePoint(c == 0x9 || c == 0xa || c == 0xd ||
                     (c >= 0x20 && c <= 0xd7ff) ||
-                    (c >= 0xe000 && c <= 0xfffd) ? c : '�');
+                    (c >= 0xe000 && c <= 0xfffd) ||
+                    c >= 0x10000 ? c : '�');
         }
         return builder.toString();
     }

@@ -16,6 +16,9 @@
 
 package org.gaul.s3proxy.middleware;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static java.util.Objects.requireNonNull;
+
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -71,12 +74,13 @@ public final class Middlewares {
                 S3ProxyConstants.PROPERTY_EVENTUAL_CONSISTENCY);
         if ("true".equalsIgnoreCase(eventualConsistency)) {
             BlobStore altBlobStore = backendFactory.create(altProperties);
-            int delay = Integer.parseInt(properties.getProperty(
+            int delay = Integer.parseInt(requireNonNull(properties.getProperty(
                     S3ProxyConstants.PROPERTY_EVENTUAL_CONSISTENCY_DELAY,
-                    "5"));
-            double probability = Double.parseDouble(properties.getProperty(
-                    S3ProxyConstants.PROPERTY_EVENTUAL_CONSISTENCY_PROBABILITY,
-                    "1.0"));
+                    "5")));
+            double probability = Double.parseDouble(requireNonNull(
+                    properties.getProperty(S3ProxyConstants
+                            .PROPERTY_EVENTUAL_CONSISTENCY_PROBABILITY,
+                            "1.0")));
             System.err.println("Emulating eventual consistency with delay " +
                     delay + " seconds and probability " + (probability * 100) +
                     "%");
@@ -125,6 +129,15 @@ public final class Middlewares {
                 ShardedBlobStore.parseBucketShards(properties);
         Map<String, String> prefixes =
                 ShardedBlobStore.parsePrefixes(properties);
+        // The sharded middleware replaces a sharded bucket's name with its
+        // shard's before the middlewares beneath it see the request, so an
+        // alias or a prefix keyed by that bucket would silently never apply.
+        for (String bucket : shards.keySet()) {
+            checkArgument(!aliases.containsKey(bucket),
+                    "Bucket %s cannot have both an alias and shards", bucket);
+            checkArgument(!prefixMap.containsKey(bucket),
+                    "Bucket %s cannot have both a prefix and shards", bucket);
+        }
         if (!shards.isEmpty()) {
             System.err.println("Using sharded buckets backend");
             blobStore = ShardedBlobStore.newShardedBlobStore(blobStore,
@@ -161,6 +174,13 @@ public final class Middlewares {
                     .PROPERTY_USER_METADATA_REPLACER_FROM_CHARS);
             String toChars = properties.getProperty(S3ProxyConstants
                     .PROPERTY_USER_METADATA_REPLACER_TO_CHARS);
+            if (fromChars == null || toChars == null) {
+                throw new IllegalArgumentException(
+                        "Properties file must contain: " + S3ProxyConstants
+                        .PROPERTY_USER_METADATA_REPLACER_FROM_CHARS +
+                        " and " + S3ProxyConstants
+                        .PROPERTY_USER_METADATA_REPLACER_TO_CHARS);
+            }
             blobStore = UserMetadataReplacerBlobStore
                     .newUserMetadataReplacerBlobStore(
                             blobStore, fromChars, toChars);

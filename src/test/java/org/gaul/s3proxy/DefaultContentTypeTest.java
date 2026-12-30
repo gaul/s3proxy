@@ -80,6 +80,21 @@ public final class DefaultContentTypeTest {
                 "binary/octet-stream");
     }
 
+    /**
+     * The key is the uploader's to choose and says nothing of the type: the
+     * nio2 stores guess one from the name of a file written around S3Proxy,
+     * and must not take an object stored without a type for one of those.
+     */
+    @Test
+    public void testPutWithoutContentTypeIgnoresKeyExtension()
+            throws Exception {
+        put("blob.html", /*contentType=*/ null);
+        assertThat(contentTypeOf(head("blob.html"))).isEqualTo(
+                "binary/octet-stream");
+        assertThat(contentTypeOf(get("blob.html"))).isEqualTo(
+                "binary/octet-stream");
+    }
+
     @Test
     public void testPutWithContentType() throws Exception {
         put("blob", "text/plain");
@@ -160,6 +175,32 @@ public final class DefaultContentTypeTest {
                 // fall through with whatever arrived
             }
             return response.toString(StandardCharsets.UTF_8);
+        }
+    }
+
+    /**
+     * The type is the client's to name, charset and all: Jetty refused one
+     * whose charset Java does not know, where S3 stores it.
+     */
+    @Test
+    public void testUnknownCharset() throws Exception {
+        for (String type : new String[] {
+            "text/plain; charset=unknown-8bit",
+            "text/plain; charset=no such charset"}) {
+            put("blob", type);
+            assertThat(contentTypeOf(head("blob"))).isEqualTo(type);
+        }
+    }
+
+    /** S3 answers with the type as it was sent, down to its spaces. */
+    @Test
+    public void testContentTypeIsNotRewritten() throws Exception {
+        for (String type : new String[] {"text/html; charset=UTF-8",
+            "TEXT/HTML", "text/html;charset=\"utf-8\"",
+            "application/json; charset=utf-8", "text/plain ; a=b"}) {
+            put("blob", type);
+            assertThat(contentTypeOf(head("blob"))).isEqualTo(type);
+            assertThat(contentTypeOf(get("blob"))).isEqualTo(type);
         }
     }
 }

@@ -24,6 +24,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 import java.util.Random;
 
 import org.gaul.s3proxy.auth.AuthenticationType;
@@ -133,9 +134,70 @@ public final class TrailerChecksumTest {
         assertThat(put("object", checksum + "\n").statusCode()).isEqualTo(200);
     }
 
-    /** Writes the body in one aws-chunked frame with the trailer given. */
+    /**
+     * The decoded length a chunked body declares is the length it has.  One
+     * whose chunks add up to less was passed on as it came, for the store
+     * to make an object of or not.
+     */
+    @Test
+    public void testBodyShorterThanDeclaredRejected() throws Exception {
+        var response = put("object", checksum, CONTENT.length + 5);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("IncompleteBody");
+        assertThat(blobStore.blobExists(container, "object")).isFalse();
+    }
+
+    /** And one whose chunks add up to more is refused as it always was. */
+    @Test
+    public void testBodyLongerThanDeclaredRejected() throws Exception {
+        var response = put("object", checksum, CONTENT.length - 1);
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(blobStore.blobExists(container, "object")).isFalse();
+    }
+
+    /**
+     * S3 will not take the Content-Length, which counts the frames, for a
+     * decoded length left out or empty, on an object or on a part.
+     */
+    @Test
+    public void testMissingDecodedLengthRejected() throws Exception {
+        var mpu = blobStore.initiateMultipartUpload(
+                TestUtils.createRequest(container, "object"));
+        for (String token : List.of("STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+                "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER")) {
+            for (String query : List.of("",
+                    "?partNumber=1&uploadId=" + mpu.id())) {
+                for (boolean empty : List.of(false, true)) {
+                    var builder = HttpRequest.newBuilder(
+                            URI.create(baseUri + "/object" + query))
+                            .header("Content-Encoding", "aws-chunked")
+                            .header("x-amz-content-sha256", token)
+                            .PUT(HttpRequest.BodyPublishers.ofString(
+                                    "5\r\nhello\r\n0\r\n\r\n"));
+                    if (empty) {
+                        builder.header("x-amz-decoded-content-length", "");
+                    }
+                    var response = send(builder);
+                    assertThat(response.statusCode()).as(token + query)
+                            .isEqualTo(411);
+                    assertThat(response.body()).as(token + query)
+                            .contains("<Code>MissingContentLength</Code>");
+                }
+            }
+        }
+        assertThat(blobStore.blobExists(container, "object")).isFalse();
+        assertThat(blobStore.listMultipartUpload(mpu)).isEmpty();
+    }
+
     private HttpResponse<String> put(String key, String trailerValue)
             throws Exception {
+        return put(key, trailerValue, CONTENT.length);
+    }
+
+    /** Writes the body in one aws-chunked frame with the trailer given. */
+    private HttpResponse<String> put(String key, String trailerValue,
+            int declaredLength) throws Exception {
         String body = Integer.toHexString(CONTENT.length) + "\r\n" +
                 new String(CONTENT, StandardCharsets.UTF_8) + "\r\n0\r\n" +
                 "x-amz-checksum-crc32c:" + trailerValue + "\r\n\r\n";
@@ -145,7 +207,7 @@ public final class TrailerChecksumTest {
                 .header("x-amz-content-sha256",
                         "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
                 .header("x-amz-decoded-content-length",
-                        String.valueOf(CONTENT.length))
+                        String.valueOf(declaredLength))
                 .header("x-amz-trailer", "x-amz-checksum-crc32c")
                 .PUT(HttpRequest.BodyPublishers.ofString(body)));
     }
